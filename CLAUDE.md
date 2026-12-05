@@ -1,0 +1,39 @@
+# photos
+
+A household photo index over one Dropbox account: search by people, date, folder and, later, text.
+Dropbox stays the only store of originals. Product design, data model, Dropbox details and build order
+are in `Dropbox photo index design sketch.md`; where that sketch and this file disagree, this file wins.
+
+## Stack (decided, do not relitigate)
+The shape is podpipes' (`../podpipes`, see its `cloud/CLAUDE.md`), not the sketch's D1, Queues, Vectorize
+and Cloudflare container.
+
+- `cloud/`: one TypeScript Cloudflare Worker serves static assets (Vite build) and the JSON API under `/api/`.
+  `../foolish-trips` and `../invites` are the reference for stack, auth and code style.
+  - State lives in Durable Objects with SQLite storage. No D1, no KV, no Queues, no Vectorize.
+    - `Directory` (single instance): users with roles `owner`, `editor`, `viewer`; passkeys; sessions; invites.
+    - `Library` (single instance): photos, faces, people, jobs, sync state, the Dropbox refresh token.
+  - R2 holds thumbnails and face crops.
+  - Work that the sketch gives to Queues is rows in a `jobs` table, driven by Durable Object alarms for
+    Worker-side stages (Dropbox sync, thumbnails, dates) and claimed by the runner for model stages.
+  - Frontend: Vite + Preact + TypeScript, hand-rolled router and store, no UI or CSS framework.
+  - Auth: passkeys only, `@simplewebauthn`. Cookie sessions. Invites carry a role.
+- `runner/`: a process on a home GPU machine (Linux with CUDA, or Apple Silicon) that does all model work:
+  face detection and embedding, nearest-face assignment, clustering, image embeddings, captions, and
+  rendering files Dropbox cannot thumbnail.
+  - It only dials out: a bearer `RUNNER_TOKEN`, an RPC endpoint and a hibernating WebSocket, as in podpipes.
+  - It keeps no store of its own. The Worker's `Library` object is the only implementation of the job
+    state machine (podpipes has two and they drift).
+  - Language: Go or Rust, not Python, unless Python is shown to be required.
+- Text search: a caption and tags per photo are written at index time and searched as text in the Worker,
+  so search works while the runner is asleep. Image-embedding search runs on the runner and a query wakes it.
+
+## Lessons carried from podpipes
+- Every external fetch has a size cap and a deadline.
+- Sockets hibernate (`ctx.acceptWebSocket`); never poll a Durable Object.
+- Unknown is NULL, never 0.
+- Index what age-out and queue scans read.
+
+## Code principles
+Simplicity first. Private by default. Minimal interface. Finish the job: no TODO stubs.
+Must work on an iPhone in Safari.

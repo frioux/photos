@@ -1,0 +1,209 @@
+import { base64url } from "./http";
+
+const API = "https://api.dropboxapi.com";
+const AUTHORIZE_URL = "https://www.dropbox.com/oauth2/authorize";
+// Every Dropbox call has a deadline (covering the body read) and a cap on the response it will read.
+const DEADLINE_MS = 20_000;
+const MAX_RESPONSE = 8 * 1024 * 1024;
+const PAGE_SIZE = 1000;
+
+// The one seam for tests: they replace `fetch` to replay Dropbox's responses.
+export const http = { fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init) };
+
+export interface App {
+  key: string;
+  secret: string;
+}
+
+// One entry of a listing. Only files carry the rest; a deleted entry has just the path.
+export interface Entry {
+  ".tag": "file" | "folder" | "deleted";
+  id?: string;
+  path_lower?: string;
+  path_display?: string;
+  rev?: string;
+  size?: number;
+  content_hash?: string;
+  server_modified?: string;
+}
+
+export interface Page {
+  entries: Entry[];
+  cursor: string;
+  has_more: boolean;
+}
+
+// Dropbox said to slow down; try again after `seconds`.
+export class RateLimited extends Error {
+  constructor(readonly seconds: number) {
+    super(`Dropbox rate limit: retry in ${seconds}s`);
+  }
+}
+
+// The saved cursor is no longer valid; list from the start.
+export class CursorReset extends Error {}
+
+// The refresh token no longer works (the user revoked the app); the owner has to link again.
+export class LinkRevoked extends Error {
+  constructor() {
+    super("Dropbox access was revoked; link Dropbox again");
+  }
+}
+
+async function readCapped(res: Response): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_RESPONSE) {
+      await reader.cancel();
+      throw new Error("Dropbox response too large");
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+function retrySeconds(res: Response, text: string): number {
+  let seconds = Number(res.headers.get("Retry-After"));
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    try {
+      const body = JSON.parse(text) as { retry_after?: number; error?: { retry_after?: number } };
+      seconds = Number(body.error?.retry_after ?? body.retry_after);
+    } catch {
+      seconds = NaN;
+    }
+  }
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(Math.ceil(seconds), 3600) : 60;
+}
+
+// A bare request: the status and the (capped) text. 429 throws RateLimited.
+async function send(url: string, init: RequestInit): Promise<{ status: number; text: string }> {
+  const res = await http.fetch(url, { ...init, signal: AbortSignal.timeout(DEADLINE_MS) });
+  const text = await readCapped(res);
+  if (res.status === 429) throw new RateLimited(retrySeconds(res, text));
+  return { status: res.status, text };
+}
+
+async function tokenRequest(app: App, params: Record<string, string>): Promise<Record<string, string | number>> {
+  const body = new URLSearchParams({ ...params, client_id: app.key, client_secret: app.secret });
+  const { status, text } = await send(`${API}/oauth2/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  if (status !== 200) {
+    if (status === 400 && text.includes("invalid_grant")) throw new LinkRevoked();
+    throw new Error(`Dropbox token request failed (${status}): ${text.slice(0, 200)}`);
+  }
+  return JSON.parse(text);
+}
+
+export function newVerifier(): string {
+  return base64url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export async function authorizeUrl(app: App, redirectUri: string, state: string, verifier: string): Promise<string> {
+  const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+  const params = new URLSearchParams({
+    client_id: app.key,
+    response_type: "code",
+    redirect_uri: redirectUri,
+    state,
+    token_access_type: "offline",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  return `${AUTHORIZE_URL}?${params}`;
+}
+
+export async function exchangeCode(
+  app: App,
+  code: string,
+  verifier: string,
+  redirectUri: string,
+): Promise<{ refreshToken: string; accountId: string | null }> {
+  const t = await tokenRequest(app, { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri });
+  if (typeof t.refresh_token !== "string") throw new Error("Dropbox returned no refresh token");
+  return { refreshToken: t.refresh_token, accountId: typeof t.account_id === "string" ? t.account_id : null };
+}
+
+// A thin client for the two listing calls. It refreshes its short-lived access token as needed.
+export class Dropbox {
+  private access: { token: string; expiresAt: number } | null = null;
+
+  constructor(private app: App, private refreshToken: string) {}
+
+  private async accessToken(): Promise<string> {
+    if (!this.access || this.access.expiresAt < Date.now() + 60_000) {
+      const t = await tokenRequest(this.app, { grant_type: "refresh_token", refresh_token: this.refreshToken });
+      this.access = { token: String(t.access_token), expiresAt: Date.now() + Number(t.expires_in) * 1000 };
+    }
+    return this.access.token;
+  }
+
+  private async rpc(route: string, args: object): Promise<Page> {
+    for (let attempt = 0; ; attempt++) {
+      const { status, text } = await send(`${API}/2/${route}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await this.accessToken()}`, "Content-Type": "application/json" },
+        body: JSON.stringify(args),
+      });
+      if (status === 200) return JSON.parse(text) as Page;
+      if (status === 401 && attempt === 0) {
+        this.access = null; // expired early: refresh and try once more
+        continue;
+      }
+      if (status === 409 && route.endsWith("/continue") && text.includes('"reset"')) throw new CursorReset();
+      throw new Error(`Dropbox ${route} failed (${status}): ${text.slice(0, 300)}`);
+    }
+  }
+
+  // The whole account, from the root. Mounted shared folders are included (include_mounted_folders defaults
+  // to true); files Dropbox cannot download (Google Docs and the like) are not wanted.
+  listFolder(): Promise<Page> {
+    return this.rpc("files/list_folder", {
+      path: "",
+      recursive: true,
+      include_deleted: false,
+      include_mounted_folders: true,
+      include_non_downloadable_files: false,
+      limit: PAGE_SIZE,
+    });
+  }
+
+  listContinue(cursor: string): Promise<Page> {
+    return this.rpc("files/list_folder/continue", { cursor });
+  }
+}
+
+// AES-GCM with a key derived from the TOKEN_KEY secret; the result is base64(iv || ciphertext).
+async function aesKey(secret: string): Promise<CryptoKey> {
+  const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+export async function encryptSecret(secret: string, plain: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(secret), new TextEncoder().encode(plain)));
+  const out = new Uint8Array(iv.length + sealed.length);
+  out.set(iv);
+  out.set(sealed, iv.length);
+  return btoa(String.fromCharCode(...out));
+}
+
+export async function decryptSecret(secret: string, sealed: string): Promise<string> {
+  const bytes = Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0));
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, await aesKey(secret), bytes.slice(12));
+  return new TextDecoder().decode(plain);
+}

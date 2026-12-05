@@ -1,0 +1,42 @@
+import { useEffect } from "preact/hooks";
+import { Account } from "./Account";
+import { Login, Register } from "./AuthScreens";
+import { loadSession, needsBootstrap, session } from "./session";
+import { navigate, useLocation } from "./router";
+import { StatusScreen } from "./StatusScreen";
+import { useStore } from "./store";
+
+export function App() {
+  const { user, ready, error } = useStore(session);
+  const { path, search } = useLocation();
+  const publicPath = path === "/login" || path === "/register";
+
+  useEffect(() => {
+    void loadSession();
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    if (user && publicPath) navigate("/", true);
+    else if (!user && !error && !publicPath) {
+      void needsBootstrap().then((b) => navigate(b ? "/register" : "/login", true));
+    }
+  }, [ready, user, error, publicPath]);
+
+  if (!ready) return <div class="center">Loading...</div>;
+  if (error) {
+    return (
+      <div class="center">
+        <p class="error">{error}</p>
+        <button class="btn" onClick={() => void loadSession()}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+  if (path === "/register") return <Register search={search} />;
+  if (path === "/login") return <Login />;
+  if (!user) return <div class="center">Loading...</div>;
+  if (path === "/account") return <Account user={user} search={search} />;
+  return <StatusScreen user={user} />;
+}
