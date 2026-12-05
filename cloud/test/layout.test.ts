@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import type { PhotoRow } from "../src/shared/types";
+import { firstVisible, layout } from "../src/client/layout";
+
+const photo = (id: number, sortAt: string, width: number | null = 4000, height: number | null = 3000): PhotoRow => ({
+  id, dropboxId: `id:${id}`, thumbVersion: "v1", path: `/${id}.jpg`, kind: "photo", size: 1, sortAt, takenAt: sortAt, takenSource: "media_info",
+  width, height, thumbState: "done", metaState: "done", faceState: "pending",
+});
+
+describe("the justified grid", () => {
+  const photos = [
+    ...Array.from({ length: 9 }, (_, i) => photo(i + 1, "2020-02-10T00:00:00Z", i % 2 ? 3000 : 4000, i % 2 ? 4000 : 3000)),
+    photo(10, "2020-01-05T00:00:00Z", null, null), // size not known yet
+    photo(11, "2020-01-04T00:00:00Z"),
+  ];
+  const { items, height } = layout(photos, 800, 150, 4);
+
+  it("groups by month, newest first, each month under a header", () => {
+    expect(items.filter((i) => i.kind === "header").length).toBe(2);
+    expect(items[0]).toMatchObject({ kind: "header", top: 0 });
+    const headerAt = items.findIndex((i, n) => n > 0 && i.kind === "header");
+    const tiles = (from: number, to: number) => items.slice(from, to).flatMap((i) => (i.kind === "row" ? i.tiles.map((t) => t.index) : []));
+    expect(tiles(1, headerAt)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(tiles(headerAt + 1, items.length)).toEqual([9, 10]);
+  });
+
+  it("scales every full row to exactly the width and keeps a month's last row at the target height", () => {
+    const rows = items.filter((i) => i.kind === "row");
+    for (const r of rows.slice(0, -1)) {
+      if (r.kind !== "row" || r.tiles.length === 0) continue;
+      const last = r.tiles[r.tiles.length - 1];
+      if (r.height !== 150) expect(last.x + last.w).toBeCloseTo(800, 5);
+    }
+    const lastRow = rows[rows.length - 1];
+    expect(lastRow.height).toBeLessThanOrEqual(150);
+    expect(items.at(-1)!.top + items.at(-1)!.height).toBeLessThanOrEqual(height);
+  });
+
+  it("lays an unknown size out as 4:3, so nothing moves when the real size arrives with the same ratio", () => {
+    const unknown = layout([photo(1, "2020-01-01T00:00:00Z", null, null)], 800, 150, 4).items[1];
+    const known = layout([photo(1, "2020-01-01T00:00:00Z", 4000, 3000)], 800, 150, 4).items[1];
+    expect(unknown).toEqual(known);
+  });
+
+  it("finds the first visible item by binary search", () => {
+    expect(firstVisible(items, 0)).toBe(0);
+    const mid = items[3];
+    expect(firstVisible(items, mid.top + 1)).toBe(3);
+    expect(firstVisible(items, height + 10)).toBe(items.length);
+  });
+});

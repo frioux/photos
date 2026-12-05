@@ -5,6 +5,7 @@ import { loadSession, needsBootstrap, session } from "./session";
 import { navigate, useLocation } from "./router";
 import { StatusScreen } from "./StatusScreen";
 import { useStore } from "./store";
+import { Timeline } from "./Timeline";
 
 export function App() {
   const { user, ready, error } = useStore(session);
@@ -38,5 +39,6 @@ export function App() {
   if (path === "/login") return <Login />;
   if (!user) return <div class="center">Loading...</div>;
   if (path === "/account") return <Account user={user} search={search} />;
-  return <StatusScreen user={user} />;
+  if (path === "/status") return <StatusScreen user={user} />;
+  return <Timeline user={user} />;
 }

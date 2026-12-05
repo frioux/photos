@@ -91,16 +91,67 @@ route("GET", "/api/status", async (request, env) => {
   return json(await library(env).status());
 });
 
+// An editor or owner puts failed thumbnails and metadata back in the queue.
+route("POST", "/api/status/retry", async (request, env) => {
+  await requireUser(request, env, "editor");
+  return json({ retried: await library(env).retryFailed() });
+});
+
 route("GET", "/api/photos", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   const limit = q.has("limit") ? Number(q.get("limit")) : 100;
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw fail(400, "limit must be 1 to 500");
   try {
-    return json(await library(env).listPhotos({ prefix: q.get("prefix") || null, cursor: q.get("cursor") || null, limit }));
+    return json(
+      await library(env).listPhotos({
+        prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
+      }),
+    );
   } catch (e) {
     throw libraryFailure(e);
   }
+});
+
+route("GET", "/api/photos/(\\d+)", async (request, env, [id]) => {
+  await requireUser(request, env);
+  const photo = await library(env).photo(Number(id));
+  if (!photo) throw fail(404, "photo not found");
+  return json(photo);
+});
+
+// Dropbox links last four hours and are made per click; a redirect is never cached.
+route("GET", "/api/photos/(\\d+)/original", async (request, env, [id]) => {
+  await requireUser(request, env);
+  const r = await library(env).originalLink(Number(id));
+  if ("error" in r) throw fail(r.status, r.error);
+  return new Response(null, { status: 302, headers: { Location: r.link, "Cache-Control": "no-store" } });
+});
+
+route("GET", "/api/folders", async (request, env) => {
+  await requireUser(request, env);
+  try {
+    return json(await library(env).folders(new URL(request.url).searchParams.get("prefix")));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// Thumbnails come from R2 only, never from Dropbox, and without asking the Library: the URL names the photo and
+// its content version (both are in the photo list), so it can be cached for good. R2's copy carries the version it
+// was written for; an older URL after the content changed is a 404.
+route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/(sm|lg)", async (request, env, [dropboxId, version, size]) => {
+  await requireUser(request, env);
+  const etag = `"${version}-${size}"`;
+  const headers = { ETag: etag, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" };
+  const wanted = request.headers.get("If-None-Match")?.split(",").map((t) => t.trim().replace(/^W\//, ""));
+  if (wanted?.includes(etag) || wanted?.includes("*")) return new Response(null, { status: 304, headers });
+  const object = await env.BUCKET.get(`thumbs/${dropboxId}/${size}.jpg`);
+  if (!object || object.customMetadata?.version !== version) {
+    await object?.body.cancel();
+    throw fail(404, "no thumbnail");
+  }
+  return new Response(object.body, { headers: { ...headers, "Content-Type": "image/jpeg", "Content-Length": String(object.size) } });
 });
 
 route("GET", "/api/exclude-prefixes", async (request, env) => {

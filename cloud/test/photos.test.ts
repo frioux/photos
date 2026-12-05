@@ -1,0 +1,558 @@
+import { runInDurableObject } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Library } from "../src/worker/library";
+import type { Entry } from "../src/worker/dropbox";
+import type { FoldersResponse, PhotoDetail, PhotosResponse, Status } from "../src/shared/types";
+import {
+  alarmAt, allThumbs, call, deleted, fakeDropbox, file, fileInfo, fire, libraryRows, libraryStub, link, mediaInfo, notFound, page, pendingInfo,
+  reset, settle, signIn, thumbBytes, thumbEntries, thumbFail, thumbOk, workerEnv,
+} from "./helpers";
+
+beforeEach(async () => {
+  await reset();
+  await link();
+});
+
+const sync = async () => {
+  await runInDurableObject(libraryStub(), (l: Library) => l.requestSync());
+  await settle();
+};
+
+// Lists `entries`, answering thumbnails and metadata as given (every thumbnail works, no media info, by default).
+async function crawl(entries: Entry[], setup?: (fake: ReturnType<typeof fakeDropbox>) => void) {
+  const fake = fakeDropbox(page(entries, "c1"));
+  fake.on.thumbs = allThumbs();
+  fake.on.metadata = () => fileInfo();
+  setup?.(fake);
+  await sync();
+  return fake;
+}
+
+const row = async (id: string) => (await libraryRows(`SELECT * FROM photos WHERE dropbox_id = 'id:${id}'`))[0];
+const decode = (b: ArrayBuffer) => new TextDecoder().decode(b);
+const text = async (key: string) => decode(await (await workerEnv.BUCKET.get(key))!.arrayBuffer());
+const keys = async () => (await workerEnv.BUCKET.list()).objects.map((o) => o.key).sort();
+const status = () => runInDurableObject(libraryStub(), (l: Library) => l.status());
+const big = (id: string, path: string) => ({ ...file(id, path), size: 30 * 1024 * 1024 });
+
+describe("thumbnails", () => {
+  it("writes the large and small JPEG for each photo, a few photos per call, and marks them done", async () => {
+    const fake = await crawl(["a", "b", "c", "d", "e"].map((n) => file(n, `/p/${n}.jpg`)));
+    const thumbCalls = fake.all.filter((c) => c.route === "get_thumbnail_batch");
+    // Four photos (eight entries: large and small each) in the first call, the last one in the second.
+    expect(thumbCalls.map((c) => c.ids!.length)).toEqual([8, 2]);
+    expect(thumbCalls[0].ids!.slice(0, 2)).toEqual(["id:a", "id:a"]);
+    expect(await keys()).toEqual(["a", "b", "c", "d", "e"].flatMap((n) => [`thumbs/id:${n}/lg.jpg`, `thumbs/id:${n}/sm.jpg`]));
+    expect(await text("thumbs/id:a/lg.jpg")).toBe(thumbBytes("id:a", "w2048h1536"));
+    expect(await text("thumbs/id:a/sm.jpg")).toBe(thumbBytes("id:a", "w640h480"));
+    expect((await workerEnv.BUCKET.head("thumbs/id:a/sm.jpg"))?.httpMetadata?.contentType).toBe("image/jpeg");
+    expect(await status()).toMatchObject({ thumbs: { done: 5 }, meta: { done: 5 } });
+  });
+
+  it("asks Dropbox for a JPEG at the two sizes, by file id", async () => {
+    const sent: unknown[] = [];
+    await crawl([file("a", "/a.jpg")], (f) => {
+      f.on.thumbs = (entries) => {
+        sent.push(...entries);
+        return allThumbs()(entries);
+      };
+    });
+    expect(sent).toEqual([
+      { path: "id:a", format: "jpeg", size: "w2048h1536", mode: "bestfit" },
+      { path: "id:a", format: "jpeg", size: "w640h480", mode: "bestfit" },
+    ]);
+  });
+
+  it("marks what Dropbox cannot convert unsupported and other failures failed, each with its reason", async () => {
+    const fake = await crawl(
+      [file("a", "/a.jpg"), file("h", "/h.heic"), file("c", "/c.jpg"), file("m", "/m.jpg"), big("g", "/g.jpg"), file("v", "/v.mov")],
+      (f) => {
+        f.on.thumbs = allThumbs({
+          "id:h": thumbFail("unsupported_extension"),
+          "id:c": thumbFail("conversion_error"),
+          "id:m": thumbFail("path", "not_found"),
+        });
+      },
+    );
+    expect(await row("a")).toMatchObject({ thumb_state: "done", error: null });
+    expect(await row("h")).toMatchObject({ thumb_state: "unsupported", error: "thumbnail unsupported_extension" });
+    expect(await row("c")).toMatchObject({ thumb_state: "unsupported", error: "thumbnail conversion_error" });
+    expect(await row("m")).toMatchObject({ thumb_state: "failed", error: "thumbnail path/not_found" });
+    // Over 20 MB is not even asked about; a video has no thumbnail to ask for.
+    expect(await row("g")).toMatchObject({ thumb_state: "unsupported" });
+    expect((await row("g")).error).toContain("20 MB");
+    expect(await row("v")).toMatchObject({ thumb_state: "unsupported", error: null });
+    expect(fake.all.flatMap((c) => (c.route === "get_thumbnail_batch" ? c.ids! : []))).not.toContain("id:g");
+    expect(await keys()).toEqual(["thumbs/id:a/lg.jpg", "thumbs/id:a/sm.jpg"]);
+  });
+
+  it("fetches again when the content changes, replacing the old thumbnails", async () => {
+    const fake = await crawl([file("a", "/a.jpg", "h1")]);
+    fake.on.thumbs = (entries) => thumbEntries(entries.map((e) => ({ ...thumbOk(e.path, e.size), thumbnail: btoa(`new ${e.size}`) })));
+    fake.on.metadata = () => fileInfo();
+    const again = fakeDropbox(page([file("a", "/a.jpg", "h2")], "c2"));
+    again.on.thumbs = fake.on.thumbs;
+    again.on.metadata = fake.on.metadata;
+    await sync();
+    expect((await row("a")).content_hash).toBe("h2");
+    expect(again.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(1);
+    expect(await text("thumbs/id:a/lg.jpg")).toBe("new w2048h1536");
+    expect(await text("thumbs/id:a/sm.jpg")).toBe("new w640h480");
+  });
+
+  it("removes old thumbnails when the new content cannot be converted", async () => {
+    await crawl([file("a", "/a.jpg", "h1")]);
+    const again = fakeDropbox(page([file("a", "/a.jpg", "h2")], "c2"));
+    again.on.thumbs = allThumbs({ "id:a": thumbFail("unsupported_image") });
+    again.on.metadata = () => fileInfo();
+    await sync();
+    expect(await row("a")).toMatchObject({ thumb_state: "unsupported" });
+    expect(await keys()).toEqual([]);
+  });
+
+  it("splits a batch whose reply is over the cap into single photos", async () => {
+    const fake = await crawl([file("a", "/a.jpg"), file("b", "/b.jpg")], (f) => {
+      f.on.thumbs = (entries) => (entries.length > 2 ? new Response("x".repeat(17 * 1024 * 1024)) : allThumbs()(entries));
+    });
+    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch").map((c) => c.ids!.length)).toEqual([4, 2, 2]);
+    expect(await status()).toMatchObject({ thumbs: { done: 2 } });
+  });
+
+  it("deletes thumbnails when a tombstoned photo is purged", async () => {
+    await crawl([file("a", "/a.jpg"), file("b", "/b.jpg")]);
+    const del = fakeDropbox(page([deleted("/a.jpg")], "c2"));
+    del.on.thumbs = allThumbs();
+    del.on.metadata = () => fileInfo();
+    await sync();
+    expect(await keys()).toHaveLength(4); // tombstoned, kept for the grace period
+    await libraryRows("UPDATE photos SET deleted_at = ? WHERE dropbox_id = 'id:a'", new Date(Date.now() - 8 * 86_400_000).toISOString());
+    const purge = fakeDropbox(page([], "c3"));
+    purge.on.thumbs = allThumbs();
+    await sync();
+    expect(await row("a")).toBeUndefined();
+    expect(await keys()).toEqual(["thumbs/id:b/lg.jpg", "thumbs/id:b/sm.jpg"]);
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM r2_trash")).toEqual([{ n: 0 }]);
+  });
+
+  it("deletes thumbnails when an exclude prefix is added", async () => {
+    await crawl([file("a", "/Keep/a.jpg"), file("b", "/Skip/b.jpg"), file("c", "/Skip/Deep/c.jpg")]);
+    expect(await keys()).toHaveLength(6);
+    const { cookie } = await signIn("Owner", "owner");
+    await call("PUT", "/api/exclude-prefixes", { prefixes: ["/skip"] }, cookie);
+    await settle();
+    expect(await keys()).toEqual(["thumbs/id:a/lg.jpg", "thumbs/id:a/sm.jpg"]);
+  });
+
+  it("waits for Retry-After on a 429 instead of sleeping, then carries on", async () => {
+    const fake = await crawl([file("a", "/a.jpg")], (f) => {
+      f.on.thumbs = () => new Response("{}", { status: 429, headers: { "Retry-After": "120" } });
+    });
+    const t0 = Date.now();
+    const at = (await alarmAt())!;
+    expect(at - t0).toBeGreaterThan(100_000);
+    expect(at - t0).toBeLessThan(130_000);
+    expect(await row("a")).toMatchObject({ thumb_state: "pending", meta_state: "pending" }); // metadata waited too
+    expect((await status()).lastError).toContain("rate limit");
+    expect(fake.all.filter((c) => c.route === "get_metadata")).toHaveLength(0);
+    fake.on.thumbs = allThumbs();
+    await fire();
+    expect(await row("a")).toMatchObject({ thumb_state: "done", meta_state: "done" });
+    expect((await status()).lastError).toBeNull();
+  });
+
+  it("backs off when Dropbox is failing for everything, and then blames the photos at the head of the queue", async () => {
+    const entries = ["a", "b", "c", "d", "e", "f"].map((n) => file(n, `/${n}.jpg`));
+    await crawl(entries, (f) => {
+      f.on.thumbs = () => new Response("down", { status: 503 });
+    });
+    expect((await status()).lastError).toContain("503");
+    expect(await alarmAt()).toBeGreaterThan(Date.now());
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM photos WHERE thumb_state = 'pending'")).toEqual([{ n: 6 }]); // nothing blamed yet
+    for (let i = 0; i < 5; i++) await fire();
+    // Five rounds with nothing succeeding: the first four photos are marked failed (retryable), the rest go on.
+    expect(await libraryRows("SELECT dropbox_id FROM photos WHERE thumb_state = 'failed' ORDER BY id")).toEqual(["a", "b", "c", "d"].map((n) => ({ dropbox_id: `id:${n}` })));
+    expect((await row("a")).error).toContain("503");
+    expect(await row("e")).toMatchObject({ thumb_state: "pending" });
+  });
+
+  it("isolates a photo that always errors: the rest of its batch proceeds at once", async () => {
+    const fake = await crawl(["a", "b", "bad", "d"].map((n) => file(n, `/${n}.jpg`)), (f) => {
+      f.on.thumbs = (entries) => (entries.some((e) => e.path === "id:bad") ? new Response("boom", { status: 500 }) : allThumbs()(entries));
+    });
+    expect(await row("bad")).toMatchObject({ thumb_state: "failed" });
+    expect((await row("bad")).error).toContain("500");
+    expect(await status()).toMatchObject({ thumbs: { done: 3, failed: 1 }, lastError: null });
+    // The batch, then one call per photo.
+    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch").map((c) => c.ids!.length)).toEqual([8, 2, 2, 2, 2]);
+    expect(await alarmAt()).toBeNull(); // no backoff, nothing stalled
+    // Retry from the status screen puts it back; it fails alone again without holding anything up.
+    const editor = await signIn("Ed", "editor");
+    fake.on.thumbs = allThumbs();
+    await call("POST", "/api/status/retry", undefined, editor.cookie);
+    await settle();
+    expect(await row("bad")).toMatchObject({ thumb_state: "done" });
+  });
+
+  it("isolates a file whose metadata call always errors", async () => {
+    await crawl(["a", "bad", "c"].map((n) => file(n, `/${n}.jpg`)), (f) => {
+      f.on.metadata = (id) => (id === "id:bad" ? new Response("boom", { status: 500 }) : fileInfo(mediaInfo({ time: "2019-07-04T12:34:56Z" })));
+    });
+    expect(await row("bad")).toMatchObject({ meta_state: "failed" });
+    expect((await row("bad")).meta_error).toContain("500");
+    expect(await row("a")).toMatchObject({ meta_state: "done", taken_source: "media_info" });
+    expect(await status()).toMatchObject({ meta: { done: 2, failed: 1 }, thumbs: { done: 3 } });
+    expect(await alarmAt()).toBeNull();
+  });
+});
+
+describe("one alarm", () => {
+  it("does a listing page, then thumbnails, then metadata, in every alarm of a long crawl", async () => {
+    const fake = fakeDropbox(
+      page([file("a", "/a.jpg"), file("b", "/b.jpg")], "c1", true),
+      page([file("c", "/c.jpg")], "c2", true),
+      page([file("d", "/d.jpg")], "c3"),
+    );
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    await sync();
+    const routes = fake.all.map((c) => c.route);
+    // Thumbnails and metadata were fetched between the pages, not after the whole crawl.
+    expect(routes.slice(0, 5)).toEqual(["list_folder", "get_thumbnail_batch", "get_metadata", "get_metadata", "list_folder/continue"]);
+    expect(routes.indexOf("get_thumbnail_batch")).toBeLessThan(routes.lastIndexOf("list_folder/continue"));
+    expect(await status()).toMatchObject({ crawling: false, photos: 4, thumbs: { done: 4 }, meta: { done: 4 } });
+  });
+
+  it("keeps listing while thumbnails and metadata are slow to drain, and coalesces sync requests", async () => {
+    // Twenty photos need five thumbnail calls and two metadata units; a sync asked for meanwhile is one pass.
+    const entries = Array.from({ length: 20 }, (_, i) => file(`p${i}`, `/p/${i}.jpg`));
+    const fake = fakeDropbox(page(entries, "c1"), page([file("late", "/late.jpg")], "c2"));
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    await runInDurableObject(libraryStub(), async (l: Library) => {
+      await l.requestSync();
+      await l.requestSync();
+      await l.requestSync();
+    });
+    await settle();
+    await sync();
+    expect(fake.all.filter((c) => c.route === "list_folder")).toHaveLength(1);
+    expect(fake.all.filter((c) => c.route === "list_folder/continue")).toHaveLength(1);
+    expect(await status()).toMatchObject({ photos: 21, thumbs: { done: 21 }, meta: { done: 21 } });
+  });
+});
+
+describe("capture time, place and size", () => {
+  it("takes the time, GPS and dimensions from media info", async () => {
+    await crawl([file("a", "/a.jpg"), file("v", "/v.mov"), file("n", "/n.jpg")], (f) => {
+      f.on.metadata = (id) =>
+        id === "id:a" ? fileInfo(mediaInfo({ time: "2019-07-04T12:34:56Z", width: 4000, height: 3000, lat: 47.6, lon: -122.3 }))
+        : id === "id:v" ? fileInfo(mediaInfo({ kind: "video", time: "2018-01-01T00:00:01Z", width: 1920, height: 1080 }))
+        : fileInfo(mediaInfo({ lat: 0, lon: 0 })); // no time, a (0, 0) fix
+    });
+    expect(await row("a")).toMatchObject({ meta_state: "done", taken_at: "2019-07-04T12:34:56Z", taken_source: "media_info", width: 4000, height: 3000, lat: 47.6, lon: -122.3 });
+    expect(await row("v")).toMatchObject({ taken_at: "2018-01-01T00:00:01Z", taken_source: "media_info", width: 1920, height: 1080, lat: null, lon: null });
+    expect(await row("n")).toMatchObject({ taken_at: "2020-01-02T03:04:05Z", taken_source: "modified", width: null, lat: null, lon: null });
+  });
+
+  it("falls back to a date in the file name, then to the upload time, and rejects impossible dates", async () => {
+    const names: [string, string | null][] = [
+      ["2019-07-04 12.34.56.jpg", "2019-07-04T12:34:56Z"],
+      ["IMG_20190704_123456.jpg", "2019-07-04T12:34:56Z"],
+      ["PXL_20190704_123456789.jpg", "2019-07-04T12:34:56Z"],
+      ["Screenshot 2019-07-04 at 12.34.56.png", "2019-07-04T12:34:56Z"],
+      ["Screenshot 2019-07-04 at 1.34.56 PM.png", "2019-07-04T13:34:56Z"],
+      ["20190704_123456.jpg", "2019-07-04T12:34:56Z"],
+      ["2019-07-04 beach.jpg", "2019-07-04T00:00:00Z"],
+      ["IMG_20191340_123456.jpg", null], // month 13
+      ["2019-02-30 10.00.00.jpg", null], // no 30th of February
+      ["IMG_20190704_256000.jpg", null], // hour 25
+      ["2099-01-01 10.00.00.jpg", null], // the future
+      ["IMG_1234.jpg", null],
+    ];
+    await crawl(names.map(([name], i) => file(`f${i}`, `/Pics/${name}`)), (f) => {
+      f.on.metadata = (id) => (id === "id:f0" ? fileInfo({ ".tag": "metadata", metadata: {} }) : fileInfo());
+    });
+    for (const [i, [name, expected]] of names.entries()) {
+      const r = await row(`f${i}`);
+      expect([name, r.taken_at, r.taken_source]).toEqual(expected ? [name, expected, "filename"] : [name, "2020-01-02T03:04:05Z", "modified"]);
+    }
+  });
+
+  it("prefers media info over the file name", async () => {
+    await crawl([file("a", "/IMG_20190704_123456.jpg")], (f) => {
+      f.on.metadata = () => fileInfo(mediaInfo({ time: "2015-05-12T15:50:38Z" }));
+    });
+    expect(await row("a")).toMatchObject({ taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info" });
+  });
+
+  it("leaves a photo pending while Dropbox is still working out its media info, then settles after the retry limit", async () => {
+    let asked = 0;
+    const fake = await crawl([file("a", "/IMG_20190704_123456.jpg"), file("b", "/b.jpg")], (f) => {
+      f.on.metadata = (id) => {
+        if (id === "id:b") return fileInfo(mediaInfo({ time: "2017-03-04T05:06:07Z" }));
+        asked++;
+        return pendingInfo();
+      };
+    });
+    expect(await row("a")).toMatchObject({ meta_state: "pending", meta_tries: 1, taken_at: null });
+    expect(await row("b")).toMatchObject({ meta_state: "done" });
+    expect((await row("a")).meta_after).toBeGreaterThan(Date.now());
+    expect(await alarmAt()).toBeGreaterThan(Date.now() + 5 * 60_000); // a later try, not a loop
+    expect(asked).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      await libraryRows("UPDATE photos SET meta_after = 0");
+      await fire();
+      expect(await row("a")).toMatchObject({ meta_state: "pending", meta_tries: i + 2 });
+    }
+    await libraryRows("UPDATE photos SET meta_after = 0");
+    await fire();
+    // The fifth answer is still pending: stop asking, and keep the best date there is.
+    expect(await row("a")).toMatchObject({ meta_state: "done", taken_at: "2019-07-04T12:34:56Z", taken_source: "filename" });
+    expect(asked).toBe(5);
+    expect(await alarmAt()).toBeNull();
+    expect(fake.all.filter((c) => c.ids?.[0] === "id:a")).toHaveLength(6); // five metadata calls, one thumbnail call
+  });
+
+  it("asks at most four at a time", async () => {
+    let live = 0;
+    let peak = 0;
+    const entries = Array.from({ length: 10 }, (_, i) => file(`p${i}`, `/p${i}.jpg`));
+    await crawl(entries, (f) => {
+      f.on.metadata = () => {
+        live++;
+        peak = Math.max(peak, live);
+        return new Promise((done) => setTimeout(() => (live--, done(fileInfo())), 5));
+      };
+    });
+    expect(await status()).toMatchObject({ meta: { done: 10 } });
+    expect(peak).toBe(4);
+  });
+
+  it("marks a file Dropbox no longer has as failed", async () => {
+    await crawl([file("a", "/a.jpg")], (f) => {
+      f.on.metadata = () => notFound();
+    });
+    expect(await row("a")).toMatchObject({ meta_state: "failed", meta_error: "not found in Dropbox" });
+  });
+});
+
+describe("GET /thumb", () => {
+  const thumbPath = async (dropboxId: string, size: string) => {
+    const [p] = await libraryRows<{ thumbVersion?: string; content_hash: string }>("SELECT content_hash FROM photos WHERE dropbox_id = ?", dropboxId);
+    return `/thumb/${dropboxId}/${p.content_hash.slice(0, 16)}/${size}`;
+  };
+
+  it("needs a session and serves the R2 object, cached for good because the URL names the content", async () => {
+    await crawl([file("a", "/a.jpg", "hash-1")]);
+    const photos = (await (await call("GET", "/api/photos", undefined, (await signIn("Vi", "viewer")).cookie)).json()) as PhotosResponse;
+    // The list gives the client everything it needs to build the URL.
+    expect(photos.photos[0]).toMatchObject({ dropboxId: "id:a", thumbVersion: "hash-1" });
+    const path = `/thumb/${"id:a"}/hash-1/sm`;
+    expect(path).toBe(await thumbPath("id:a", "sm"));
+    expect((await call("GET", path)).status).toBe(401);
+    const { cookie } = await signIn("Vi2", "viewer");
+    const res = await call("GET", path, undefined, cookie);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(res.headers.get("Cache-Control")).toBe("private, max-age=31536000, immutable");
+    expect(decode(await res.arrayBuffer())).toBe(thumbBytes("id:a", "w640h480"));
+    expect(decode(await (await call("GET", "/thumb/id:a/hash-1/lg", undefined, cookie)).arrayBuffer())).toBe(thumbBytes("id:a", "w2048h1536"));
+  });
+
+  it("404s for a missing photo, a bad size or name, and an out-of-date version", async () => {
+    await crawl([file("a", "/a.jpg", "hash-1"), file("h", "/h.heic")], (f) => {
+      f.on.thumbs = allThumbs({ "id:h": thumbFail("unsupported_extension") });
+    });
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = (path: string) => call("GET", path, undefined, cookie).then((r) => r.status);
+    expect(await get("/thumb/id:h/h1/sm")).toBe(404); // no thumbnail was made
+    expect(await get("/thumb/id:nope/h1/sm")).toBe(404);
+    expect(await get("/thumb/id:a/hash-1/xl")).toBe(404);
+    expect(await get("/thumb/a/hash-1/sm")).toBe(404);
+    expect(await get("/thumb/id:a/hash-0/sm")).toBe(404); // content has changed since that URL was made
+    expect(await get("/thumb/id:a/hash-1/sm")).toBe(200);
+    expect(await text("thumbs/id:a/sm.jpg")).toBe(thumbBytes("id:a", "w640h480"));
+    expect((await workerEnv.BUCKET.head("thumbs/id:a/sm.jpg"))?.customMetadata).toEqual({ version: "hash-1" });
+  });
+
+  it("serves the new content's version after a change", async () => {
+    await crawl([file("a", "/a.jpg", "hash-1")]);
+    const again = fakeDropbox(page([file("a", "/a.jpg", "hash-2")], "c2"));
+    await sync();
+    const { cookie } = await signIn("Vi", "viewer");
+    expect((await call("GET", "/thumb/id:a/hash-1/sm", undefined, cookie)).status).toBe(404);
+    expect((await call("GET", "/thumb/id:a/hash-2/sm", undefined, cookie)).status).toBe(200);
+    expect(again.all.some((c) => c.route === "get_thumbnail_batch")).toBe(true);
+  });
+
+  it("has an ETag from the content version, and answers 304 to a matching If-None-Match", async () => {
+    await crawl([file("a", "/a.jpg", "hash-1")]);
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = (etag?: string) => workerFetch("/thumb/id:a/hash-1/sm", { Cookie: cookie, ...(etag ? { "If-None-Match": etag } : {}) });
+    const etag = (await get()).headers.get("ETag")!;
+    expect(etag).toBe('"hash-1-sm"');
+    const cached = await get(etag);
+    expect(cached.status).toBe(304);
+    expect(cached.headers.get("ETag")).toBe(etag);
+    expect(cached.headers.get("Cache-Control")).toContain("immutable");
+    expect((await get('"other"')).status).toBe(200);
+    expect((await get(`W/${etag}`)).status).toBe(304);
+    expect((await workerFetch("/thumb/id:a/hash-1/sm", { "If-None-Match": etag })).status).toBe(401); // 304 needs a session too
+  });
+});
+
+async function workerFetch(path: string, headers: Record<string, string>): Promise<Response> {
+  const { default: worker } = await import("../src/worker/index");
+  return worker.fetch(new Request(`https://photos.test${path}`, { headers }), workerEnv);
+}
+
+describe("GET /api/photos", () => {
+  async function dated() {
+    const names = [["a", "/Trips/2019/a.jpg", "2019-03-15T10:00:00Z"], ["b", "/Trips/2019/b.jpg", "2019-03-15T11:00:00Z"], ["c", "/Trips/2020/c.jpg", "2020-01-31T23:59:59Z"],
+      ["d", "/Trips/2020/d.jpg", "2020-02-01T00:00:00Z"], ["e", "/Home/e.jpg", "2021-06-01T08:00:00Z"]];
+    await crawl(names.map(([n, p]) => file(n, p)), (f) => {
+      f.on.metadata = (id) => fileInfo(mediaInfo({ time: names.find(([n]) => `id:${n}` === id)![2], width: 400, height: 300 }));
+    });
+  }
+  const get = async (query: string, cookie: string) => (await (await call("GET", `/api/photos${query}`, undefined, cookie)).json()) as PhotosResponse;
+  const ids = (r: PhotosResponse) => r.photos.map((p) => p.dropboxId.slice(3));
+
+  it("filters by a half-open date range on the sort date", async () => {
+    await dated();
+    const { cookie } = await signIn("Vi", "viewer");
+    expect(ids(await get("?from=2019-03-15&to=2019-03-16", cookie))).toEqual(["b", "a"]);
+    expect(ids(await get("?from=2020-01-01&to=2020-02-01", cookie))).toEqual(["c"]);
+    expect(ids(await get("?from=2020-02-01", cookie))).toEqual(["e", "d"]);
+    expect(ids(await get("?to=2019-03-15T11:00:00Z", cookie))).toEqual(["a"]);
+    expect(ids(await get("?from=2030-01-01", cookie))).toEqual([]);
+    expect((await call("GET", "/api/photos?from=yesterday", undefined, cookie)).status).toBe(400);
+    expect((await call("GET", "/api/photos?to=2020-13", undefined, cookie)).status).toBe(400);
+  });
+
+  it("combines range, prefix and keyset paging, and carries dimensions", async () => {
+    await dated();
+    const { cookie } = await signIn("Vi", "viewer");
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const res: PhotosResponse = await get(`?prefix=/trips&from=2019-01-01&to=2021-01-01&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, cookie);
+      seen.push(...ids(res));
+      cursor = res.nextCursor;
+      pages++;
+    } while (cursor);
+    expect(seen).toEqual(["d", "c", "b", "a"]);
+    expect(pages).toBe(2);
+    const all = await get("?prefix=/Trips/2019", cookie);
+    expect(all.photos[0]).toMatchObject({ width: 400, height: 300, takenSource: "media_info", thumbState: "done", metaState: "done" });
+    expect(ids(all)).toEqual(["b", "a"]);
+  });
+});
+
+describe("GET /api/photos/{id}", () => {
+  it("returns the metadata, path, date and its source, GPS and states", async () => {
+    await crawl([file("a", "/Pics/A.jpg")], (f) => {
+      f.on.metadata = () => fileInfo(mediaInfo({ time: "2019-07-04T12:34:56Z", width: 40, height: 30, lat: 1.5, lon: 2.5 }));
+    });
+    const [{ id }] = await libraryRows<{ id: number }>("SELECT id FROM photos");
+    const { cookie } = await signIn("Vi", "viewer");
+    expect((await call("GET", `/api/photos/${id}`)).status).toBe(401);
+    const photo = (await (await call("GET", `/api/photos/${id}`, undefined, cookie)).json()) as PhotoDetail;
+    expect(photo).toMatchObject({
+      id, path: "/Pics/A.jpg", kind: "photo", takenAt: "2019-07-04T12:34:56Z", takenSource: "media_info", sortAt: "2019-07-04T12:34:56Z",
+      lat: 1.5, lon: 2.5, width: 40, height: 30, thumbState: "done", metaState: "done", serverModified: "2020-01-02T03:04:05Z", thumbError: null,
+    });
+    expect((await call("GET", "/api/photos/12345", undefined, cookie)).status).toBe(404);
+  });
+});
+
+describe("GET /api/folders", () => {
+  it("lists the child folders with the photos under each, from an index and without deleted rows", async () => {
+    await crawl([
+      file("a", "/Trips/2019/a.jpg"), file("b", "/Trips/2019/Spring/b.jpg"), file("c", "/Trips/2020/c.jpg"), file("d", "/Trips/d.jpg"),
+      file("e", "/Home/e.jpg"), file("f", "/Home/Pets/f.jpg"), file("g", "/Tripsy/g.jpg"), file("r", "/root.jpg"), file("x", "/Trips/2019/x.jpg"),
+    ]);
+    await libraryRows("UPDATE photos SET deleted_at = '2022-01-01T00:00:00Z' WHERE dropbox_id = 'id:x'");
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = async (q: string) => (await (await call("GET", `/api/folders${q}`, undefined, cookie)).json()) as FoldersResponse;
+    expect((await get("")).folders).toEqual([
+      { name: "Home", path: "/home", photos: 2 },
+      { name: "Trips", path: "/trips", photos: 4 },
+      { name: "Tripsy", path: "/tripsy", photos: 1 },
+    ]);
+    expect(await get("?prefix=/trips")).toEqual({
+      prefix: "/trips",
+      folders: [{ name: "2019", path: "/trips/2019", photos: 2 }, { name: "2020", path: "/trips/2020", photos: 1 }],
+    });
+    expect((await get("?prefix=/Trips/2019/")).folders).toEqual([{ name: "Spring", path: "/trips/2019/spring", photos: 1 }]);
+    expect((await get("?prefix=/trips/2020")).folders).toEqual([]);
+    expect((await call("GET", "/api/folders")).status).toBe(401);
+  });
+});
+
+describe("GET /api/photos/{id}/original", () => {
+  it("redirects to a fresh Dropbox link and never caches it", async () => {
+    const fake = await crawl([file("a", "/a.jpg")]);
+    let n = 0;
+    fake.on.link = () => new Response(JSON.stringify({ link: `https://dl.dropboxusercontent.com/temp/${++n}`, metadata: {} }));
+    const [{ id }] = await libraryRows<{ id: number }>("SELECT id FROM photos");
+    expect((await call("GET", `/api/photos/${id}/original`)).status).toBe(401);
+    const { cookie } = await signIn("Vi", "viewer");
+    const one = await call("GET", `/api/photos/${id}/original`, undefined, cookie);
+    expect(one.status).toBe(302);
+    expect(one.headers.get("Location")).toBe("https://dl.dropboxusercontent.com/temp/1");
+    expect(one.headers.get("Cache-Control")).toBe("no-store");
+    expect((await call("GET", `/api/photos/${id}/original`, undefined, cookie)).headers.get("Location")).toBe("https://dl.dropboxusercontent.com/temp/2");
+    expect(fake.all.filter((c) => c.route === "get_temporary_link").map((c) => c.ids)).toEqual([["id:a"], ["id:a"]]);
+  });
+
+  it("answers 404 for an unknown photo or a file gone from Dropbox, and 503 when rate limited", async () => {
+    const fake = await crawl([file("a", "/a.jpg")]);
+    const [{ id }] = await libraryRows<{ id: number }>("SELECT id FROM photos");
+    const { cookie } = await signIn("Vi", "viewer");
+    expect((await call("GET", "/api/photos/999/original", undefined, cookie)).status).toBe(404);
+    fake.on.link = () => notFound();
+    expect((await call("GET", `/api/photos/${id}/original`, undefined, cookie)).status).toBe(404);
+    fake.on.link = () => new Response("{}", { status: 429, headers: { "Retry-After": "5" } });
+    expect((await call("GET", `/api/photos/${id}/original`, undefined, cookie)).status).toBe(503);
+  });
+});
+
+describe("status and retry", () => {
+  it("lists failures with their errors, bounded, and retry needs an editor or owner", async () => {
+    const entries = Array.from({ length: 60 }, (_, i) => file(`f${i}`, `/f${i}.jpg`));
+    const fail = Object.fromEntries(entries.map((e) => [e.id, thumbFail("path", "not_found")]));
+    const fake = await crawl(entries, (f) => {
+      f.on.thumbs = allThumbs(fail);
+      f.on.metadata = (id) => (id === "id:f0" ? notFound() : fileInfo());
+    });
+    const owner = await signIn("Owner", "owner");
+    const s = (await (await call("GET", "/api/status", undefined, owner.cookie)).json()) as Status;
+    expect(s.thumbs).toEqual({ failed: 60 });
+    expect(s.meta).toEqual({ failed: 1, done: 59 });
+    expect(s.failed).toHaveLength(50);
+    expect(s.failed[0]).toMatchObject({ stage: "thumbnail", path: "/f0.jpg", error: "thumbnail path/not_found" });
+    expect(s.failed[1]).toMatchObject({ stage: "metadata", path: "/f0.jpg", error: "not found in Dropbox" });
+
+    const viewer = await signIn("Vi", "viewer");
+    expect((await call("POST", "/api/status/retry", undefined, viewer.cookie)).status).toBe(403);
+    expect((await call("POST", "/api/status/retry")).status).toBe(401);
+    expect(await status()).toMatchObject({ thumbs: { failed: 60 } });
+
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    const editor = await signIn("Ed", "editor");
+    const res = await call("POST", "/api/status/retry", undefined, editor.cookie);
+    expect(await res.json()).toEqual({ retried: 60 });
+    await settle();
+    expect(await status()).toMatchObject({ thumbs: { done: 60 }, meta: { done: 60 }, failed: [] });
+  });
+
+  it("lets an owner retry too", async () => {
+    await crawl([file("a", "/a.jpg")], (f) => {
+      f.on.thumbs = allThumbs({ "id:a": thumbFail("path", "not_found") });
+    });
+    const owner = await signIn("Owner", "owner");
+    expect((await call("POST", "/api/status/retry", undefined, owner.cookie)).status).toBe(200);
+  });
+});

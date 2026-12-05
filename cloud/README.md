@@ -48,3 +48,32 @@ Create an app at https://www.dropbox.com/developers/apps:
 
 Syncing: a webhook, or the 15-minute cron trigger, asks the `Library` to sync. It lists one Dropbox page per Durable
 Object alarm and saves the cursor after every page.
+
+## Thumbnails, dates and the one alarm
+
+The `Library` object has a single alarm. Each time it runs it does, in order: one Dropbox listing page (when a sync is
+due), R2 clean-up, one bounded unit of thumbnails, one bounded unit of metadata, then re-arms while anything is left. A
+429 sets the next alarm to `Retry-After` for everything (the object never sleeps); other errors back off and, after five
+in a row, stop until the next webhook, cron or retry.
+
+- Thumbnails: `files/get_thumbnail_batch` (content host), four photos per alarm (a 2048x1536 and a 640x480 JPEG each,
+  by file id, `bestfit`), written to R2 as `thumbs/<dropbox id>/lg.jpg` and `sm.jpg`. A reply is capped at 16 MB; a bigger
+  one is retried one photo at a time. HEIC and RAW are tried too; files Dropbox cannot convert (and files over 20 MB, which
+  are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported`.
+  The Worker never resizes anything.
+- Metadata: `files/get_metadata` with media info, sixteen files per alarm, four at a time. `taken_at` comes from
+  media info, else a date in the file name, else `server_modified` (`taken_source` says which). Media info Dropbox
+  reports as `pending` is asked again 10, 20, 30 and 40 minutes later, then the best other source is used.
+  Dropbox's `time_taken` is the camera's wall-clock time with a `Z`; the UI shows it without a zone shift.
+- `GET /thumb/<dropbox id>/<version>/sm|lg` (session required; the photo list gives `dropboxId` and `thumbVersion`)
+  streams `thumbs/<dropbox id>/<size>.jpg` from R2 without asking the Library, `Cache-Control: private, max-age=31536000,
+  immutable`, ETag from the version, 404 if the object's stored version differs. `GET /api/photos/<id>/original`
+  redirects to a fresh Dropbox temporary link (valid four hours), never cached.
+- One file Dropbox always errors on cannot stall the queue: a failing batch is retried photo by photo and the photo that
+  fails alone is marked `failed` (same for metadata). If nothing succeeds the error backs off, and after five rounds the
+  photos at the head of the queue are marked `failed` so the rest go on.
+- Failed thumbnails and metadata are listed on the status screen; an editor or owner can put them back with
+  `POST /api/status/retry`.
+- No setup beyond the existing bucket: the scopes `files.metadata.read` and `files.content.read` already cover these calls.
+  A Library created by the listing-only version is upgraded when the object starts (columns, indexes, pending videos
+  set to `unsupported`, a crawl in progress continues); test/upgrade.test.ts runs that path.

@@ -24,7 +24,11 @@ and Cloudflare container.
   - It only dials out: a bearer `RUNNER_TOKEN`, an RPC endpoint and a hibernating WebSocket, as in podpipes.
   - It keeps no store of its own. The Worker's `Library` object is the only implementation of the job
     state machine (podpipes has two and they drift).
-  - Language: Go or Rust, not Python, unless Python is shown to be required.
+  - Language: Go, no Python at runtime. A spike on an M2 Pro ran every stage from Go: SCRFD and ArcFace and
+    SigLIP 2 through `yalue/onnxruntime_go` (cgo, needs `libonnxruntime` installed), HEIC through
+    `gen2brain/heic`, and captions through a `llama-server` child process as podpipes does. On the Mac the
+    face models are fastest on CoreML (NeuralNetwork format) and SigLIP on CPU. Linux with CUDA is not yet tried.
+  - Gemma 4 thinks by default: caption requests need `"chat_template_kwargs":{"enable_thinking":false}`.
 - Text search: a caption and tags per photo are written at index time and searched as text in the Worker,
   so search works while the runner is asleep. Image-embedding search runs on the runner and a query wakes it.
 

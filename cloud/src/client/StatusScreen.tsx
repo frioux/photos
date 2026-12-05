@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import type { Status, User, WorkState } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
+import { useAction } from "./hooks";
 import { go } from "./router";
 
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
@@ -36,18 +37,27 @@ export function StatusScreen({ user }: { user: User }) {
       .catch((e) => setError(errorMessage(e)));
 
   useEffect(() => void load(), []);
-  // Only a crawl in progress is worth watching; otherwise the refresh button will do.
-  const crawling = status?.crawling ?? false;
+  // Work in progress is worth watching (while the page is on screen); otherwise the refresh button will do.
+  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) > 0);
   useEffect(() => {
-    if (!crawling) return;
-    const t = setInterval(() => void load(), 5000);
+    if (!working) return;
+    const t = setInterval(() => document.visibilityState === "visible" && void load(), 10_000);
     return () => clearInterval(t);
-  }, [crawling]);
+  }, [working]);
+
+  const retry = useAction(async () => {
+    await api("POST", "/api/status/retry");
+    await load();
+  });
+  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0);
 
   return (
     <div class="screen">
       <header class="bar">
-        <h1>Photos</h1>
+        <a class="btn small" href="/" onClick={go("/")}>
+          Timeline
+        </a>
+        <h1>Status</h1>
         <a class="btn small" href="/account" onClick={go("/account")}>
           {user.name}
         </a>
@@ -91,6 +101,30 @@ export function StatusScreen({ user }: { user: User }) {
             </section>
             <Counts title="Thumbnails" counts={status.thumbs} />
             <Counts title="Dates and places" counts={status.meta} />
+            {failures > 0 && (
+              <section class="card stack">
+                <h2>Failed ({count(failures)})</h2>
+                <ul class="list">
+                  {status.failed.map((f) => (
+                    <li key={`${f.id}${f.stage}`} class="item col">
+                      <div class="grow path">{f.path}</div>
+                      <div class="muted">
+                        {f.stage}: {f.error}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {failures > status.failed.length && <p class="muted">Showing the first {status.failed.length}.</p>}
+                {user.role !== "viewer" && (
+                  <>
+                    <button class="btn" disabled={retry.busy} onClick={() => void retry.run()}>
+                      Retry failed
+                    </button>
+                    {retry.error && <p class="error">{retry.error}</p>}
+                  </>
+                )}
+              </section>
+            )}
             <Counts title="Faces" counts={status.faces} />
             <button class="btn" onClick={() => void load()}>
               Refresh

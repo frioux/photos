@@ -33,9 +33,11 @@ export async function reset(): Promise<void> {
     for (const t of ["users", "credentials", "challenges", "sessions", "invites"]) state.storage.sql.exec(`DELETE FROM ${t}`);
   });
   await runInDurableObject(libraryStub(), async (_l: Library, state) => {
-    for (const t of ["photos", "sync_state", "exclude_prefixes"]) state.storage.sql.exec(`DELETE FROM ${t}`);
+    for (const t of ["photos", "sync_state", "exclude_prefixes", "r2_trash"]) state.storage.sql.exec(`DELETE FROM ${t}`);
     await state.storage.deleteAlarm();
   });
+  const stored = await workerEnv.BUCKET.list();
+  if (stored.objects.length) await workerEnv.BUCKET.delete(stored.objects.map((o) => o.key));
   http.fetch = () => Promise.reject(new Error("unexpected Dropbox call"));
 }
 
@@ -82,12 +84,45 @@ export const cursorReset = (): Reply => reply({ error_summary: "reset/..", error
 export const serverError = (): Reply => reply("down", 503);
 export const raw = reply;
 
+// ---- thumbnails and metadata ----
+export const thumbBytes = (id: string, size: string) => `${size}:${id}`;
+export const thumbOk = (id: string, size: string) => ({ ".tag": "success", metadata: {}, thumbnail: btoa(thumbBytes(id, size)) });
+export const thumbFail = (tag: string, path?: string) => ({ ".tag": "failure", failure: path ? { ".tag": tag, path: { ".tag": path } } : { ".tag": tag } });
+export const thumbEntries = (entries: unknown[]): Response => new Response(JSON.stringify({ entries }));
+// Every requested thumbnail succeeds, unless `fail` has an answer for the file.
+export const allThumbs = (fail: Record<string, unknown> = {}) => (entries: { path: string; size: string }[]): Response =>
+  thumbEntries(entries.map((e) => fail[e.path] ?? thumbOk(e.path, e.size)));
+
+export interface MediaInfo { time?: string; width?: number; height?: number; lat?: number; lon?: number; kind?: "photo" | "video" }
+export const mediaInfo = (m: MediaInfo = {}) => ({
+  ".tag": "metadata",
+  metadata: {
+    ".tag": m.kind ?? "photo",
+    ...(m.time ? { time_taken: m.time } : {}),
+    ...(m.width ? { dimensions: { width: m.width, height: m.height } } : {}),
+    ...(m.lat !== undefined ? { location: { latitude: m.lat, longitude: m.lon } } : {}),
+  },
+});
+export const fileInfo = (info?: unknown): Response => new Response(JSON.stringify({ ".tag": "file", ...(info ? { media_info: info } : {}) }));
+export const pendingInfo = () => fileInfo({ ".tag": "pending" });
+export const notFound = (): Response => new Response(JSON.stringify({ error_summary: "path/not_found/", error: { ".tag": "path", path: { ".tag": "not_found" } } }), { status: 409 });
+
 let fetches = 0;
 
 // Replays scripted answers to the list calls, in order, and records them. Token requests are answered.
 // When the script runs out the call fails, which freezes a crawl at that point (its retry is armed for later).
+// By default every thumbnail works and every file has no media info. `on.thumbs` answers get_thumbnail_batch (given the entries asked for) and `on.metadata` answers get_metadata
+// (given the file id); `on.link` answers get_temporary_link. Without a handler a call takes the next scripted reply.
+interface Handlers {
+  thumbs?: (entries: { path: string; size: string }[]) => Response | Promise<Response>;
+  metadata?: (id: string) => Response | Promise<Response>;
+  link?: (id: string) => Response | Promise<Response>;
+}
+
 export function fakeDropbox(...script: Reply[]) {
-  const calls: { route: string; cursor?: string }[] = [];
+  const on: Handlers = { thumbs: (entries) => allThumbs()(entries), metadata: () => fileInfo() };
+  const calls: { route: string; cursor?: string; ids?: string[] }[] = [];
+  const all: typeof calls = [];
   const tokens: URLSearchParams[] = [];
   fetches = 0;
   http.fetch = async (url, init) => {
@@ -101,13 +136,20 @@ export function fakeDropbox(...script: Reply[]) {
       }
       return reply({ access_token: "at", expires_in: 14400 })();
     }
+    const sent = init.body ? JSON.parse(String(init.body)) : {};
+    const route = u.pathname.replace("/2/files/", "");
+    const ids = route === "get_thumbnail_batch" ? sent.entries.map((e: { path: string }) => e.path) : sent.path ? [sent.path] : undefined;
+    const call = { route, cursor: sent.cursor, ...(ids ? { ids } : {}) };
+    all.push(call);
+    if (route.startsWith("list_folder")) calls.push(call);
+    const handler = { get_thumbnail_batch: on.thumbs && (() => on.thumbs!(sent.entries)), get_metadata: on.metadata && (() => on.metadata!(sent.path)), get_temporary_link: on.link && (() => on.link!(sent.path)) }[route];
+    if (handler) return handler();
     const next = script.shift();
     if (!next) throw new Error(`unexpected Dropbox call ${u.pathname}`);
-    const sent = init.body ? JSON.parse(String(init.body)) : {};
-    calls.push({ route: u.pathname.replace("/2/files/", ""), cursor: sent.cursor });
     return next();
   };
-  return { calls, tokens, remaining: () => script.length };
+  // `calls` are the listing calls; `all` has every call.
+  return { calls, all, tokens, on, remaining: () => script.length };
 }
 
 // Dropbox no longer honours the refresh token.

@@ -1,6 +1,7 @@
 import { base64url } from "./http";
 
 const API = "https://api.dropboxapi.com";
+const CONTENT = "https://content.dropboxapi.com";
 const AUTHORIZE_URL = "https://www.dropbox.com/oauth2/authorize";
 // Every Dropbox call has a deadline (covering the body read) and a cap on the response it will read.
 const DEADLINE_MS = 20_000;
@@ -27,6 +28,28 @@ export interface Entry {
   server_modified?: string;
 }
 
+// What a Dropbox photo or video says about itself (files/get_metadata with include_media_info).
+export interface MediaMetadata {
+  ".tag"?: "photo" | "video";
+  dimensions?: { width?: number; height?: number };
+  location?: { latitude?: number; longitude?: number };
+  time_taken?: string;
+}
+
+export interface FileMetadata extends Entry {
+  media_info?: { ".tag": "pending" } | { ".tag": "metadata"; metadata?: MediaMetadata };
+}
+
+// One thumbnail asked for in a batch. `id` is a Dropbox file id ("id:...").
+export interface ThumbRequest {
+  id: string;
+  size: "w640h480" | "w2048h1536";
+}
+
+// The answer for one thumbnail: the JPEG, or why not. `unsupported` is a property of the file (extension,
+// image or conversion Dropbox cannot handle), not of this attempt.
+export type ThumbResult = { jpeg: Uint8Array } | { error: string; unsupported: boolean };
+
 export interface Page {
   entries: Entry[];
   cursor: string;
@@ -40,6 +63,20 @@ export class RateLimited extends Error {
   }
 }
 
+// A Dropbox answer other than 200 (and not one of the cases above).
+export class ApiFailure extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+// A response bigger than the cap given to the call.
+export class ResponseTooLarge extends Error {
+  constructor() {
+    super("Dropbox response too large");
+  }
+}
+
 // The saved cursor is no longer valid; list from the start.
 export class CursorReset extends Error {}
 
@@ -50,7 +87,7 @@ export class LinkRevoked extends Error {
   }
 }
 
-async function readCapped(res: Response): Promise<string> {
+async function readCapped(res: Response, max: number): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -59,9 +96,9 @@ async function readCapped(res: Response): Promise<string> {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_RESPONSE) {
+    if (size > max) {
       await reader.cancel();
-      throw new Error("Dropbox response too large");
+      throw new ResponseTooLarge();
     }
     chunks.push(value);
   }
@@ -88,9 +125,9 @@ function retrySeconds(res: Response, text: string): number {
 }
 
 // A bare request: the status and the (capped) text. 429 throws RateLimited.
-async function send(url: string, init: RequestInit): Promise<{ status: number; text: string }> {
+async function send(url: string, init: RequestInit, max = MAX_RESPONSE): Promise<{ status: number; text: string }> {
   const res = await http.fetch(url, { ...init, signal: AbortSignal.timeout(DEADLINE_MS) });
-  const text = await readCapped(res);
+  const text = await readCapped(res, max);
   if (res.status === 429) throw new RateLimited(retrySeconds(res, text));
   return { status: res.status, text };
 }
@@ -152,20 +189,20 @@ export class Dropbox {
     return this.access.token;
   }
 
-  private async rpc(route: string, args: object): Promise<Page> {
+  private async rpc<T = Page>(route: string, args: object, host = API, max = MAX_RESPONSE): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      const { status, text } = await send(`${API}/2/${route}`, {
+      const { status, text } = await send(`${host}/2/${route}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${await this.accessToken()}`, "Content-Type": "application/json" },
         body: JSON.stringify(args),
-      });
-      if (status === 200) return JSON.parse(text) as Page;
+      }, max);
+      if (status === 200) return JSON.parse(text) as T;
       if (status === 401 && attempt === 0) {
         this.access = null; // expired early: refresh and try once more
         continue;
       }
       if (status === 409 && route.endsWith("/continue") && text.includes('"reset"')) throw new CursorReset();
-      throw new Error(`Dropbox ${route} failed (${status}): ${text.slice(0, 300)}`);
+      throw new ApiFailure(status, `Dropbox ${route} failed (${status}): ${text.slice(0, 300)}`);
     }
   }
 
@@ -185,6 +222,51 @@ export class Dropbox {
   listContinue(cursor: string): Promise<Page> {
     return this.rpc("files/list_folder/continue", { cursor });
   }
+
+  // files/get_thumbnail_batch (content host, JSON body): at most 25 entries; files over 20 MB are not converted.
+  // Results come back in request order as base64 JSON. `bestfit` keeps the aspect ratio and lets a portrait
+  // photo use the transposed box. A reply over `max` bytes throws ResponseTooLarge.
+  async thumbnails(requests: ThumbRequest[], max: number): Promise<ThumbResult[]> {
+    const res = await this.rpc<{ entries?: ThumbEntry[] }>(
+      "files/get_thumbnail_batch",
+      { entries: requests.map((r) => ({ path: r.id, format: "jpeg", size: r.size, mode: "bestfit" })) },
+      CONTENT,
+      max,
+    );
+    return requests.map((_, i): ThumbResult => {
+      const e = res.entries?.[i];
+      if (e?.[".tag"] === "success" && e.thumbnail) return { jpeg: fromBase64(e.thumbnail) };
+      const tag = e?.failure?.[".tag"];
+      if (!tag) return { error: "Dropbox returned no thumbnail", unsupported: false };
+      const nested = tag === "path" ? `/${(e!.failure!.path as { ".tag"?: string } | undefined)?.[".tag"] ?? "?"}` : "";
+      return { error: `thumbnail ${tag}${nested}`, unsupported: tag !== "path" };
+    });
+  }
+
+  // files/get_metadata with media info. `id` is a Dropbox file id. A missing file is an ApiFailure with status 409.
+  metadata(id: string): Promise<FileMetadata> {
+    return this.rpc<FileMetadata>("files/get_metadata", { path: id, include_media_info: true });
+  }
+
+  // A link that streams the file for four hours (then 410 Gone).
+  async temporaryLink(id: string): Promise<string> {
+    const r = await this.rpc<{ link?: string }>("files/get_temporary_link", { path: id });
+    if (!r.link) throw new Error("Dropbox returned no link");
+    return r.link;
+  }
+}
+
+interface ThumbEntry {
+  ".tag": "success" | "failure";
+  thumbnail?: string;
+  failure?: { ".tag": string; path?: unknown };
+}
+
+function fromBase64(text: string): Uint8Array {
+  const bin = atob(text);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 // AES-GCM with a key derived from the TOKEN_KEY secret; the result is base64(iv || ciphertext).

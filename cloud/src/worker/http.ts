@@ -4,7 +4,7 @@ import type { Library } from "./library";
 export interface Env {
   DIRECTORY: DurableObjectNamespace<Directory>;
   LIBRARY: DurableObjectNamespace<Library>;
-  // Thumbnails and face crops will live here.
+  // Thumbnails (thumbs/<dropbox id>/lg.jpg and sm.jpg) and, later, face crops.
   BUCKET: R2Bucket;
   ASSETS: Fetcher;
   RP_ID: string;

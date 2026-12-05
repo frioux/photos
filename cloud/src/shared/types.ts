@@ -45,6 +45,14 @@ export interface Passkey {
 
 export type WorkState = "pending" | "done" | "failed" | "unsupported";
 
+// A photo whose thumbnail or metadata could not be had, for the status screen.
+export interface FailedItem {
+  id: number;
+  path: string;
+  stage: "thumbnail" | "metadata";
+  error: string;
+}
+
 export interface Status {
   linked: boolean;
   // A full listing of the account (first crawl, or a reset) is under way.
@@ -57,11 +65,15 @@ export interface Status {
   faces: Partial<Record<WorkState, number>>;
   lastSyncAt: number | null;
   lastError: string | null;
+  // At most the first 50 failures; the counts above hold the totals.
+  failed: FailedItem[];
 }
 
 export interface PhotoRow {
   id: number;
   dropboxId: string;
+  // Names the content: /thumb/<dropboxId>/<thumbVersion>/sm|lg is immutable for as long as it is the same.
+  thumbVersion: string;
   path: string;
   kind: "photo" | "video";
   size: number;
@@ -79,4 +91,26 @@ export interface PhotoRow {
 export interface PhotosResponse {
   photos: PhotoRow[];
   nextCursor: string | null;
+}
+
+// Everything about one photo: the row, plus where and when it was taken.
+export interface PhotoDetail extends PhotoRow {
+  lat: number | null;
+  lon: number | null;
+  serverModified: string;
+  thumbError: string | null;
+  metaError: string | null;
+}
+
+export interface FolderEntry {
+  name: string;
+  // Lower-case path, to pass back as `prefix`.
+  path: string;
+  // Photos and videos anywhere under the folder.
+  photos: number;
+}
+
+export interface FoldersResponse {
+  prefix: string;
+  folders: FolderEntry[];
 }

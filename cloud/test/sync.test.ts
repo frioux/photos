@@ -7,6 +7,8 @@ import {
   reset, revokedDropbox, serverError, settle, signIn,
 } from "./helpers";
 
+// These tests are about the listing; the fake Dropbox answers thumbnails and metadata with the defaults, and
+// `calls` holds only the listing calls (photos.test.ts covers the rest).
 beforeEach(async () => {
   await reset();
   await link();
@@ -52,11 +54,12 @@ describe("the first crawl", () => {
     expect(await paths()).toEqual(["/pics/a.jpg", "/pics/clip.mov", "/pics/h.heic", "/pics/raw.dng"]);
     expect(fake.calls).toEqual([{ route: "list_folder" }, { route: "list_folder/continue", cursor: "c1" }, { route: "list_folder/continue", cursor: "c2" }]);
     const s = await status();
-    expect(s).toMatchObject({ crawling: false, photos: 4, deleted: 0, lastError: null, thumbs: { pending: 4 }, meta: { pending: 4 }, faces: { pending: 4 } });
+    expect(s).toMatchObject({ crawling: false, photos: 4, deleted: 0, lastError: null, thumbs: { done: 3, unsupported: 1 }, meta: { done: 4 }, faces: { pending: 4 } });
     expect(s.lastSyncAt).toBeGreaterThan(0);
     expect((await row("v")).kind).toBe("video");
     expect((await row("a")).kind).toBe("photo");
-    expect((await row("a")).taken_at).toBeNull();
+    // No media info from the fake: the upload time stands in.
+    expect(await row("a")).toMatchObject({ taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" });
   });
 
   it("resumes an interrupted crawl from the saved cursor without duplicates", async () => {
@@ -119,7 +122,8 @@ describe("change tracking", () => {
     await sync();
     await settle();
     const a = await row("a");
-    expect(a).toMatchObject({ content_hash: "h2", thumb_state: "pending", meta_state: "pending", face_state: "pending", taken_at: null, taken_source: null, width: null, lat: null });
+    // Everything derived from the old content is gone and has been derived again from the new.
+    expect(a).toMatchObject({ content_hash: "h2", thumb_state: "done", meta_state: "done", face_state: "pending", taken_at: "2020-01-02T03:04:05Z", taken_source: "modified", width: null, lat: null });
     expect(await row("b")).toMatchObject({ thumb_state: "done", meta_state: "done", taken_at: "2019-01-01T00:00:00Z", width: 10 });
   });
 
@@ -190,6 +194,7 @@ describe("change tracking", () => {
         state.storage.sql.exec("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('want_sync', '1')");
         return page([file("d", "/d.jpg")], "c2")();
       });
+      await l.requestSync();
       await state.storage.deleteAlarm();
       await l.alarm();
       expect(await state.storage.getAlarm()).not.toBeNull();
@@ -376,8 +381,8 @@ describe("the timeline", () => {
     expect(seen).toEqual(["id:p1", "id:p5", "id:p4", "id:p3", "id:p2"]);
     const all = await get("", cookie);
     expect(all.nextCursor).toBeNull();
-    expect(all.photos[0]).toMatchObject({ takenAt: "2021-06-01T00:00:00Z", sortAt: "2021-06-01T00:00:00Z", width: null, thumbState: "pending" });
-    expect(all.photos[4]).toMatchObject({ takenAt: null, sortAt: "2020-01-02T00:00:00Z" });
+    expect(all.photos[0]).toMatchObject({ takenAt: "2021-06-01T00:00:00Z", sortAt: "2021-06-01T00:00:00Z", width: null, thumbState: "done" });
+    expect(all.photos[4]).toMatchObject({ takenAt: "2020-01-02T00:00:00Z", takenSource: "modified", sortAt: "2020-01-02T00:00:00Z" });
   });
 
   it("filters by path prefix and leaves out deleted rows", async () => {
