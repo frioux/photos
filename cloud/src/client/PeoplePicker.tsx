@@ -57,9 +57,21 @@ export function PersonList({ people, onPick, onNew, exclude = [], similar = [] }
     .filter((p) => !p.hidden && !exclude.includes(p.id) && (q ? name(p).toLowerCase().includes(q) : p.name !== null || scores.has(p.id)))
     .sort((a, b) => (scores.get(b.id) ?? -1) - (scores.get(a.id) ?? -1) || name(a).localeCompare(name(b), undefined, { sensitivity: "base" }) || a.id - b.id)
     .slice(0, 50);
+  // Return takes the person of exactly that name, else makes one. The offer to make one sits above the list, where
+  // a long list of near matches cannot push it out of sight.
+  const exact = q ? shown.find((p) => name(p).toLowerCase() === q) : undefined;
+  const enter = () => (exact ? onPick(exact) : q && onNew?.(text.trim()));
   return (
     <div class="stack">
-      <input class="input" placeholder="Type a name" value={text} onInput={(e) => setText(e.currentTarget.value)} aria-label="Find a person" />
+      <input
+        class="input" placeholder="Type a name" value={text} onInput={(e) => setText(e.currentTarget.value)} aria-label="Find a person" enterkeyhint="done"
+        onKeyDown={(e) => e.key === "Enter" && !e.isComposing && enter()}
+      />
+      {onNew && q && !exact && (
+        <button class="btn" onClick={() => onNew(text.trim())}>
+          New person "{text.trim()}"
+        </button>
+      )}
       <ul class="list">
         {shown.map((p) => (
           <li key={p.id}>
@@ -73,11 +85,6 @@ export function PersonList({ people, onPick, onNew, exclude = [], similar = [] }
         ))}
         {shown.length === 0 && <li class="muted">{q ? "Nobody by that name." : "No named people yet."}</li>}
       </ul>
-      {onNew && q && (
-        <button class="btn" onClick={() => onNew(text.trim())}>
-          New person "{text.trim()}"
-        </button>
-      )}
     </div>
   );
 }
