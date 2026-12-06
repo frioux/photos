@@ -239,6 +239,18 @@ describe("cursor reset", () => {
   });
 });
 
+describe("cursor reset in the middle of a full listing", () => {
+  it("tombstones what the abandoned listing saw and the new one does not", async () => {
+    await link();
+    fakeDropbox(page([file("a", "/Pics/a.jpg")], "c1", true), cursorReset(), page([file("b", "/Pics/b.jpg")], "n1"));
+    await sync();
+    await settle();
+    expect((await row("a")).deleted_at).not.toBeNull();
+    expect((await row("b")).deleted_at).toBeNull();
+    expect((await status()).crawling).toBe(false);
+  });
+});
+
 describe("rate limits", () => {
   it("re-arms the alarm for Retry-After instead of sleeping", async () => {
     await seeded();

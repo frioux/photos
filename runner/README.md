@@ -137,8 +137,7 @@ with `faces-eval` on real photos.
 **Two tiers, so a fragment can be absorbed.** An unnamed group made by clustering is provisional, but
 if all groups voted, a face in a fragment of a known person would have its own group-mates for nearest
 neighbours and stay put. So `cluster.Matcher` votes in two tiers. An *anchor* is a face of a person a
-user has placed (a face a user put in them or, when the Worker says so, a named person: see "Protocol
-gaps"). Tier 1: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
+user has placed (a face a user put in them or a person the Worker's `PullPeople` says is named). Tier 1: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
 to that person, from an unnamed group or from nowhere. Tier 2, only for a face that is in no anchored person
 (unassigned, or in a provisional group): the plain rule over every assigned face, which is how an
 unnamed group keeps gaining faces by its own rule. A face in an anchored person moves only by tier 1 and
@@ -309,24 +308,15 @@ Stopping sends SIGTERM to the runner itself (`exec`), which finishes what is in 
 ## Protocol gaps
 
 Closed by the Worker's `Release`, `Extend`, the per-face `model` of `PullFaces`, and the `reassign_ready` and
-`auto_merge` of `Claim` and `Report`: the runner now uses all of them (above), and the workarounds they
-replaced (a pause until the queue drains, a probing `reassign` claim, abandoning unstarted items to their
-lease) are gone.
+`auto_merge` of `Claim` and `Report`, and `PullPeople` (who is named, hidden or gone): the runner now uses
+all of them (above), and the workarounds they replaced (a pause until the queue drains, a probing `reassign`
+claim, abandoning unstarted items to their lease, taking a person as placed only if a user put a face in
+them) are gone.
 
 Open:
 
-1. **The runner cannot see who is named or hidden.** Nothing in RUNNER.md carries it (`PullFaces` has no
-   person data; naming a person does not mark their faces `user`). The runner therefore takes a person
-   as placed only if a user put a face in them, and sends and proposes about hidden people (the Worker
-   refuses `hidden` and does not show them). On the live library this left tier 1 of the voting with no
-   anchors at all (78 people, none with a user-placed face), so a fragment of a named person is not absorbed
-   there. The runner already asks for it: `PullPeople` with `{"since": "", "limit": 1000}` answering
-   `{"people": [{"id": 7, "named": true, "hidden": false}, {"id": 9, "gone": true}], "next": "...", "more": false}`,
-   oldest change first, a person sent again when named, renamed to nothing, hidden, shown or merged away. It
-   uses the answer when there is one (named people anchor the voting; hidden ones are left out of the list and
-   the merges) and, on `invalid`, says so once and carries on with the heuristic.
-2. `Extend` of a `reassign` the Worker does not extend (corrections since its claim) gives the quiet
-   period's end as `lease_until`, earlier than the lease. The runner keeps the longer of the two.
+- `Extend` of a `reassign` the Worker does not extend (corrections since its claim) gives the quiet
+  period's end as `lease_until`, earlier than the lease. The runner keeps the longer of the two.
 
 ## Tests
 
@@ -403,5 +393,4 @@ bake-off.
 - Reassign and clustering are brute force: a pass over 120,000 faces is about 7e12 multiply-adds, untried at that size. The similarity score was timed on synthetic faces, not a real library of that size.
 - The merge threshold 0.62 and the similarity floor 0.30 are reasoned from the 12-photo set and a few live runs, not tuned on a labelled library.
 - `-yield-to-games` was tested against a fake `/proc` only; it has not run on Linux beside a real game, and unloading the face model frees GPU memory only as far as ONNX Runtime releases it.
-- `PullPeople` does not exist on the Worker (see "Protocol gaps"); the code for it runs only against the fake Worker.
 - `Release` and `Extend` against the live Worker: see the live-run note in the report; shutdown with items in flight was only exercised against the fake Worker.

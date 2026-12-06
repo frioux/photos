@@ -110,8 +110,8 @@ review queue at `/people/review`, and the merged-automatically list with Undo on
 choose a person to merge or move faces to put the most alike first (a face is placed by how alike its current person is).
 Upgrading a live Library adds only tables, indexes and one `faces.model` column; test/upgrade.test.ts runs it over git
 HEAD's schema with data.
-The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (one thumbnail
-batch in flight, four metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.
+The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (three thumbnail
+lanes and three metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.
 
 ## Captions and text search
 

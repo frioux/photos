@@ -507,8 +507,10 @@ export class Library extends DurableObject<Env> {
       return { ms: e.seconds * 1000, stop: true };
     }
     if (e instanceof CursorReset && stage === "sync") {
-      // List from the start again; the new listing reconciles by id instead of wiping.
+      // List from the start again; the new listing reconciles by id instead of wiping. It is a new generation:
+      // rows the abandoned listing saw must not count as seen by this one, or what was deleted since stays.
       this.setState("cursor", null);
+      this.setState("listing_gen", null);
       this.setState("want_sync", 1);
       return { ms: 0, stop: false };
     }
@@ -591,7 +593,7 @@ export class Library extends DurableObject<Env> {
   private async thumbStep(dropbox: Dropbox, claimed: Set<number>): Promise<boolean> {
     const rows = this.rows(
       "SELECT id, dropbox_id, size, content_hash, rev FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL ORDER BY id LIMIT ?",
-      THUMB_BATCH + claimed.size,
+      THUMB_BATCH * THUMB_LANES,
     ).filter((r) => !claimed.has(r.id as number)).slice(0, THUMB_BATCH);
     for (const r of rows) claimed.add(r.id as number);
     const todo: Row[] = [];
@@ -604,6 +606,8 @@ export class Library extends DurableObject<Env> {
       this.setState("last_error", null);
       this.setState("work_failures", null);
     }
+    // Their outcomes are written, so they are no longer pending and the set holds only claims in flight.
+    for (const r of rows) claimed.delete(r.id as number);
     return rows.length > 0;
   }
 
@@ -821,7 +825,11 @@ export class Library extends DurableObject<Env> {
         this.sql.exec(`INSERT OR IGNORE INTO r2_trash SELECT dropbox_id FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
         this.sql.exec(`DELETE FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
       }
-      if (removed) this.setState("cursor", null);
+      if (removed) {
+        // A new generation too, as after a cursor reset (see `failed`).
+        this.setState("cursor", null);
+        this.setState("listing_gen", null);
+      }
     });
     if (removed) await this.requestSync();
     else await this.wake(); // the thumbnails of what left are deleted by the alarm
