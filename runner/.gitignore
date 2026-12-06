@@ -1,0 +1,11 @@
+# Model files and local outputs are never committed.
+*.onnx
+*.onnx.data
+*.gguf
+*.part
+*.safetensors
+/runner
+/data/
+/models/
+/out/
+*.test

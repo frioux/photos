@@ -1,0 +1,172 @@
+// Package cluster is brute-force cosine search, nearest-neighbour person
+// assignment and clustering of unassigned faces. Everything is a pure,
+// deterministic function over L2-normalised embeddings: ties break toward the
+// lower index.
+package cluster
+
+import (
+	"sort"
+)
+
+// Dot is the cosine similarity of two L2-normalised vectors.
+func Dot(a, b []float32) float32 {
+	var s float32
+	for i := range a {
+		s += a[i] * b[i]
+	}
+	return s
+}
+
+// Neighbor is a corpus index and its similarity to the query.
+type Neighbor struct {
+	Index int     `json:"index"`
+	Sim   float32 `json:"sim"`
+}
+
+// Nearest returns the k corpus entries most similar to q, best first, skipping
+// those for which skip returns true (skip may be nil).
+func Nearest(q []float32, corpus [][]float32, k int, skip func(i int) bool) []Neighbor {
+	if k <= 0 {
+		return nil
+	}
+	out := make([]Neighbor, 0, k+1)
+	for i, v := range corpus {
+		if skip != nil && skip(i) {
+			continue
+		}
+		s := Dot(q, v)
+		if len(out) == k && s <= out[k-1].Sim {
+			continue // equal similarity keeps the earlier index
+		}
+		out = append(out, Neighbor{i, s})
+		// Insert in order: later indices lose ties, so stop at the first
+		// strictly smaller similarity.
+		for j := len(out) - 1; j > 0 && out[j].Sim > out[j-1].Sim; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+		if len(out) > k {
+			out = out[:k]
+		}
+	}
+	return out
+}
+
+// Assigned is a face whose person is known.
+type Assigned struct {
+	Vec    []float32
+	Person int64
+}
+
+// AssignOptions are the assignment rule's parameters.
+type AssignOptions struct {
+	K      int     // neighbours that must agree (default 5)
+	MinSim float32 // best similarity must reach this (default 0.5)
+	// Rejected people are never proposed for this face.
+	Rejected map[int64]bool
+}
+
+// Assign proposes a person for a face: the K nearest assigned faces, leaving
+// out those of rejected people, must all belong to one person and the nearest
+// must be at least MinSim similar. With fewer than K assigned faces in the
+// library the rule applies to those there are. ok is false when there is no
+// proposal. Matching faces rather than a per-person centroid lets one person
+// span ages.
+func Assign(q []float32, assigned []Assigned, o AssignOptions) (person int64, sim float32, ok bool) {
+	if o.K == 0 {
+		o.K = 5
+	}
+	if o.MinSim == 0 {
+		o.MinSim = 0.5
+	}
+	corpus := make([][]float32, len(assigned))
+	for i, a := range assigned {
+		corpus[i] = a.Vec
+	}
+	nn := Nearest(q, corpus, o.K, func(i int) bool { return o.Rejected[assigned[i].Person] })
+	if len(nn) == 0 || nn[0].Sim < o.MinSim {
+		return 0, 0, false
+	}
+	person = assigned[nn[0].Index].Person
+	for _, n := range nn[1:] {
+		if assigned[n.Index].Person != person {
+			return 0, 0, false
+		}
+	}
+	return person, nn[0].Sim, true
+}
+
+// Options are the clustering parameters.
+type Options struct {
+	K       int     // neighbours considered per face (default 10)
+	MaxDist float32 // largest cosine distance (1 - similarity) of a link (default 0.6)
+	MinSize int     // smallest cluster kept (default 5)
+}
+
+// Cluster groups vectors. Two faces are linked when each is among the other's
+// K nearest and their cosine distance is at most MaxDist; clusters are the
+// connected components of those links, and those smaller than MinSize are
+// dropped (their faces stay unassigned). Requiring the link to be mutual
+// keeps one common face from chaining two people together. Members are in
+// ascending order and clusters are ordered by their first member.
+func Cluster(vecs [][]float32, o Options) [][]int {
+	if o.K == 0 {
+		o.K = 10
+	}
+	if o.MaxDist == 0 {
+		o.MaxDist = 0.6
+	}
+	if o.MinSize == 0 {
+		o.MinSize = 5
+	}
+	n := len(vecs)
+	knn := make([]map[int]bool, n)
+	for i, v := range vecs {
+		nn := Nearest(v, vecs, o.K, func(j int) bool { return j == i })
+		m := make(map[int]bool, len(nn))
+		for _, x := range nn {
+			if 1-x.Sim <= o.MaxDist {
+				m[x.Index] = true
+			}
+		}
+		knn[i] = m
+	}
+	parent := make([]int, n)
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	for i := 0; i < n; i++ {
+		for j := range knn[i] {
+			if j > i && knn[j][i] {
+				ri, rj := find(i), find(j)
+				if ri != rj {
+					if ri < rj {
+						parent[rj] = ri
+					} else {
+						parent[ri] = rj
+					}
+				}
+			}
+		}
+	}
+	groups := map[int][]int{}
+	for i := 0; i < n; i++ {
+		r := find(i)
+		groups[r] = append(groups[r], i)
+	}
+	var out [][]int
+	for _, g := range groups {
+		if len(g) >= o.MinSize {
+			out = append(out, g)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a][0] < out[b][0] })
+	return out
+}

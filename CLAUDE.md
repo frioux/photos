@@ -37,6 +37,9 @@ and Cloudflare container.
 - Sockets hibernate (`ctx.acceptWebSocket`); never poll a Durable Object.
 - Unknown is NULL, never 0.
 - Index what age-out and queue scans read.
+- After a deploy, check the `Library` object is running the new code (call a method the old build lacks). On
+  2026-12-05 a deploy followed five seconds later by `wrangler secret put` left the busy object on the old build
+  for 15 minutes, until a second `wrangler deploy`. Set secrets before deploying, not after.
 
 ## Code principles
 Simplicity first. Private by default. Minimal interface. Finish the job: no TODO stubs.

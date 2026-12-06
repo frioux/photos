@@ -1,0 +1,170 @@
+// Package decode turns an image file into an upright RGBA image plus the
+// metadata the index keeps: capture time, GPS and dimensions.
+package decode
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"os"
+
+	"github.com/gen2brain/heic"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
+)
+
+// MaxFileBytes caps what Open reads.
+const MaxFileBytes = 512 << 20
+
+// GPS is a position from EXIF.
+type GPS struct {
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
+}
+
+// Meta is what the file says about itself. Unknown is nil or zero, never a
+// made-up value.
+type Meta struct {
+	Format string `json:"format"`
+	// Width and Height are of the oriented image.
+	Width  int `json:"width"`
+	Height int `json:"height"`
+	// Orientation is the EXIF value (1-8), 0 when absent.
+	Orientation int `json:"orientation"`
+	// Rotated is true when this package rotated or flipped the pixels for
+	// Orientation. HEIC files are rotated by the decoder (irot box) and the
+	// EXIF value is not applied a second time.
+	Rotated bool `json:"rotated"`
+	// TakenLocal is the capture wall-clock time as written, "2006-01-02T15:04:05".
+	TakenLocal string `json:"taken_local,omitempty"`
+	// UTCOffset is "+02:00" when the file records it.
+	UTCOffset string `json:"utc_offset,omitempty"`
+	GPS       *GPS   `json:"gps,omitempty"`
+}
+
+// Image is a decoded, upright picture.
+type Image struct {
+	RGBA *image.RGBA
+	Meta Meta
+}
+
+// Open reads and decodes a file.
+func Open(path string) (*Image, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxFileBytes {
+		return nil, fmt.Errorf("%s: larger than %d bytes", path, MaxFileBytes)
+	}
+	img, err := Decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return img, nil
+}
+
+func isHEIF(data []byte) bool {
+	if len(data) < 12 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	switch string(data[8:12]) {
+	case "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1":
+		return true
+	}
+	return false
+}
+
+// Decode decodes image bytes in any supported format, applying EXIF
+// orientation.
+func Decode(data []byte) (*Image, error) {
+	var src image.Image
+	var format string
+	var err error
+	heif := isHEIF(data)
+	if heif {
+		src, err = heic.Decode(bytes.NewReader(data))
+		format = "heic"
+	} else {
+		src, format, err = image.Decode(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	meta := Meta{Format: format}
+	readExif(data, &meta)
+	rgba := toRGBA(src)
+	// HEIF carries its rotation in an irot box, which the decoder applies.
+	if !heif && meta.Orientation > 1 && meta.Orientation <= 8 {
+		rgba = orient(rgba, meta.Orientation)
+		meta.Rotated = true
+	}
+	meta.Width, meta.Height = rgba.Bounds().Dx(), rgba.Bounds().Dy()
+	return &Image{RGBA: rgba, Meta: meta}, nil
+}
+
+// toRGBA converts to a zero-origin RGBA, flattening transparency onto white.
+func toRGBA(src image.Image) *image.RGBA {
+	b := src.Bounds()
+	if r, ok := src.(*image.RGBA); ok && b.Min == (image.Point{}) {
+		return r
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	opaque := false
+	if o, ok := src.(interface{ Opaque() bool }); ok {
+		opaque = o.Opaque()
+	}
+	if !opaque {
+		draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+	} else {
+		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
+	}
+	return dst
+}
+
+// orient applies an EXIF orientation value to produce an upright image.
+func orient(src *image.RGBA, o int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	nw, nh := w, h
+	if o >= 5 {
+		nw, nh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < h; y++ {
+		row := src.Pix[y*src.Stride : y*src.Stride+w*4]
+		for x := 0; x < w; x++ {
+			var dx, dy int
+			switch o {
+			case 2:
+				dx, dy = w-1-x, y
+			case 3:
+				dx, dy = w-1-x, h-1-y
+			case 4:
+				dx, dy = x, h-1-y
+			case 5:
+				dx, dy = y, x
+			case 6:
+				dx, dy = h-1-y, x
+			case 7:
+				dx, dy = h-1-y, w-1-x
+			case 8:
+				dx, dy = y, w-1-x
+			}
+			copy(dst.Pix[dy*dst.Stride+dx*4:dy*dst.Stride+dx*4+4], row[x*4:x*4+4])
+		}
+	}
+	return dst
+}
