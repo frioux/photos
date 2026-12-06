@@ -505,3 +505,32 @@ describe("indexes and settings", () => {
     expect(await alarmAt()).toBe(at);
   });
 });
+
+describe("a request pulls forward an alarm armed for later", () => {
+  const later = (ms: number) => runInDurableObject(libraryStub(), (_l: Library, state) => state.storage.setAlarm(Date.now() + ms));
+
+  it("indexes a new upload at once while a metadata retry is armed 30 minutes out", async () => {
+    await seeded();
+    await libraryRows("UPDATE photos SET meta_state = 'pending', meta_after = ? WHERE dropbox_id = 'id:a'", Date.now() + 30 * 60_000);
+    await later(30 * 60_000);
+    fakeDropbox(page([file("d", "/Pics/d.png")], "c2"));
+    await sync();
+    expect(await row("d")).toMatchObject({ dropbox_id: "id:d", thumb_state: "done" });
+    expect(await row("a")).toMatchObject({ meta_state: "pending" }); // its own wait is kept
+    expect(await alarmAt()).toBeGreaterThan(Date.now() + 20 * 60_000);
+  });
+
+  it("indexes a new upload at once while the caption cap is 0 and the alarm waits for midnight", async () => {
+    await seeded();
+    await runInDurableObject(libraryStub(), (l: Library) => void ((l as unknown as { env: { ANTHROPIC_API_KEY: string } }).env.ANTHROPIC_API_KEY = "sk-ant-test"));
+    const { cookie } = await signIn("Owner", "owner");
+    expect((await call("PUT", "/api/captions/cap", { perDay: 0 }, cookie)).status).toBe(200);
+    await settle();
+    const midnight = Date.parse(new Date().toISOString().slice(0, 10)) + 86_400_000;
+    expect(await alarmAt()).toBe(midnight);
+    fakeDropbox(page([file("d", "/Pics/d.png")], "c2"));
+    await sync();
+    expect(await row("d")).toMatchObject({ dropbox_id: "id:d", thumb_state: "done" });
+    expect(await alarmAt()).toBe(midnight);
+  });
+});

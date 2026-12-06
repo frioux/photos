@@ -1,4 +1,5 @@
 import type { PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, PhotoFace } from "../shared/types";
+import { oneLine } from "./http";
 import { int, invalid, list, num, obj, str } from "./rpc";
 
 type Row = Record<string, SqlStorageValue>;
@@ -504,7 +505,7 @@ export class FaceStore {
       if (!before) throw new Error("not found: person");
       if (name !== undefined) {
         if (name !== null && typeof name !== "string") throw new Error("invalid name");
-        const n = name === null ? "" : name.trim().replace(/\s+/g, " ");
+        const n = name === null ? "" : oneLine(name);
         if (n.length > 100) throw new Error("invalid name: at most 100 characters");
         this.db.rows("UPDATE people SET name = ? WHERE id = ?", n || null, id);
       }

@@ -1,6 +1,9 @@
 package runloop
 
 import (
+	"image"
+	"image/color"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -728,5 +731,29 @@ func TestAScoreIsClampedToWhatTheWorkerAccepts(t *testing.T) {
 	}
 	if fw.reassignDone != 1 || len(fw.callsOf("Fail")) != 0 {
 		t.Fatalf("the pass failed: done %d, %d Fail calls", fw.reassignDone, len(fw.callsOf("Fail")))
+	}
+}
+
+// A picture format whose decoder panics after its header reads fine, as a corrupt HEIC or TIFF can.
+func init() {
+	image.RegisterFormat("panicfmt", "PANICFMT", func(io.Reader) (image.Image, error) { panic("corrupt picture") },
+		func(io.Reader) (image.Config, error) {
+			return image.Config{ColorModel: color.RGBAModel, Width: 10, Height: 10}, nil
+		})
+}
+
+func TestADecoderPanicDoesNotLeakTheRenderSlot(t *testing.T) {
+	fw := newFake(t)
+	const bad = 5 // more than the semaphore's capacity
+	for id := int64(1); id <= bad; id++ {
+		fw.addRenderPhoto(id, []byte("PANICFMT"))
+	}
+	fw.addRenderPhoto(bad+1, testJPEG(50, 50))
+	g := newRig(t, fw, nil, Config{Kinds: []string{"render"}, Workers: 3, StopAfter: bad + 1}) // two slots
+	if err := g.run(); err != nil {                                                            // fails the test if the runner never finishes
+		t.Fatal(err)
+	}
+	if p := fw.photo(bad + 1); p.state["render"] != "done" {
+		t.Fatalf("the normal photo after the panics: %v", p.state)
 	}
 }

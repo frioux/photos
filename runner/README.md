@@ -72,7 +72,9 @@ Downloaded on first use to the data dir (`-data-dir`, `$PHOTOS_RUNNER_DATA`, def
 `os.UserCacheDir()/photos-runner`), resumable through `.part` files, size-capped at the pinned size,
 stall-guarded, and verified against the pinned SHA-256 before being moved into place. URLs are pinned
 to commits of the Hugging Face repos. `runner models` lists them, `runner models download <names>`
-fetches, `runner models verify` re-hashes. Every result records the set name and a version string.
+fetches, `runner models verify` re-hashes. Starting the runner checks only that each file has the
+pinned size, so when a model fails to load in a strange way, run `runner models verify` first: it hashes
+the files and names the one that is wrong. Every result records the set name and a version string.
 
 | Set | What | Size | Licence |
 | --- | --- | --- | --- |
@@ -235,7 +237,7 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
 while away), after each batch it pulls again (without vectors; it produced them), applying `gone`
 markers, user moves and rejections. A face it has no vector for (another runner made it) makes it pull
 everything again. A missing or damaged cache is rebuilt from the Worker. The cache is written at most
-once a minute and at exit. Each face carries the `model` `PullFaces` reports, and only faces of the
+once every ten minutes and at exit. Each face carries the `model` `PullFaces` reports, and only faces of the
 runner's own model are ever handed to assignment, clustering and similarity. The mirror also keeps the
 "different people" decisions (`PullDifferent`, with its watermark in the cache).
 

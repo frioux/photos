@@ -245,16 +245,26 @@ func (r *Runner) render(ctx context.Context, it item) error {
 		return ctx.Err()
 	}
 	t0 = time.Now()
-	img, err := decode.Open(path)
+	// The slot is held only for the decode and encode, and given back even if a decoder panics.
+	var img *decode.Image
+	var lg, sm []byte
+	err = func() error {
+		defer func() { <-r.cpu }()
+		var err error
+		img, err = decode.Open(path)
+		if err != nil {
+			return permanent("not a decodable image: %v", err)
+		}
+		var err1, err2 error
+		lg, _, _, err1 = render.JPEG(img.RGBA, render.Lg)
+		sm, _, _, err2 = render.JPEG(img.RGBA, render.Sm)
+		if err := errors.Join(err1, err2); err != nil {
+			return fmt.Errorf("render: %w", err)
+		}
+		return nil
+	}()
 	if err != nil {
-		<-r.cpu
-		return permanent("not a decodable image: %v", err)
-	}
-	lg, _, _, err1 := render.JPEG(img.RGBA, render.Lg)
-	sm, _, _, err2 := render.JPEG(img.RGBA, render.Sm)
-	<-r.cpu
-	if err := errors.Join(err1, err2); err != nil {
-		return fmt.Errorf("render: %w", err)
+		return err
 	}
 	meta := img.Meta
 	img = nil

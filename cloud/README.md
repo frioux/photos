@@ -66,7 +66,9 @@ Object alarm and saves the cursor after every page.
 The `Library` object has a single alarm. Each time it runs it does, in order: one Dropbox listing page (when a sync is
 due), R2 clean-up, then thumbnail units (three lanes) and metadata units (three lanes), side by side, unit after unit, for up to about 20 seconds, then re-arms while anything is left. A
 429 sets the next alarm to `Retry-After` for everything (the object never sleeps); other errors back off and, after five
-in a row, stop until the next webhook, cron or retry.
+in a row, stop until the next webhook, cron or retry. A webhook, the cron, a retry or a setting change arms the alarm
+for now even when it is armed for later (a metadata retry, the caption cap's midnight); only a rate-limit or back-off wait
+(`wait_until`) is left alone.
 
 - Thumbnails: `files/get_thumbnail_batch` (content host), three photos per call, three calls at once (a 2048x1536 and a 640x480 JPEG each,
   by file id, `bestfit`), written to R2 as `thumbs/<dropbox id>/lg.jpg` and `sm.jpg`. A reply is capped at 6 MB (memory arithmetic in `library.ts`); a bigger

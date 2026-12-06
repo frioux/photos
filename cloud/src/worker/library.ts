@@ -9,7 +9,7 @@ import {
 } from "./dropbox";
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { BUILD_ID, checkBuild } from "./build";
-import { base64url, type Env } from "./http";
+import { base64url, type Env, oneLine } from "./http";
 import { dateFromName, DAY, plausible, rank } from "./capture";
 import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
@@ -308,8 +308,8 @@ export class Library extends DurableObject<Env> {
   }
 
   // ---- sync ----
-  // Asks for a sync. A sync already pending (an alarm is armed, even for a rate-limit wait) or running absorbs
-  // the ask: the running one looks again when it finishes.
+  // Asks for a sync. A sync running absorbs the ask (it looks again when it finishes), and a rate-limit or
+  // error back-off wait is not hurried; an alarm armed for anything else is pulled forward.
   async requestSync(): Promise<void> {
     if (!this.getState("refresh_token")) return;
     this.setState("want_sync", 1);
@@ -319,9 +319,13 @@ export class Library extends DurableObject<Env> {
     await this.wake();
   }
 
-  // Arms the alarm for now unless one is already armed (a wait for later is not hurried).
+  // Arms the alarm for now, pulling forward one armed for later (a metadata retry, the caption cap's midnight) so a
+  // webhook or the cron is never stuck behind it. The one wait that is not hurried is a deliberate one: a Dropbox
+  // rate limit or an error back-off, recorded by `alarm` as `wait_until`.
   private async wake(): Promise<void> {
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
+    const armed = await this.ctx.storage.getAlarm();
+    if (armed !== null && Number(this.getState("wait_until")) > Date.now()) return;
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
   private async dropbox(): Promise<Dropbox | null> {
@@ -339,6 +343,7 @@ export class Library extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     let delay = 0;
+    this.setState("wait_until", null); // whatever was waited for is over
     try {
       const dropbox = await this.dropbox();
       let halt = false;
@@ -400,7 +405,11 @@ export class Library extends DurableObject<Env> {
     this.flushWake();
     // An alarm handler that throws is retried a few times and then dropped: always finish by arming it.
     const wanted = [this.nextWorkAt(), this.captions.nextAt()].filter((x): x is number => x !== null);
-    if (wanted.length) await this.ctx.storage.setAlarm(Math.max(Math.min(...wanted), Date.now() + delay));
+    if (wanted.length) {
+      // A wait that failures asked for (Retry-After, back-off) is remembered so `wake` leaves it alone.
+      if (delay > 0) this.setState("wait_until", Date.now() + delay);
+      await this.ctx.storage.setAlarm(Math.max(Math.min(...wanted), Date.now() + delay));
+    }
   }
 
   // When the alarm should next run: now while a sync, clean-up, thumbnail or metadata unit is waiting, later when
@@ -1101,7 +1110,7 @@ export class Library extends DurableObject<Env> {
       if (!Number.isInteger(body.personId) || (body.personId as number) < 1) throw new Error("invalid personId");
       change.personId = body.personId as number;
     } else if (body.newPerson !== undefined) {
-      const name = typeof body.newPerson === "string" ? body.newPerson.trim().replace(/\s+/g, " ") : "";
+      const name = typeof body.newPerson === "string" ? oneLine(body.newPerson) : "";
       if (!name || name.length > 100) throw new Error("invalid newPerson: a name of 1 to 100 characters");
       change.newPerson = name;
     } else if (body.reject === true) change.reject = true;

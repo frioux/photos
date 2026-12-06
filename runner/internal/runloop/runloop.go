@@ -410,8 +410,11 @@ func (r *Runner) setPhase(ctx context.Context, p string) {
 	r.sendReport(ctx)
 }
 
+// saveEvery is how often the face cache is rewritten at most; it is disposable, and Run saves it at exit.
+const saveEvery = 10 * time.Minute
+
 func (r *Runner) saveMirror(force bool) {
-	if r.mir == nil || (!force && time.Since(r.lastSave) < time.Minute) {
+	if r.mir == nil || (!force && time.Since(r.lastSave) < saveEvery) {
 		return
 	}
 	if err := r.mir.Save(); err != nil {
