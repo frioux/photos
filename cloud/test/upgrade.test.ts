@@ -338,3 +338,113 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
     await state.storage.deleteAlarm();
   });
 });
+
+// The people and faces tables exactly as git HEAD creates them (no per-face model, no similarity, decisions or merge log).
+const HEAD_PEOPLE_SCHEMA = `
+  CREATE TABLE people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, hidden INTEGER NOT NULL DEFAULT 0, cover_face_id INTEGER);
+  CREATE TABLE faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id INTEGER NOT NULL,
+    x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+    det_score REAL NOT NULL,
+    embedding BLOB NOT NULL,
+    person_id INTEGER,
+    assigned_by TEXT,
+    assign_score REAL,
+    rev INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0,
+    gone_at INTEGER
+  );
+  CREATE TABLE face_rejections (face_id INTEGER NOT NULL, person_id INTEGER NOT NULL, PRIMARY KEY (face_id, person_id)) WITHOUT ROWID;
+  CREATE TABLE face_trash (face_id INTEGER PRIMARY KEY);
+  CREATE INDEX faces_person ON faces (person_id, photo_id) WHERE gone = 0;
+  CREATE INDEX faces_cover ON faces (person_id, det_score DESC) WHERE gone = 0;
+  CREATE INDEX faces_photo ON faces (photo_id) WHERE gone = 0;
+  CREATE INDEX faces_rev ON faces (rev, id);
+  CREATE INDEX faces_gone ON faces (gone_at) WHERE gone = 1;
+  CREATE INDEX face_rejections_person ON face_rejections (person_id);
+`;
+
+it("upgrades git HEAD's people and faces tables in place: the model column, the new tables, and merging over the old rows", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-merging"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    for (const t of ["people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "auto_merges"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    sql.exec("DELETE FROM sync_state");
+    sql.exec("DELETE FROM photos");
+    for (const stmt of HEAD_PEOPLE_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
+    const unit = (i: number) => {
+      const v = new Float32Array(512);
+      v[i] = 1;
+      return v.buffer as ArrayBuffer;
+    };
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      sql.exec(
+        `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, meta_state, face_state, face_model)
+         VALUES (?, ?, ?, 'r', ?, 10, '2020-01-02T03:04:05Z', 'photo', 'done', 'done', 'done', 'buffalo_l@1')`,
+        `id:u${n}`, `/u/${n}.jpg`, `/u/${n}.jpg`, `h-u${n}`,
+      );
+    }
+    // Mum (named, two faces the user placed), a five-face group nobody has named, a hidden stranger, one rejection.
+    sql.exec("INSERT INTO people (name, hidden, cover_face_id) VALUES ('Mum', 0, 1), (NULL, 0, 3), ('Stranger', 1, 8)");
+    const face = (id: number, photo: number, person: number | null, by: string | null) =>
+      sql.exec(
+        "INSERT INTO faces (id, photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev) VALUES (?, ?, 0.1, 0.1, 0.2, 0.2, 0.9, ?, ?, ?, ?)",
+        id, photo, unit(id), person, by, id,
+      );
+    face(1, 1, 1, "user"); face(2, 2, 1, "user");
+    for (const id of [3, 4, 5, 6, 7]) face(id, id - 1, 2, "auto");
+    face(8, 8, 3, "user");
+    sql.exec("INSERT INTO face_rejections (face_id, person_id) VALUES (3, 3)");
+    sql.exec("INSERT INTO sync_state (key, value) VALUES ('face_rev', '8')");
+
+    const lib = new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    const names = (q: string) => rows(q).map((r) => r.name);
+    expect(names("SELECT name FROM pragma_table_info('faces')")).toContain("model");
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "auto_merges"]));
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(
+      expect.arrayContaining(["person_similarity_a", "person_similarity_b", "person_similarity_score", "person_different_b", "auto_merges_into"]),
+    );
+    // Nothing was lost.
+    expect(rows("SELECT COUNT(*) AS n FROM faces")).toEqual([{ n: 8 }]);
+    expect(rows("SELECT id, name, hidden, cover_face_id FROM people ORDER BY id")).toEqual([
+      { id: 1, name: "Mum", hidden: 0, cover_face_id: 1 }, { id: 2, name: null, hidden: 0, cover_face_id: 3 }, { id: 3, name: "Stranger", hidden: 1, cover_face_id: 8 },
+    ]);
+    expect(rows("SELECT face_id, person_id FROM face_rejections")).toEqual([{ face_id: 3, person_id: 3 }]);
+    expect(lib.listPeople(false).people.map((p) => [p.name, p.faces])).toEqual([["Mum", 2], [null, 5]]);
+
+    // The runner is told the model of faces made before faces kept one: their photo's.
+    const pull = (await lib.runnerCall("PullFaces", { embeddings: false })) as { result: { faces: { id: number; model: string }[] } };
+    expect(pull.result.faces.map((f) => f.model)).toEqual(Array(8).fill("buffalo_l@1"));
+    // New faces carry their own.
+    const claim = (await lib.runnerCall("Claim", { kinds: ["faces"], limit: 1 })) as { result: { items: { photo_id: number }[]; reassign_ready: boolean; auto_merge: boolean } };
+    expect(claim.result).toMatchObject({ items: [], reassign_ready: false, auto_merge: true });
+
+    // The new work runs over the old rows: the similarity list, a refused pair, and an automatic merge with its undo.
+    const call = async (method: string, args: unknown) => ((await lib.runnerCall(method, args)) as { result: any }).result;
+    expect(await call("SimilarityReplace", { generation: 1, final: true, pairs: [{ person_a: 2, person_b: 1, score: 0.8, faces_a: [3, 4, 1], faces_b: [1] }, { person_a: 1, person_b: 3, score: 0.7, faces_a: [], faces_b: [] }] })).toEqual({ stored: 2, skipped: 0, live: true });
+    expect(lib.similarPeople(1, 10).map((s) => [s.person.id, s.mine, s.theirs])).toEqual([[2, [1], [3, 4]]]); // the hidden one is left out; faces of the other person only
+    const refused = await call("ProposeMerges", { merges: [{ person_a: 1, person_b: 3, score: 0.7 }] });
+    expect(refused.refused).toEqual([{ index: 0, reason: "hidden" }]);
+    const merged = await call("ProposeMerges", { merges: [{ person_a: 1, person_b: 2, score: 0.8 }] });
+    expect(merged.applied).toEqual([{ from: 2, into: 1, faces: 5 }]);
+    expect(rows("SELECT person_id, assigned_by, COUNT(*) AS n FROM faces GROUP BY 1, 2 ORDER BY 1, 2")).toEqual([
+      { person_id: 1, assigned_by: "auto", n: 5 }, { person_id: 1, assigned_by: "user", n: 2 }, { person_id: 3, assigned_by: "user", n: 1 },
+    ]);
+    const [m] = lib.autoMerges().merges;
+    const fresh = lib.undoAutoMerge(m.id, "u1");
+    expect(fresh).toMatchObject({ name: null, faces: 5 });
+    expect(rows("SELECT person_a, person_b FROM person_different")).toEqual([{ person_a: 1, person_b: fresh.id }]);
+    expect((await call("PullFaces", { since: "", embeddings: false })).faces.find((f: { id: number }) => f.id === 3)).toMatchObject({ person_id: fresh.id, assigned_by: "auto", rejected: [1, 3] });
+
+    // Starting again on the upgraded database changes nothing.
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT COUNT(*) AS n FROM faces")).toEqual([{ n: 8 }]);
+    expect(rows("SELECT COUNT(*) AS n FROM person_different")).toEqual([{ n: 1 }]);
+    await state.storage.deleteAlarm();
+  });
+});

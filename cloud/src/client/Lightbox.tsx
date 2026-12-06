@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { FaceCorrectionResult, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { Crop, PersonList, usePeople } from "./PeoplePicker";
+import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
 import { go } from "./router";
 
@@ -23,6 +23,8 @@ function when(detail: PhotoDetail): string {
 // The face the viewer picked: who it is, and (for editors) a way to say who it should be.
 function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: boolean; onChanged: () => void; onClose: () => void }) {
   const people = usePeople();
+  // Without per-face scores, the face is placed by how alike the person it is now in is to the others.
+  const similar = useSimilar(edit ? face.personId : null);
   const [choosing, setChoosing] = useState(false);
   const [error, setError] = useState("");
   const change = async (body: Record<string, unknown>) => {
@@ -61,7 +63,7 @@ function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: 
       )}
       {edit && choosing && (
         <>
-          <PersonList people={people ?? []} exclude={face.personId === null ? [] : [face.personId]} onPick={(p) => void change({ personId: p.id })} onNew={(name) => void change({ newPerson: name })} />
+          <PersonList people={people ?? []} similar={similar} exclude={face.personId === null ? [] : [face.personId]} onPick={(p) => void change({ personId: p.id })} onNew={(name) => void change({ newPerson: name })} />
           <button class="btn small" onClick={() => setChoosing(false)}>
             Cancel
           </button>

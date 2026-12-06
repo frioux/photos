@@ -1,7 +1,7 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
 import { plausible, rank, SOURCE_RANK } from "./capture";
 import { FaceStore, parseNewFaces, type Db } from "./faces";
-import { int, invalid, num, RpcError, str, type Args } from "./rpc";
+import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
 
 // Names the content of a photo in thumbnail URLs and in the R2 object's metadata: it changes when the content does.
 export const thumbVersion = (contentHash: unknown, rev: unknown): string => String(contentHash ?? rev).slice(0, 16);
@@ -130,6 +130,86 @@ export class Work {
     return after > t ? after : null;
   }
 
+  // True when a `claim` of `reassign` would get the pass now: wanted, its quiet period over, nobody holding it.
+  reassignReady(): boolean {
+    const seq = Number(this.db.getState("reassign_seq")) || 0;
+    return seq > (Number(this.db.getState("reassign_done")) || 0) && (Number(this.db.getState("reassign_after")) || 0) <= this.now();
+  }
+
+  // ---- giving back and extending ----
+
+  // The claims a Release or Extend names: `{kind, photo_id, attempt, version}`, or `{kind: "reassign", attempt}`.
+  private claims(a: Args): Args[] {
+    const items = list(a.items, "items", MAX_CLAIM);
+    if (!items.length) throw invalid("items: expected at least one claim");
+    return items.map((raw, i) => {
+      const c = obj(raw, `items[${i}]`);
+      const kind = str(c.kind, `items[${i}].kind`, 20);
+      if (kind !== "reassign" && !isKind(kind)) throw invalid(`items[${i}].kind: unknown kind ${kind}`);
+      int(c.attempt, `items[${i}].attempt`);
+      if (kind !== "reassign") {
+        int(c.photo_id, `items[${i}].photo_id`);
+        str(c.version, `items[${i}].version`, 64);
+      }
+      return c;
+    });
+  }
+
+  // Applies `act` to each claim that is still the current one; a stale one (claimed again, changed, finished) is
+  // reported in `stale` and does not stop the others.
+  private eachClaim(a: Args, act: (kind: string, c: Args, i: number) => void): { index: number; message: string }[] {
+    const stale: { index: number; message: string }[] = [];
+    this.claims(a).forEach((c, i) => {
+      try {
+        const kind = c.kind as string;
+        if (kind === "reassign") this.reassignCurrent(c);
+        else this.current(kind as keyof typeof KINDS, c);
+        act(kind, c, i);
+      } catch (e) {
+        if (!(e instanceof RpcError)) throw e;
+        stale.push({ index: i, message: e.message });
+      }
+    });
+    return stale;
+  }
+
+  // Gives claimed items back: they can be claimed at once and the claim is not counted as a try.
+  release(a: Args): { released: number; stale: { index: number; message: string }[] } {
+    let released = 0;
+    const stale = this.eachClaim(a, (kind, c) => {
+      if (kind === "reassign") {
+        this.db.setState("reassign_tries", Math.max((Number(this.db.getState("reassign_tries")) || 0) - 1, 0));
+        // Corrections made since the claim have set their own quiet period: leave it.
+        if ((Number(this.db.getState("reassign_seq")) || 0) <= (Number(this.db.getState("reassign_claimed")) || 0)) this.db.setState("reassign_after", 0);
+      } else {
+        const k = KINDS[kind as keyof typeof KINDS];
+        this.db.rows(`UPDATE photos SET ${k.tries} = MAX(${k.tries} - 1, 0), ${k.after} = 0 WHERE id = ?`, c.photo_id as number);
+      }
+      released++;
+    });
+    return { released, stale };
+  }
+
+  // Moves the lease of claimed items to `lease_s` from now (never earlier than it was).
+  extend(a: Args): { extended: { index: number; lease_until: number }[]; stale: { index: number; message: string }[] } {
+    const lease = a.lease_s === undefined ? LEASE_DEFAULT : int(a.lease_s, "lease_s", LEASE_MIN / 1000, LEASE_MAX / 1000) * 1000;
+    const until = this.now() + lease;
+    const extended: { index: number; lease_until: number }[] = [];
+    const stale = this.eachClaim(a, (kind, c, index) => {
+      if (kind === "reassign") {
+        // Corrections since the claim have put their quiet period in its place; that is not a lease to extend.
+        const quiet = (Number(this.db.getState("reassign_seq")) || 0) > (Number(this.db.getState("reassign_claimed")) || 0);
+        if (!quiet) this.db.setState("reassign_after", Math.max(Number(this.db.getState("reassign_after")) || 0, until));
+        extended.push({ index, lease_until: Number(this.db.getState("reassign_after")) || 0 });
+      } else {
+        const k = KINDS[kind as keyof typeof KINDS];
+        const r = this.db.rows(`UPDATE photos SET ${k.after} = MAX(${k.after}, ?) WHERE id = ? RETURNING ${k.after} AS after`, until, c.photo_id as number)[0];
+        extended.push({ index, lease_until: r.after as number });
+      }
+    });
+    return { extended, stale };
+  }
+
   // ---- results ----
 
   // The photo a result is about, if the result is still wanted: the same content, and the same claim.
@@ -189,9 +269,9 @@ export class Work {
   // uploaded next, and `finish` checks that they all are.
   async storeFaces(a: Args): Promise<{ faces: { id: number; person_id: number | null; assigned_by: "user" | null }[] }> {
     const r = this.current("faces", a);
-    str(a.model, "model", 100);
+    const model = str(a.model, "model", 100);
     const faces = parseNewFaces(a.faces);
-    return { faces: this.faces.store(r.id as number, faces, this.now()).map((f) => ({ id: f.id, person_id: f.personId, assigned_by: f.assignedBy })) };
+    return { faces: this.faces.store(r.id as number, faces, this.now(), model).map((f) => ({ id: f.id, person_id: f.personId, assigned_by: f.assignedBy })) };
   }
 
   private async finishFaces(a: Args): Promise<Record<string, never>> {

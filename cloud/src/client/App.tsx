@@ -1,6 +1,7 @@
 import { useEffect } from "preact/hooks";
 import { Account } from "./Account";
 import { Login, Register } from "./AuthScreens";
+import { MergeReview } from "./MergeReview";
 import { PeopleScreen, PersonScreen } from "./PeopleScreen";
 import { loadSession, needsBootstrap, session } from "./session";
 import { navigate, useLocation } from "./router";
@@ -41,6 +42,7 @@ export function App() {
   if (!user) return <div class="center">Loading...</div>;
   if (path === "/account") return <Account user={user} search={search} />;
   if (path === "/people") return <PeopleScreen user={user} />;
+  if (path === "/people/review") return <MergeReview user={user} />;
   const person = /^\/people\/(\d+)$/.exec(path);
   if (person) return <PersonScreen key={person[1]} user={user} id={Number(person[1])} />;
   if (path === "/status") return <StatusScreen user={user} />;

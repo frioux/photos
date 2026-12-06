@@ -1,6 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
-import type { PersonSummary } from "../shared/types";
+import type { PersonSummary, SimilarPerson } from "../shared/types";
+import { api } from "./api";
 import type { Filters } from "./filters";
+import { percent } from "./merge";
 import { faceUrl, loadPeople, personLabel } from "./people";
 
 export function Crop({ id, size = 40 }: { id: number | null; size?: number }) {
@@ -23,16 +25,38 @@ export function usePeople(): PersonSummary[] | null {
   return people;
 }
 
-// Type to filter, tap to choose. `onNew` (editors) offers to make a person of the typed name.
-export function PersonList({ people, onPick, onNew, exclude = [] }: {
+// Who `id` looks like, most alike first (editors only: viewers get nothing). `version` makes it load again.
+export function useSimilar(id: number | null, version = 0): SimilarPerson[] {
+  const [similar, setSimilar] = useState<SimilarPerson[]>([]);
+  useEffect(() => {
+    setSimilar([]);
+    if (id === null) return;
+    let live = true;
+    api<{ similar: SimilarPerson[] }>("GET", `/api/people/${id}/similar?limit=100`)
+      .then((r) => live && setSimilar(r.similar))
+      .catch(() => {}); // the order is a help, not a need
+    return () => void (live = false);
+  }, [id, version]);
+  return similar;
+}
+
+// Type to filter, tap to choose. `onNew` (editors) offers to make a person of the typed name. `similar` puts the
+// people most like the one (or the faces) at hand first, with how alike, and the rest follow alphabetically.
+export function PersonList({ people, onPick, onNew, exclude = [], similar = [] }: {
   people: PersonSummary[];
   onPick: (p: PersonSummary) => void;
   onNew?: (name: string) => void;
   exclude?: number[];
+  similar?: SimilarPerson[];
 }) {
   const [text, setText] = useState("");
   const q = text.trim().toLowerCase();
-  const shown = people.filter((p) => !p.hidden && !exclude.includes(p.id) && (q ? (p.name ?? "").toLowerCase().includes(q) : p.name !== null)).slice(0, 50);
+  const scores = new Map(similar.map((s) => [s.person.id, s.score]));
+  const name = (p: PersonSummary) => p.name ?? "";
+  const shown = people
+    .filter((p) => !p.hidden && !exclude.includes(p.id) && (q ? name(p).toLowerCase().includes(q) : p.name !== null || scores.has(p.id)))
+    .sort((a, b) => (scores.get(b.id) ?? -1) - (scores.get(a.id) ?? -1) || name(a).localeCompare(name(b), undefined, { sensitivity: "base" }) || a.id - b.id)
+    .slice(0, 50);
   return (
     <div class="stack">
       <input class="input" placeholder="Type a name" value={text} onInput={(e) => setText(e.currentTarget.value)} aria-label="Find a person" />
@@ -42,6 +66,7 @@ export function PersonList({ people, onPick, onNew, exclude = [] }: {
             <button class="item folder" onClick={() => onPick(p)}>
               <Crop id={p.coverFaceId} />
               <span class="grow">{personLabel(p)}</span>
+              {scores.has(p.id) && <span class="muted score" title="How alike">{percent(scores.get(p.id)!)}</span>}
               <span class="muted">{p.faces.toLocaleString()}</span>
             </button>
           </li>

@@ -88,6 +88,17 @@ Model work is done by a home runner that dials out: see `RUNNER.md` for the whol
 embedding), `face_rejections`. A Library made before faces existed gets the columns, tables and indexes when it starts;
 test/upgrade.test.ts runs that path. `GET /api/people`, `PATCH /api/people/{id}`, `POST /api/people/{id}/merge`,
 `GET /api/people/{id}/faces`, `PATCH /api/faces[/{id}]` (editor or owner), `GET /face/<id>` (crops), `GET /api/photos?people=1,2&mode=all|any`.
+Merging (code in `src/worker/merging.ts`; the runner's side is in `RUNNER.md`, "Similar people and merging"). The runner
+computes how alike people are and the Worker stores and serves it: `person_similarity` (pairs of people, a score and
+representative faces, replaced a generation at a time), `person_different` ("these are different people", by a user,
+carried through merges), `auto_merges` (the log behind Undo). Editors and the owner get `GET /api/people/{id}/similar`,
+`GET /api/merge-suggestions` (named people first, then by score, paged), `POST /api/people/{id}/different` (`{other}`),
+`GET /api/auto-merges` and `POST /api/auto-merges/{id}/undo`; the owner switches automatic merging with
+`PUT /api/auto-merge` (`{enabled}`, on by default). The client has a "Possibly the same person" strip on a person, a
+review queue at `/people/review`, and the merged-automatically list with Undo on the People screen. Pickers that
+choose a person to merge or move faces to put the most alike first (a face is placed by how alike its current person is).
+Upgrading a live Library adds only tables, indexes and one `faces.model` column; test/upgrade.test.ts runs it over git
+HEAD's schema with data.
 The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (one thumbnail
 batch in flight, four metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.
 

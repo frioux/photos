@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { FaceCorrectionResult, PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, User } from "../shared/types";
+import type { AutoMerge, FaceCorrectionResult, PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, User } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { PersonList } from "./PeoplePicker";
+import { differentPair, mergePair, percent, Side } from "./merge";
+import { Crop, PersonList, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
 import { go, navigate } from "./router";
 
@@ -18,15 +19,67 @@ function Card({ p }: { p: PersonSummary }) {
   );
 }
 
+// What the runner merged by itself lately, each with an Undo; the owner can turn the merging off.
+function AutoMerges({ user, onUndone }: { user: User; onUndone: () => void }) {
+  const [state, setState] = useState<{ enabled: boolean; merges: AutoMerge[] } | null>(null);
+  const [error, setError] = useState("");
+  const load = () =>
+    api<{ enabled: boolean; merges: AutoMerge[] }>("GET", "/api/auto-merges")
+      .then(setState)
+      .catch((e) => setError(errorMessage(e)));
+  useEffect(() => void load(), []);
+  const act = async (f: () => Promise<unknown>) => {
+    setError("");
+    try {
+      await f();
+      forgetPeople();
+      await load();
+      onUndone();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  if (!state || (!state.merges.length && user.role !== "owner" && !error)) return null;
+  return (
+    <section class="stack">
+      <h2>Merged automatically</h2>
+      {error && <p class="error">{error}</p>}
+      {state.merges.length === 0 && <p class="muted">Nothing lately.</p>}
+      <ul class="list">
+        {state.merges.map((m) => (
+          <li key={m.id} class="item automerge">
+            <Crop id={m.into.coverFaceId} />
+            <span class="grow">
+              {m.faces} {m.faces === 1 ? "face" : "faces"} joined <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)}>{personLabel(m.into)}</a>
+              <span class="muted block">
+                {percent(m.score)} alike, {new Date(m.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+              </span>
+            </span>
+            <button class="btn small" onClick={() => void act(() => api("POST", `/api/auto-merges/${m.id}/undo`, {}))}>
+              Undo
+            </button>
+          </li>
+        ))}
+      </ul>
+      {user.role === "owner" && (
+        <label class="check">
+          <input type="checkbox" checked={state.enabled} onChange={(e) => void act(() => api("PUT", "/api/auto-merge", { enabled: e.currentTarget.checked }))} /> Merge similar groups automatically
+        </label>
+      )}
+    </section>
+  );
+}
+
 export function PeopleScreen({ user }: { user: User }) {
+  const edit = user.role !== "viewer";
   const [data, setData] = useState<PeopleResponse | null>(null);
   const [hidden, setHidden] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
+  const reload = () =>
     loadPeople(true)
       .then(setData)
       .catch((e) => setError(errorMessage(e)));
-  }, []);
+  useEffect(() => void reload(), []);
   const shown = (data?.people ?? []).filter((p) => hidden || !p.hidden);
   const named = shown.filter((p) => p.name !== null);
   const suggested = shown.filter((p) => p.name === null);
@@ -49,6 +102,12 @@ export function PeopleScreen({ user }: { user: User }) {
             <h2>Named</h2>
             {named.length === 0 && <p class="muted">Nobody is named yet. Open a suggestion below and give it a name.</p>}
             <div class="people">{named.map((p) => <Card key={p.id} p={p} />)}</div>
+            {edit && (
+              <a class="btn primary" href="/people/review" onClick={go("/people/review")}>
+                Review possible matches
+              </a>
+            )}
+            {edit && <AutoMerges user={user} onUndone={() => void reload()} />}
             <h2>Suggestions</h2>
             {suggested.length === 0 && <p class="muted">No groups of similar faces are waiting. They appear as the runner indexes photos.</p>}
             <div class="people">{suggested.map((p) => <Card key={p.id} p={p} />)}</div>
@@ -77,6 +136,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const [picking, setPicking] = useState<Picking>(null);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
+  const similar = useSimilar(edit ? id : null, version);
   const loadingPage = useRef(false);
 
   const load = async (cursor: string | null) => {
@@ -139,6 +200,25 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       await api<PersonSummary>("POST", `/api/people/${target.id}/merge`, { from: id });
       forgetPeople();
       navigate(`/people/${target.id}`, true);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
+  // The strip: merge with a look-alike, or say they are different people. A merge may leave this person behind.
+  const resolve = async (other: PersonSummary, what: "merge" | "different") => {
+    if (!person) return;
+    setError("");
+    try {
+      if (what === "different") {
+        await differentPair(person, other);
+        setVersion((v) => v + 1);
+        return;
+      }
+      const { keep } = await mergePair(person, other);
+      if (keep.id !== id) navigate(`/people/${keep.id}`, true);
+      else await done();
+      setVersion((v) => v + 1);
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -220,6 +300,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             <h2>{picking === "move" ? `Move ${selected.size} to` : "Merge into"}</h2>
             <PersonList
               people={people}
+              similar={similar}
               exclude={[id]}
               onPick={(p) => (picking === "move" ? void act({ personId: p.id }) : void merge(p))}
               onNew={picking === "move" ? (name) => void act({ newPerson: name }) : undefined}
@@ -227,6 +308,28 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             <button class="btn" onClick={() => setPicking(null)}>
               Cancel
             </button>
+          </section>
+        )}
+        {edit && person && similar.length > 0 && !selecting && !picking && (
+          <section class="stack">
+            <h2>Possibly the same person</h2>
+            {similar.slice(0, 3).map((s) => (
+              <div key={s.person.id} class="card stack suggestion">
+                <div class="sides small">
+                  <Side person={person} faces={s.mine} />
+                  <Side person={s.person} faces={s.theirs} />
+                </div>
+                <p class="muted center-text">{percent(s.score)} alike</p>
+                <div class="row">
+                  <button class="btn primary grow" onClick={() => void resolve(s.person, "merge")}>
+                    Merge
+                  </button>
+                  <button class="btn grow" onClick={() => void resolve(s.person, "different")}>
+                    Different people
+                  </button>
+                </div>
+              </div>
+            ))}
           </section>
         )}
         <div class="faces-grid">

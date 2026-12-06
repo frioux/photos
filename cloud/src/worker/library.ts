@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  FaceCorrectionResult, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   RpcResponse, RunnerReport, RunnerStatus, Status, WorkState,
 } from "../shared/types";
 import {
@@ -11,6 +11,7 @@ import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { base64url, type Env } from "./http";
 import { dateFromName, DAY, plausible, rank } from "./capture";
 import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
+import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
 import { thumbVersion, Work, WORK_INDEXES } from "./work";
@@ -114,6 +115,7 @@ export class Library extends DurableObject<Env> {
   private client: { sealed: string; dropbox: Dropbox } | null = null;
   private faces = new FaceStore(this.db());
   private work = new Work(this.db(), this.env.BUCKET, this.faces);
+  private merging = new Merging(this.db(), this.faces);
   private captions = new Captions(this.db(), this.env.BUCKET, () => this.env.ANTHROPIC_API_KEY);
   // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
   private runnerWork = false;
@@ -202,6 +204,9 @@ export class Library extends DurableObject<Env> {
         this.sql.exec("UPDATE photos SET thumb_state = 'unsupported' WHERE kind = 'video' AND thumb_state = 'pending'");
         if (this.getState("listing_gen") !== null) this.setState("want_sync", 1);
       }
+      // Faces made before the model was kept per face report their photo's.
+      const faceColumns = this.rows("SELECT name FROM pragma_table_info('faces')");
+      if (faceColumns.length && !faceColumns.some((r) => r.name === "model")) this.sql.exec("ALTER TABLE faces ADD COLUMN model TEXT");
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
       if (attention && !String(attention.sql).includes("caption_state")) this.sql.exec("DROP INDEX photos_attention");
@@ -751,7 +756,9 @@ export class Library extends DurableObject<Env> {
 
   // ---- the runner (RUNNER.md) ----
   private methods: Record<string, (a: Args) => unknown> = {
-    Claim: (a) => this.work.claim(a),
+    Claim: (a) => ({ ...this.work.claim(a), ...this.hints() }),
+    Release: (a) => this.work.release(a),
+    Extend: (a) => this.work.extend(a),
     Finish: async (a) => {
       const r = await this.work.finish(a);
       if (a.kind === "render") {
@@ -780,7 +787,20 @@ export class Library extends DurableObject<Env> {
     Assign: (a) => this.faces.assign(list(a.assignments, "assignments", MAX_ASSIGNMENTS)),
     Clusters: (a) => this.faces.clusters(list(a.groups, "groups", MAX_GROUPS) as unknown[][]),
     Report: (a) => this.report(a),
+    SimilarityReplace: (a) => this.merging.replaceSimilarity(a),
+    PullDifferent: (a) => {
+      const since = a.since === undefined || a.since === null ? "" : typeof a.since === "string" ? a.since : invalidArg("since");
+      const limit = a.limit === undefined ? PULL_DIFFERENT_DEFAULT : int(a.limit, "limit", 1, PULL_DIFFERENT_MAX);
+      return this.merging.pullDifferent(since, limit);
+    },
+    ProposeMerges: (a) => this.merging.propose(a, Date.now()),
   };
+
+  // What the runner is told with the answers it already asks for: whether a `reassign` claim would succeed now, and
+  // whether automatic merging is on.
+  private hints(): { reassign_ready: boolean; auto_merge: boolean } {
+    return { reassign_ready: this.work.reassignReady(), auto_merge: this.merging.enabled() };
+  }
 
   // One runner call, from /runner/rpc or the socket: `{result}` or `{error: {code, message}}`.
   async runnerCall(method: unknown, args: unknown): Promise<RpcResponse> {
@@ -800,7 +820,7 @@ export class Library extends DurableObject<Env> {
     }
   }
 
-  private report(a: Args): Record<string, never> {
+  private report(a: Args): { reassign_ready: boolean; auto_merge: boolean } {
     const kinds = list(a.kinds, "kinds", 10).map((k) => str(k, "kinds[]", 20));
     const numbers = (v: unknown, name: string) => Object.fromEntries(Object.entries(obj(v ?? {}, name)).slice(0, 10).map(([k, n]) => [k, typeof n === "number" && Number.isFinite(n) ? n : 0]));
     const models = Object.fromEntries(Object.entries(obj(a.models ?? {}, "models")).slice(0, 10).map(([k, m]) => [k, str(m, `models.${k}`, 100)]));
@@ -812,7 +832,7 @@ export class Library extends DurableObject<Env> {
       "INSERT INTO runner_report (id, report, reported_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET report = excluded.report, reported_at = excluded.reported_at",
       JSON.stringify(report), Date.now(),
     );
-    return {};
+    return this.hints();
   }
 
   // The runner's socket: GET /runner/ws, authenticated by the Worker, which says so in X-Socket.
@@ -928,6 +948,34 @@ export class Library extends DurableObject<Env> {
     const merged = this.faces.merge(target, from, Date.now());
     this.nudgeRunner();
     return merged;
+  }
+
+  // ---- similar people, merge suggestions, automatic merges (editors) ----
+  similarPeople(id: number, limit: number): SimilarPerson[] {
+    return this.merging.similar(id, limit);
+  }
+
+  mergeSuggestions(cursor: string | null, limit: number): { suggestions: MergeSuggestion[]; nextCursor: string | null } {
+    return this.merging.suggestions(cursor, limit);
+  }
+
+  markDifferent(id: number, other: unknown, userId: string): void {
+    if (!Number.isInteger(other) || (other as number) < 1) throw new Error("invalid other: a person id");
+    this.merging.markDifferent(id, other as number, userId, Date.now());
+  }
+
+  autoMerges(): { enabled: boolean; merges: AutoMerge[] } {
+    return { enabled: this.merging.enabled(), merges: this.merging.recentAutoMerges() };
+  }
+
+  setAutoMerge(enabled: unknown): boolean {
+    return this.merging.setEnabled(enabled);
+  }
+
+  undoAutoMerge(id: number, userId: string): PersonSummary {
+    const person = this.merging.undo(id, userId, Date.now());
+    this.nudgeRunner();
+    return person;
   }
 
   correctFaces(body: Record<string, unknown>): FaceCorrectionResult {

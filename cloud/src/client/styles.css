@@ -178,3 +178,22 @@ select.input { appearance: auto; }
 .lightbox .qtag { min-height: 32px; padding: 0 12px; border-radius: 16px; border: 0; background: #2a2d34; color: #cfe4ff; font: inherit; font-size: 13px; cursor: pointer; }
 .cap-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .cap-form .input { width: 8em; flex: none; }
+
+/* ---- merging ---- */
+.score { font-size: 12px; }
+.sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.side { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; text-align: center; }
+.side .square { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: var(--card); display: block; }
+.side .more { display: flex; gap: 6px; width: 100%; }
+.side .more img { flex: 1; min-width: 0; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: var(--card); }
+.side .name { font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sides.small { max-width: 360px; margin: 0 auto; width: 100%; }
+.sides.small .side .more { display: none; }
+.center-text { text-align: center; }
+.suggestion .row { gap: 8px; }
+.review .actions { display: flex; flex-direction: column; gap: 10px; }
+.review .key { display: none; opacity: 0.7; }
+@media (hover: hover) { .review .key { display: inline; } }
+.automerge { display: flex; align-items: center; gap: 10px; }
+.block { display: block; }
+.review .sides { max-width: 520px; margin: 0 auto; width: 100%; }

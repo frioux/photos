@@ -1,0 +1,258 @@
+import type { AutoMerge, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
+import type { FaceStore, Db } from "./faces";
+import { int, invalid, list, num, obj, RpcError, type Args } from "./rpc";
+
+type Row = Record<string, SqlStorageValue>;
+
+export const MAX_SIMILARITY_PAIRS = 500;
+// Representative faces kept per side of a pair.
+export const MAX_SIDE_FACES = 8;
+export const MAX_PROPOSALS = 100;
+export const PULL_DIFFERENT_DEFAULT = 1000;
+export const PULL_DIFFERENT_MAX = 5000;
+const SIMILAR_DEFAULT = 30;
+const SIMILAR_MAX = 100;
+const SUGGESTIONS_DEFAULT = 20;
+const SUGGESTIONS_MAX = 50;
+const SHOWN_FACES = 3;
+// Automatic merges stay in the log (and can be undone) this long; the People screen lists the latest few.
+const MERGE_LOG_KEEP = 30 * 86_400_000;
+const MERGE_LOG_SHOWN = 10;
+
+const json = JSON.stringify;
+const IN_LIST = "IN (SELECT value FROM json_each(?))";
+const ordered = (a: number, b: number): [number, number] => (a < b ? [a, b] : [b, a]);
+const notDecided = (s: string) => `NOT EXISTS (SELECT 1 FROM person_different d WHERE d.person_a = ${s}.person_a AND d.person_b = ${s}.person_b)`;
+
+export type Refusal = "disabled" | "same" | "no_such_person" | "hidden" | "both_named" | "different" | "rejected";
+
+// How alike people are (computed by the runner, which holds every embedding), what users decided is not the same
+// person, and the merges the Worker applies for the runner under its own rules. The Worker never reads an embedding.
+export class Merging {
+  constructor(
+    private db: Db,
+    private faces: FaceStore,
+  ) {}
+
+  // ---- the switch ----
+
+  // Automatic merging is on unless the owner turned it off.
+  enabled(): boolean {
+    return this.db.getState("auto_merge") !== "0";
+  }
+
+  setEnabled(v: unknown): boolean {
+    if (typeof v !== "boolean") throw new Error("invalid enabled");
+    this.db.setState("auto_merge", v ? null : "0");
+    return v;
+  }
+
+  // ---- the similarity list: SimilarityReplace ----
+
+  private live(): number {
+    return Number(this.db.getState("similarity_gen")) || 0;
+  }
+
+  // Pairs of generation `generation` are staged, invisible to readers, until a call with `final` makes the
+  // generation the live one and drops the old one: a recompute replaces the list at once. A staged generation that
+  // was never finished goes when another one is started.
+  replaceSimilarity(a: Args): { stored: number; skipped: number; live: boolean } {
+    const generation = int(a.generation, "generation");
+    const final = a.final === true;
+    const raw = list(a.pairs, "pairs", MAX_SIMILARITY_PAIRS).map((p, i) => {
+      const o = obj(p, `pairs[${i}]`);
+      const sides = (name: string) => list(o[name], `pairs[${i}].${name}`, MAX_SIDE_FACES).map((v) => int(v, `pairs[${i}].${name}[]`));
+      return { a: int(o.person_a, "person_a"), b: int(o.person_b, "person_b"), score: num(o.score, "score", 0, 1), facesA: sides("faces_a"), facesB: sides("faces_b") };
+    });
+    return this.db.tx(() => {
+      if (generation === this.live()) throw new RpcError("conflict", `generation ${generation} is already the live one: use a new number`);
+      this.db.rows("DELETE FROM person_similarity WHERE generation != ? AND generation != ?", this.live(), generation);
+      const people = new Set(this.db.rows(`SELECT id FROM people WHERE id ${IN_LIST}`, json(raw.flatMap((p) => [p.a, p.b]))).map((r) => r.id as number));
+      const owner = new Map(
+        this.db.rows(`SELECT id, person_id FROM faces WHERE gone = 0 AND id ${IN_LIST}`, json(raw.flatMap((p) => [...p.facesA, ...p.facesB]))).map((r) => [r.id as number, r.person_id as number | null]),
+      );
+      let stored = 0;
+      for (const p of raw) {
+        if (p.a === p.b || !people.has(p.a) || !people.has(p.b)) continue;
+        const swap = p.a > p.b;
+        const [lo, hi] = swap ? [p.b, p.a] : [p.a, p.b];
+        const [facesLo, facesHi] = swap ? [p.facesB, p.facesA] : [p.facesA, p.facesB];
+        const mine = (ids: number[], person: number) => ids.filter((f) => owner.get(f) === person);
+        this.db.rows(
+          "INSERT OR REPLACE INTO person_similarity (generation, person_a, person_b, score, faces_a, faces_b) VALUES (?, ?, ?, ?, ?, ?)",
+          generation, lo, hi, p.score, json(mine(facesLo, lo)), json(mine(facesHi, hi)),
+        );
+        stored++;
+      }
+      if (final) {
+        this.db.setState("similarity_gen", generation);
+        this.db.rows("DELETE FROM person_similarity WHERE generation != ?", generation);
+      }
+      return { stored, skipped: raw.length - stored, live: final };
+    });
+  }
+
+  // ---- "different people": PullDifferent ----
+
+  markDifferent(a: number, b: number, userId: string, now: number): void {
+    if (a === b) throw new Error("invalid: a person is the same as themselves");
+    for (const id of [a, b]) if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) throw new Error("not found: person");
+    const [lo, hi] = ordered(a, b);
+    this.db.rows("INSERT OR IGNORE INTO person_different (person_a, person_b, by_user, at) VALUES (?, ?, ?, ?)", lo, hi, userId, now);
+  }
+
+  private isDifferent(a: number, b: number): boolean {
+    const [lo, hi] = ordered(a, b);
+    return this.db.rows("SELECT 1 FROM person_different WHERE person_a = ? AND person_b = ?", lo, hi).length > 0;
+  }
+
+  // Decisions after the watermark ("" for all, else the `next` of an earlier page), oldest first.
+  pullDifferent(since: string, limit: number): { pairs: { person_a: number; person_b: number }[]; next: string; more: boolean } {
+    if (!/^\d*$/.test(since)) throw invalid('since: expected "" or the `next` of an earlier page');
+    const rows = this.db.rows("SELECT id, person_a, person_b FROM person_different WHERE id > ? ORDER BY id LIMIT ?", Number(since || 0), limit + 1);
+    const page = rows.slice(0, limit);
+    return {
+      pairs: page.map((r) => ({ person_a: r.person_a as number, person_b: r.person_b as number })),
+      next: page.length ? String(page[page.length - 1].id) : since,
+      more: rows.length > limit,
+    };
+  }
+
+  // ---- reading, for editors ----
+
+  private shown(ids: string, person: PersonSummary): number[] {
+    const mine = this.db
+      .rows(`SELECT id FROM faces WHERE gone = 0 AND person_id = ? AND id ${IN_LIST} ORDER BY det_score DESC`, person.id, ids)
+      .map((r) => r.id as number)
+      .slice(0, SHOWN_FACES);
+    return mine.length ? mine : person.coverFaceId === null ? [] : [person.coverFaceId];
+  }
+
+  // Others like `id`, most alike first, leaving out the hidden and the ones users said are different.
+  similar(id: number, limit = SIMILAR_DEFAULT): SimilarPerson[] {
+    if (!this.faces.person(id)) throw new Error("not found: person");
+    const n = Math.min(Math.max(limit, 1), SIMILAR_MAX);
+    const rows = this.db.rows(
+      `SELECT * FROM (
+         SELECT person_b AS other, score, faces_a AS mine, faces_b AS theirs FROM person_similarity s WHERE generation = ?1 AND person_a = ?2 AND ${notDecided("s")}
+         UNION ALL
+         SELECT person_a AS other, score, faces_b AS mine, faces_a AS theirs FROM person_similarity s WHERE generation = ?1 AND person_b = ?2 AND ${notDecided("s")}
+       ) ORDER BY score DESC, other LIMIT ?3`,
+      this.live(), id, n * 2,
+    );
+    const out: SimilarPerson[] = [];
+    const me = this.faces.person(id)!;
+    for (const r of rows) {
+      const other = this.faces.person(r.other as number);
+      if (!other || other.hidden || other.faces === 0) continue;
+      out.push({ person: other, score: r.score as number, mine: this.shown(r.mine as string, me), theirs: this.shown(r.theirs as string, other) });
+      if (out.length === n) break;
+    }
+    return out;
+  }
+
+  // The best pairs of the library, highest score first, pairs with a named person before the rest. The cursor is
+  // "<named>:<score>:<a>:<b>", the last pair of the page before.
+  suggestions(cursor: string | null, limit = SUGGESTIONS_DEFAULT): { suggestions: MergeSuggestion[]; nextCursor: string | null } {
+    const n = Math.min(Math.max(limit, 1), SUGGESTIONS_MAX);
+    const m = cursor === null ? null : /^([01]):(\d+(?:\.\d+)?(?:e-?\d+)?):(\d+):(\d+)$/.exec(cursor);
+    if (cursor !== null && !m) throw new Error("invalid cursor");
+    // Without a cursor: after the best possible pair, i.e. everything.
+    const after = m ? m.slice(1).map(Number) : [1, 2, 0, 0];
+    const rows = this.db.rows(
+      `SELECT * FROM (
+         SELECT s.person_a AS a, s.person_b AS b, s.score, s.faces_a, s.faces_b, (pa.name IS NOT NULL OR pb.name IS NOT NULL) AS named
+         FROM person_similarity s JOIN people pa ON pa.id = s.person_a JOIN people pb ON pb.id = s.person_b
+         WHERE s.generation = ?1 AND pa.hidden = 0 AND pb.hidden = 0 AND ${notDecided("s")}
+       ) WHERE named < ?2 OR (named = ?2 AND (score < ?3 OR (score = ?3 AND (a > ?4 OR (a = ?4 AND b > ?5)))))
+       ORDER BY named DESC, score DESC, a, b LIMIT ?6`,
+      this.live(), ...after, n + 1,
+    );
+    const out: MergeSuggestion[] = [];
+    let last: Row | undefined;
+    for (const r of rows.slice(0, n)) {
+      last = r;
+      const a = this.faces.person(r.a as number);
+      const b = this.faces.person(r.b as number);
+      if (!a || !b || !a.faces || !b.faces) continue;
+      out.push({ a, b, score: r.score as number, facesA: this.shown(r.faces_a as string, a), facesB: this.shown(r.faces_b as string, b) });
+    }
+    return { suggestions: out, nextCursor: rows.length > n && last ? `${last.named}:${last.score}:${last.a}:${last.b}` : null };
+  }
+
+  // ---- automatic merges: ProposeMerges ----
+
+  private faceCount(id: number): number {
+    return this.db.rows("SELECT COUNT(*) AS n FROM faces WHERE person_id = ? AND gone = 0", id)[0].n as number;
+  }
+
+  // Why a proposal is refused, or how to apply it: the unnamed one goes into the named one, and of two unnamed
+  // groups the smaller into the larger. Two named people are never merged here. A hidden person is one the owner
+  // put away on purpose, so neither side may be hidden. A user's "different people" stands, and so does a user's
+  // "not this person" on a face of one side against the other.
+  private decide(a: number, b: number): Refusal | { from: number; into: number } {
+    if (a === b) return "same";
+    const pa = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", a)[0];
+    const pb = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", b)[0];
+    if (!pa || !pb) return "no_such_person";
+    if (pa.hidden || pb.hidden) return "hidden";
+    if (pa.name !== null && pb.name !== null) return "both_named";
+    if (this.isDifferent(a, b)) return "different";
+    const rejected = (from: number, into: number) =>
+      this.db.rows("SELECT 1 FROM face_rejections r JOIN faces f ON f.id = r.face_id WHERE r.person_id = ? AND f.person_id = ? AND f.gone = 0 LIMIT 1", into, from).length > 0;
+    if (rejected(a, b) || rejected(b, a)) return "rejected";
+    if (pa.name !== null) return { from: b, into: a };
+    if (pb.name !== null) return { from: a, into: b };
+    const [na, nb] = [this.faceCount(a), this.faceCount(b)];
+    return na > nb || (na === nb && a < b) ? { from: b, into: a } : { from: a, into: b };
+  }
+
+  propose(a: Args, now: number): { enabled: boolean; applied: { from: number; into: number; faces: number }[]; refused: { index: number; reason: Refusal }[] } {
+    const proposals = list(a.merges, "merges", MAX_PROPOSALS).map((p, i) => {
+      const o = obj(p, `merges[${i}]`);
+      return { a: int(o.person_a, "person_a"), b: int(o.person_b, "person_b"), score: num(o.score, "score", 0, 1) };
+    });
+    const enabled = this.enabled();
+    const applied: { from: number; into: number; faces: number }[] = [];
+    const refused: { index: number; reason: Refusal }[] = [];
+    this.db.tx(() => {
+      proposals.forEach((p, index) => {
+        const d = enabled ? this.decide(p.a, p.b) : "disabled";
+        if (typeof d === "string") return void refused.push({ index, reason: d });
+        const faces = this.faceCount(d.from);
+        this.faces.merge(d.into, [d.from], now, { score: p.score });
+        applied.push({ from: d.from, into: d.into, faces });
+      });
+      if (applied.length) this.db.rows("DELETE FROM auto_merges WHERE at < ?", now - MERGE_LOG_KEEP);
+    });
+    return { enabled, applied, refused };
+  }
+
+  // ---- the log and Undo ----
+
+  recentAutoMerges(): AutoMerge[] {
+    return this.db
+      .rows("SELECT id, at, into_id, score, faces FROM auto_merges WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?", MERGE_LOG_SHOWN)
+      .flatMap((r) => {
+        const into = this.faces.person(r.into_id as number);
+        return into ? [{ id: r.id as number, at: r.at as number, score: r.score as number, faces: r.faces as number, into }] : [];
+      });
+  }
+
+  // Moves exactly the faces of an automatic merge that are still in the person they went into back into a new
+  // unnamed group, and records that the two are different people. The moved faces are also "not" that person, so the
+  // runner does not put them back one by one.
+  undo(id: number, userId: string, now: number): PersonSummary {
+    return this.db.tx(() => {
+      const m = this.db.rows("SELECT into_id, face_ids, undone_at FROM auto_merges WHERE id = ?", id)[0];
+      if (!m) throw new Error("not found: merge");
+      if (m.undone_at !== null) throw new Error("invalid: that merge was already undone");
+      const into = m.into_id as number;
+      const group = this.faces.splitOff(JSON.parse(m.face_ids as string) as number[], into, now);
+      if (group === null) throw new Error("invalid: none of those faces are in that person any more");
+      this.db.rows("UPDATE auto_merges SET undone_at = ? WHERE id = ?", now, id);
+      this.markDifferent(group, into, userId, now);
+      return this.faces.person(group)!;
+    });
+  }
+}

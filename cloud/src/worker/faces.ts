@@ -51,7 +51,8 @@ export const FACE_SCHEMA = `
     assign_score REAL,
     rev INTEGER NOT NULL,
     gone INTEGER NOT NULL DEFAULT 0,
-    gone_at INTEGER
+    gone_at INTEGER,
+    model TEXT
   );
   CREATE TABLE IF NOT EXISTS face_rejections (
     face_id INTEGER NOT NULL,
@@ -69,6 +70,41 @@ export const FACE_SCHEMA = `
   CREATE INDEX IF NOT EXISTS faces_rev ON faces (rev, id);
   CREATE INDEX IF NOT EXISTS faces_gone ON faces (gone_at) WHERE gone = 1;
   CREATE INDEX IF NOT EXISTS face_rejections_person ON face_rejections (person_id);
+  -- How alike two people are, computed by the runner and replaced a generation at a time (merging.ts). person_a < person_b.
+  CREATE TABLE IF NOT EXISTS person_similarity (
+    generation INTEGER NOT NULL,
+    person_a INTEGER NOT NULL,
+    person_b INTEGER NOT NULL,
+    score REAL NOT NULL,
+    faces_a TEXT NOT NULL,
+    faces_b TEXT NOT NULL,
+    PRIMARY KEY (generation, person_a, person_b)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS person_similarity_a ON person_similarity (person_a, generation, score DESC);
+  CREATE INDEX IF NOT EXISTS person_similarity_b ON person_similarity (person_b, generation, score DESC);
+  CREATE INDEX IF NOT EXISTS person_similarity_score ON person_similarity (generation, score DESC);
+  -- "These are different people", said by a user. person_a < person_b. The id is the runner's watermark.
+  CREATE TABLE IF NOT EXISTS person_different (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_a INTEGER NOT NULL,
+    person_b INTEGER NOT NULL,
+    by_user TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    UNIQUE (person_a, person_b)
+  );
+  CREATE INDEX IF NOT EXISTS person_different_b ON person_different (person_b);
+  -- Merges the runner proposed and the Worker applied, for the People screen's Undo. face_ids are exactly the faces moved.
+  CREATE TABLE IF NOT EXISTS auto_merges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    from_id INTEGER NOT NULL,
+    into_id INTEGER NOT NULL,
+    score REAL NOT NULL,
+    faces INTEGER NOT NULL,
+    face_ids TEXT NOT NULL,
+    undone_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS auto_merges_into ON auto_merges (into_id);
 `;
 
 export interface NewFace {
@@ -167,7 +203,7 @@ export class FaceStore {
   // Replaces the faces of a photo: the old rows become markers, and a new face that overlaps an old one the user
   // had decided about (a person, or "not this person") takes the decision, with its rejections. Auto assignments
   // are not carried: their embeddings are gone, so the runner assigns the new faces again.
-  store(photoId: number, faces: NewFace[], now: number): StoredFace[] {
+  store(photoId: number, faces: NewFace[], now: number, model: string): StoredFace[] {
     return this.db.tx(() => {
       const old = this.db.rows("SELECT id, x, y, w, h, person_id, assigned_by FROM faces WHERE photo_id = ? AND gone = 0", photoId);
       const rev = this.nextRev();
@@ -193,8 +229,8 @@ export class FaceStore {
         const keep = o !== null && o.assigned_by === "user";
         const personId = keep ? (o.person_id as number | null) : null;
         const id = this.db.rows(
-          `INSERT INTO faces (photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-          photoId, f.x, f.y, f.w, f.h, f.detScore, f.embedding.buffer as ArrayBuffer, personId, keep ? "user" : null, rev,
+          `INSERT INTO faces (photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          photoId, f.x, f.y, f.w, f.h, f.detScore, f.embedding.buffer as ArrayBuffer, personId, keep ? "user" : null, rev, model,
         )[0].id as number;
         if (keep) this.db.rows("INSERT INTO face_rejections SELECT ?, person_id FROM face_rejections WHERE face_id = ?", id, o.id as number);
         if (personId !== null) touched.add(personId);
@@ -237,6 +273,7 @@ export class FaceStore {
     if (!m) throw invalid("since: expected \"\" or \"<rev>:<id>\" as returned by `next`");
     const rows = this.db.rows(
       `SELECT f.id, f.photo_id, f.person_id, f.assigned_by, f.gone, f.rev, ${embeddings ? "f.embedding" : "NULL"} AS embedding,
+         COALESCE(f.model, (SELECT face_model FROM photos ph WHERE ph.id = f.photo_id)) AS model,
          (SELECT group_concat(r.person_id) FROM face_rejections r WHERE r.face_id = f.id) AS rejected
        FROM faces f WHERE (f.rev, f.id) > (?, ?) ORDER BY f.rev, f.id LIMIT ?`,
       Number(m[0]), Number(m[1]), limit + 1,
@@ -252,6 +289,7 @@ export class FaceStore {
               photo_id: r.photo_id,
               person_id: r.person_id,
               assigned_by: r.assigned_by,
+              model: r.model ?? null,
               rejected: r.rejected ? String(r.rejected).split(",").map(Number) : [],
               ...(embeddings ? { embedding: toBase64(r.embedding as ArrayBuffer) } : {}),
             },
@@ -264,7 +302,9 @@ export class FaceStore {
   // ---- what the runner decides ----
 
   // Applies (face, person, score) triples as automatic assignments. A user's decision is never overridden, nor is
-  // a person a face was rejected from.
+  // a person a face was rejected from. Anything else may move, wherever it sits: an unassigned face, an auto face in
+  // a named person (the reassign pass corrects the runner's own earlier guesses), and an auto face in an UNNAMED
+  // group, which is provisional and so may be taken by a named person. An unnamed group left empty is deleted.
   assign(raw: unknown[]): { applied: number; skipped: { face_id: number; reason: string }[] } {
     const pairs = raw.map((r, i) => {
       const a = obj(r, `assignments[${i}]`);
@@ -341,8 +381,15 @@ export class FaceStore {
       else if (p.name === null) {
         this.db.rows("DELETE FROM people WHERE id = ?", id);
         this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
+        this.forget(id);
       } else this.db.rows("UPDATE people SET cover_face_id = NULL WHERE id = ?", id);
     }
+  }
+
+  // What is kept about the pairing of a person who is gone: their similarity pairs and "different people" decisions.
+  private forget(id: number): void {
+    this.db.rows("DELETE FROM person_similarity WHERE person_a = ? OR person_b = ?", id, id);
+    this.db.rows("DELETE FROM person_different WHERE person_a = ? OR person_b = ?", id, id);
   }
 
   private summary(r: Row): PersonSummary {
@@ -418,8 +465,11 @@ export class FaceStore {
   }
 
   // Merges each of `from` into `target`: their faces move (keeping who decided), the names of rejections follow,
-  // and an unnamed target takes the first named source's name. The sources are deleted.
-  merge(target: number, from: number[], now: number): PersonSummary {
+  // and an unnamed target takes the first named source's name. The sources are deleted. "Different people"
+  // decisions about a source pass to the target, and the similarity pairs of both are dropped (they are out of
+  // date). A user's merge wants a reassign pass; an automatic one (`auto`, applied for a runner's proposal) does
+  // not, and is logged with exactly the faces it moved so it can be undone.
+  merge(target: number, from: number[], now: number, auto?: { score: number }): PersonSummary {
     return this.db.tx(() => {
       const t = this.db.rows("SELECT name FROM people WHERE id = ?", target)[0];
       if (!t) throw new Error("not found: person");
@@ -434,17 +484,54 @@ export class FaceStore {
           this.db.rows("UPDATE people SET name = ?, hidden = ? WHERE id = ?", name, s.hidden as number, target);
         }
         const rev = this.nextRev();
+        const moved = auto ? this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0", f).map((r) => r.id as number) : [];
         // Faces rejected from the source are now rejected from the target; their embeddings sync again.
         this.db.rows("UPDATE faces SET rev = ? WHERE gone = 0 AND id IN (SELECT face_id FROM face_rejections WHERE person_id = ?)", rev, f);
         this.db.rows("INSERT OR IGNORE INTO face_rejections SELECT face_id, ? FROM face_rejections WHERE person_id = ?", target, f);
         this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", f);
         this.db.rows("UPDATE faces SET person_id = ?, rev = ? WHERE person_id = ? AND gone = 0", target, rev, f);
+        // The new rows get new ids, so the runner hears of them.
+        this.db.rows(
+          `INSERT OR IGNORE INTO person_different (person_a, person_b, by_user, at)
+           SELECT MIN(?, other), MAX(?, other), by_user, at FROM
+             (SELECT CASE WHEN person_a = ? THEN person_b ELSE person_a END AS other, by_user, at FROM person_different WHERE person_a = ? OR person_b = ?)
+           WHERE other != ? ORDER BY other`,
+          target, target, f, f, f, target,
+        );
+        this.forget(f);
+        this.db.rows("UPDATE auto_merges SET into_id = ? WHERE into_id = ?", target, f);
         this.db.rows("DELETE FROM people WHERE id = ?", f);
+        if (auto) {
+          this.db.rows(
+            "INSERT INTO auto_merges (at, from_id, into_id, score, faces, face_ids) VALUES (?, ?, ?, ?, ?, ?)",
+            now, f, target, auto.score, moved.length, JSON.stringify(moved),
+          );
+        }
       }
       this.db.rows("DELETE FROM face_rejections WHERE person_id = ? AND face_id IN (SELECT id FROM faces WHERE person_id = ?)", target, target);
+      this.db.rows("DELETE FROM person_similarity WHERE person_a = ? OR person_b = ?", target, target); // scored before it took the faces
       this.touch(new Set([target]));
-      this.markReassign(now);
+      if (!auto) this.markReassign(now);
       return this.person(target)!;
+    });
+  }
+
+  // Moves the faces of `faceIds` that are still in person `from` into a new unnamed person, and returns it (null if
+  // none were). An automatic face is also marked "not `from`", so the runner does not put it back; a face a user
+  // decided about keeps its decision. This is a user's correction: it wants a reassign pass.
+  splitOff(faceIds: number[], from: number, now: number): number | null {
+    return this.db.tx(() => {
+      const moving = this.db.rows(`SELECT id, assigned_by FROM faces WHERE gone = 0 AND person_id = ? AND id ${IN_LIST}`, from, ids(faceIds));
+      if (!moving.length) return null;
+      const person = this.db.rows("INSERT INTO people (name) VALUES (NULL) RETURNING id")[0].id as number;
+      const all = ids(moving.map((f) => f.id as number));
+      this.db.rows(
+        "INSERT OR IGNORE INTO face_rejections SELECT id, ? FROM faces WHERE assigned_by = 'auto' AND id " + IN_LIST, from, all,
+      );
+      this.db.rows(`UPDATE faces SET person_id = ?, rev = ? WHERE id ${IN_LIST}`, person, this.nextRev(), all);
+      this.touch(new Set([person, from]));
+      this.markReassign(now);
+      return person;
     });
   }
 

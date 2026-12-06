@@ -76,7 +76,12 @@ Videos are in no queue. A later kind (`embed`, image embeddings) will be one mor
 Args: `kinds` (array of `render`, `faces`, `reassign`; required, in the order you want them filled), `limit` (1 to 100,
 default 1: the total across kinds), `lease_s` (60 to 3600, default 600).
 
-Result: `{"items": [...], "next_at": 1767225600000 | null}`.
+Result: `{"items": [...], "next_at": 1767225600000 | null, "reassign_ready": false, "auto_merge": true}`.
+
+`reassign_ready` is true when a `reassign` claim would be answered with the pass right now (a correction is waiting, its
+quiet period is over, and nobody holds it): the cheap way to learn it without claiming. `auto_merge` is the owner's switch
+for automatic merging (see `ProposeMerges`); when false, do not propose. Both come on every `Claim` (whatever its `kinds`)
+and on every `Report`, so no call of their own is needed; `next_at` still says when time alone will make a pass ready.
 
 Each item is leased for `lease_s` seconds. Claim only what you can finish within the lease; a photo whose lease runs out
 without a result is handed out again, with the attempt number one higher. `next_at` is the time (ms since the epoch) at
@@ -96,6 +101,23 @@ if the file has changed, or the photo was claimed again, the answer is `conflict
 `width` and `height` may be `null`.
 
 A photo that was leased five times without ever getting a result or a `Fail` is marked failed.
+
+### `Release` and `Extend`
+
+Both take `items`, a list of at most 100 claims named as in `Finish`: `{"kind": "render" | "faces", "photo_id": 12,
+"attempt": 1, "version": "9f2c..."}` or `{"kind": "reassign", "attempt": 1}`. A claim that is no longer the current one
+(claimed again, the file changed, finished, no longer in the queue) is **not** an error of the call: it is listed in
+`stale` as `{"index": 2, "message": "..."}` (index into `items`) and the others are applied. A call whose `items` is empty
+or whose entries are malformed (a missing field, an unknown kind) is `invalid` and changes nothing.
+
+`Release` gives claimed items back, as at shutdown: they can be claimed again at once, and the claim is not counted as a
+try (`attempt` goes back by one, so the next claim of the item has the same `attempt`: after a `Release` do not use that
+claim again, it would match the next one). Result: `{"released": 2, "stale": []}`. A released `reassign` keeps the quiet period that
+corrections made since you claimed it have set.
+
+`Extend` moves the lease of items you are still working on to `lease_s` seconds from now (60 to 3600, default 600), never
+earlier than it was. Result: `{"extended": [{"index": 0, "lease_until": 1767225600000}], "stale": []}`. A `reassign` is not
+extended while corrections made since the claim hold its place (its `lease_until` is then the quiet period's end).
 
 ### `Fail`
 
@@ -202,13 +224,15 @@ moved it, rejected it, a merge, an assignment of yours, a re-run) is sent again 
 nothing but the string. A face entry:
 
 ```json
-{"id": 501, "photo_id": 13, "person_id": 7, "assigned_by": "user", "rejected": [4, 9], "embedding": "<base64>"}
+{"id": 501, "photo_id": 13, "person_id": 7, "assigned_by": "user", "model": "buffalo_l@1", "rejected": [4, 9], "embedding": "<base64>"}
 {"id": 502, "gone": true}
 ```
 
 `person_id` is null when unassigned; `assigned_by` is `"auto"`, `"user"` or null (null with a `person_id` never happens; a
 face the user said is not its person has `person_id` null, `assigned_by` `"user"` and the person in `rejected`).
-`rejected` lists the people the user said it is not. `gone` marks a face that was replaced or whose photo left the
+`model` is the name+version the runner gave to `StoreFaces` for the photo this face was found in (so after a model change,
+faces of the old and new model can be told apart while the queue drains); a face stored before the Worker kept it carries
+its photo's `face_model`, and `null` only if the photo has none. `rejected` lists the people the user said it is not. `gone` marks a face that was replaced or whose photo left the
 index: drop it. Gone markers are kept seven days, so a runner away longer should start again from `since: ""`.
 With `embeddings: false` the field is left out (use it for incremental pulls: you already hold the vectors, because you
 produced them; you need them again only after a restart).
@@ -224,7 +248,9 @@ The runner computes, the Worker applies under the rules. Nothing the runner send
 
 **`Assign`**: args `{"assignments": [{"face_id": 501, "person_id": 7, "score": 0.62}, ...]}` (at most 1000; `score` is the
 cosine similarity, -1 to 1). The Worker sets `person_id` with `assigned_by = 'auto'` (and keeps `score`) only where the
-face exists, is unassigned or already auto-assigned, the person exists, and the pairing was not rejected by a user. Result:
+face exists, is unassigned or already auto-assigned, the person exists, and the pairing was not rejected by a user. An
+unnamed group is provisional: an auto face that sits in an **unnamed** group may be assigned to a **named** person (or to any
+other person), exactly as an auto face of a named person may. A face a user decided about never moves. Result:
 
 ```json
 {"applied": 12, "skipped": [{"face_id": 3, "reason": "user_assigned"}]}
@@ -244,7 +270,8 @@ same groups again (after a lost answer, or a second pass) makes nothing new and 
 {"created": [{"person_id": 31, "face_ids": [501, 502, 503, 504, 505]}], "skipped": [{"index": 1, "eligible": 4}]}
 ```
 
-An unnamed person that loses all its faces (a user moves them, or an `Assign` moves them to a named person) is deleted.
+An unnamed person that loses all its faces (a user moves them, an `Assign` moves them to a named person, a merge) is deleted,
+together with its similarity pairs and decisions; a named person is never deleted for being empty.
 
 **The reassign pass.** Every user correction (naming, moving, rejecting, merging) marks that one is wanted, wakes the
 runner, and becomes claimable `reassign` work once corrections have been quiet for 30 seconds (so a burst of edits makes
@@ -252,6 +279,59 @@ one pass). To do it: `PullFaces` from your watermark so you have the corrections
 unassigned and auto-assigned face (more labelled examples now exist), send the `Assign`s, then `Clusters` for what is
 still unassigned, then `Finish`. Also run `Clusters` after the `faces` queue drains. Corrections that arrive during the
 pass keep it wanted.
+
+## Similar people and merging: `SimilarityReplace`, `PullDifferent`, `ProposeMerges`
+
+You compute how alike people are (you hold every embedding); the Worker stores and serves it to the owner's screens and
+decides, under rules, whether a merge you propose happens. The Worker never reads an embedding.
+
+**`SimilarityReplace`**: args `{"generation": 1767225600000, "pairs": [...], "final": false}`. `generation` is a positive
+integer you choose for one whole recompute (use a number that grows, such as the milliseconds since the epoch when you
+started). `pairs` is at most **500** per call, each:
+
+```json
+{"person_a": 7, "person_b": 12, "score": 0.71, "faces_a": [501, 502], "faces_b": [880, 881, 882]}
+```
+
+`score` is 0 to 1 (cosine similarity of the two people, however you define it from their faces; the Worker only orders by
+it). `faces_a` are faces of `person_a` (at most **8**) and `faces_b` of `person_b`: the ones that best show the match, best
+first; ids that are not live faces of that person are dropped. Either order of `person_a`, `person_b` is fine; a pair with
+an unknown person, or a person with itself, is skipped. Send the pairs of a recompute over as many calls as you need, all with
+the same `generation`, and `"final": true` on the last. Nothing of a generation is visible until its `final` call, which makes
+it the live list and removes the old one in one transaction; a generation never finished is thrown away when another begins.
+A final call with no pairs makes the list empty. Result: `{"stored": 480, "skipped": 20, "live": false}` (`live` is true on
+the `final` call). A `generation` that is already live is `conflict`. A sensible list is the best few (say 10 to 20) per
+person above a floor of your choice, hidden people included or not as you like (they are never shown).
+
+The Worker drops the pairs of a person who is merged away or deleted, and those of the person they were merged into (their
+faces changed), the moment it happens; a merge a user makes also asks for a reassign pass, so **recompute the list during
+the `reassign` pass** (and after clustering), then replace it. The screens read only the live generation, leaving out hidden
+people and pairs a user said are different.
+
+**`PullDifferent`**: args `{"since": "", "limit": 1000}` (`limit` 1 to 5000). Result:
+`{"pairs": [{"person_a": 7, "person_b": 12}], "next": "<watermark>", "more": false}`, oldest first, `person_a` < `person_b`.
+These are pairs of people a user said are **not** the same: never put them in `SimilarityReplace` and never propose them.
+Page with `next` until `more` is false and keep the watermark; pull again before you propose merges and before you
+recompute (the Worker also enforces them). When a person is merged into another their decisions pass to the survivor and
+are sent again as new entries; entries naming a person who no longer exists can be ignored.
+
+**`ProposeMerges`**: args `{"merges": [{"person_a": 7, "person_b": 12, "score": 0.93}, ...]}` (at most 100). The Worker
+decides which side goes into which and applies a proposal only if **all** hold: the people exist and differ; neither is
+**hidden** (hiding is the owner's deliberate "put away", so hidden people are left alone); **at most one is named** (two named
+people are never merged automatically); no "different people" decision exists for the pair; no user said a face of one is not
+the other (`face_rejections`); and automatic merging is on. The unnamed one goes into the named one; of two unnamed groups the
+smaller (fewer faces; on a tie the higher id) goes into the larger. Faces that move keep `assigned_by = 'auto'` (a face a user
+had assigned keeps that) and take part in later reassign passes as auto faces; the merge does not ask for a reassign pass (the
+moved faces reach you through `PullFaces`). Every applied merge is logged for the owner's Undo, which moves those faces into
+a fresh unnamed group, marks them "not" the person they joined and records "different people" for the pair. Result:
+
+```json
+{"enabled": true, "applied": [{"from": 12, "into": 7, "faces": 31}], "refused": [{"index": 1, "reason": "both_named"}]}
+```
+
+`refused` entries give the index into `merges` and a `reason` you can count: `disabled` (the owner turned automatic merging
+off: `enabled` is false and nothing was applied), `same`, `no_such_person`, `hidden`, `both_named`, `different`, `rejected`.
+Anything refused stays refused until something changes; do not repeat it.
 
 ## `Report`
 
@@ -265,6 +345,8 @@ Args (all fields optional except `kinds`):
 holds now, `rate` items per minute, `status` a short line for people (at most 200 characters). The status screen shows
 them with whether the runner is online (a live socket; without one, a `Report` in the last 30 seconds). Send a `Report`
 **only when something changed**, and every few minutes while idle is plenty: each one is a billed request.
+
+Result: `{"reassign_ready": false, "auto_merge": true}`, as on `Claim`.
 
 ## Limits to keep in mind
 

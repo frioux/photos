@@ -208,6 +208,65 @@ route("POST", "/api/people/(\\d+)/merge", async (request, env, [id]) => {
   }
 });
 
+// Similar people, merge suggestions, "different people" and the automatic merges: editors and the owner only.
+route("GET", "/api/people/(\\d+)/similar", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const limit = Number(new URL(request.url).searchParams.get("limit") ?? 30);
+  try {
+    return json({ similar: await library(env).similarPeople(Number(id), Number.isInteger(limit) ? limit : 30) });
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+route("GET", "/api/merge-suggestions", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const q = new URL(request.url).searchParams;
+  const limit = Number(q.get("limit") ?? 20);
+  try {
+    return json(await library(env).mergeSuggestions(q.get("cursor") || null, Number.isInteger(limit) ? limit : 20));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// Body: { other: id }. The two are not the same person: they are not suggested or merged automatically again.
+route("POST", "/api/people/(\\d+)/different", async (request, env, [id]) => {
+  const user = await requireUser(request, env, "editor");
+  const { other } = await readJson(request);
+  try {
+    await library(env).markDifferent(Number(id), other, user.id);
+    return json({ ok: true });
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+route("GET", "/api/auto-merges", async (request, env) => {
+  await requireUser(request, env, "editor");
+  return json(await library(env).autoMerges());
+});
+
+// Body: { enabled: boolean }. The owner turns automatic merging on or off (on by default).
+route("PUT", "/api/auto-merge", async (request, env) => {
+  await requireUser(request, env, "owner");
+  const { enabled } = await readJson(request);
+  try {
+    return json({ enabled: await library(env).setAutoMerge(enabled) });
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+route("POST", "/api/auto-merges/(\\d+)/undo", async (request, env, [id]) => {
+  const user = await requireUser(request, env, "editor");
+  try {
+    return json({ person: await library(env).undoAutoMerge(Number(id), user.id) });
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
 route("GET", "/api/people/(\\d+)/faces", async (request, env, [id]) => {
   await requireUser(request, env);
   try {

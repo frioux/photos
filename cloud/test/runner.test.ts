@@ -330,8 +330,8 @@ describe("the embedding sync", () => {
     await call("PATCH", `/api/faces/${ids[1]}`, { personId: p.id }, cookie);
     const r = await ok("PullFaces", { since: next, embeddings: false });
     expect(r.faces).toEqual([
-      { id: ids[0], photo_id: expect.any(Number), person_id: null, assigned_by: "user", rejected: [p.id] },
-      { id: ids[1], photo_id: expect.any(Number), person_id: p.id, assigned_by: "user", rejected: [] },
+      { id: ids[0], photo_id: expect.any(Number), person_id: null, assigned_by: "user", model: "m1", rejected: [p.id] },
+      { id: ids[1], photo_id: expect.any(Number), person_id: p.id, assigned_by: "user", model: "m1", rejected: [] },
     ]);
     // A re-run of a photo shows as markers for the old faces and rows for the new.
     await ok("RequeueFaces", { model: "m2" });
