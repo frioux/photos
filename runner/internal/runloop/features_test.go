@@ -588,3 +588,43 @@ func TestAFullSweepWithNothingClusteringEndsInAnIdleRunner(t *testing.T) {
 		t.Errorf("idle pulled again %d times with nothing new", n-pulls)
 	}
 }
+
+// A sibling's faces mingled into a named person's, each vouching for the others, move once a user has placed
+// a face of each sibling.
+func TestUserPlacedFacesSeparateMingledSiblingsAtAReassignPass(t *testing.T) {
+	fw := newFake(t)
+	fw.addNamed(1)
+	fw.addNamed(2)
+	sibling := func(seed int) []float32 { // 0.6 along Alice's axis, 0.8 along its own
+		v := vec(1, seed)
+		a := vec(0, seed)
+		for i := range v {
+			v[i] = 0.8*v[i] + 0.6*a[i]
+		}
+		return v
+	}
+	for i := 0; i < 4; i++ {
+		fw.addFace(100, 1, "user", vec(0, i))
+		fw.addFace(110, 2, "user", sibling(i))
+	}
+	var alices, bobs []*fFace
+	for i := 0; i < 6; i++ {
+		alices = append(alices, fw.addFace(200, 1, "auto", vec(0, 20+i)))
+		bobs = append(bobs, fw.addFace(210, 1, "auto", sibling(20+i)))
+	}
+	fw.mutate(func() { fw.reassignSeq = 1 })
+	g := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"reassign"}, StopAfter: 1, MergeThreshold: 2})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range alices {
+		if got := fw.face(f.id); got.person != 1 {
+			t.Errorf("a face of the first person moved: %+v", got)
+		}
+	}
+	for _, f := range bobs {
+		if got := fw.face(f.id); got.person != 2 || got.by != "auto" {
+			t.Errorf("a sibling's face stayed: %+v", got)
+		}
+	}
+}

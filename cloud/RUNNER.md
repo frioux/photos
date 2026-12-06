@@ -280,7 +280,7 @@ together with its similarity pairs and decisions; a named person is never delete
 **The reassign pass.** Every user correction (naming, moving, rejecting, merging) marks that one is wanted, wakes the
 runner, and becomes claimable `reassign` work once corrections have been quiet for 30 seconds (so a burst of edits makes
 one pass). To do it: `PullFaces` from your watermark so you have the corrections, re-run the assignment above for every
-unassigned and auto-assigned face (more labelled examples now exist), send the `Assign`s, then `Clusters` for what is
+unassigned and auto-assigned face (more labelled examples now exist; for a face in a person who has faces a user placed, the nearest user-placed face of another person decides if it beats the nearest of its own person by 0.05 and reaches 0.5, and a clear win for its own person keeps it there), send the `Assign`s, then `Clusters` for what is
 still unassigned, then `Finish`. Also run `Clusters` after the `faces` queue drains. Corrections that arrive during the
 pass keep it wanted.
 

@@ -150,6 +150,7 @@ select.input { appearance: auto; }
 .row.wrap { flex-wrap: wrap; }
 .row .btn.small { flex: none; }
 .center-y { align-items: center; }
+.row .btn.clip { flex: 0 1 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sticky { position: sticky; top: -16px; z-index: 2; background: var(--bg); padding: 8px 0; align-items: center; }
 .faces-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
 .facetile { position: relative; padding: 0; border: 3px solid transparent; border-radius: 8px; background: var(--card); aspect-ratio: 1; cursor: pointer; overflow: hidden; }

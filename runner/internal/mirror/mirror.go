@@ -243,7 +243,7 @@ func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 		m.assigned = m.assigned[:0]
 		for _, f := range m.faces {
 			if f.Person != 0 && f.Model == m.model {
-				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person]})
+				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person], Confirmed: f.Decided()})
 			}
 		}
 		sort.Slice(m.assigned, func(i, j int) bool { return m.assigned[i].ID < m.assigned[j].ID })

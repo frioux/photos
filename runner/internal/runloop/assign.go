@@ -248,16 +248,19 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 			props = append(props, *p)
 		}
 	}
-	fromGroups, toAnchored := 0, 0
+	fromGroups, toAnchored, betweenPlaced := 0, 0, 0
 	for _, p := range props {
 		if f, ok := r.mir.Get(p.face); ok && f.Person != 0 {
 			fromGroups++
 			if idx.Anchored(p.person) && !idx.Anchored(f.Person) {
 				toAnchored++
 			}
+			if idx.Anchored(p.person) && idx.Anchored(f.Person) {
+				betweenPlaced++
+			}
 		}
 	}
-	r.log.Info("reassign", "faces", len(movable), "proposals", len(props), "moves", fromGroups, "from_unplaced_groups_to_placed_people", toAnchored, "ms", time.Since(t0).Milliseconds())
+	r.log.Info("reassign", "faces", len(movable), "proposals", len(props), "moves", fromGroups, "from_unplaced_groups_to_placed_people", toAnchored, "between_placed_people", betweenPlaced, "ms", time.Since(t0).Milliseconds())
 	if len(props) > 0 {
 		if err := r.sendAssignments(ctx, props); err != nil {
 			return err

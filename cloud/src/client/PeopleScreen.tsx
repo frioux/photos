@@ -311,6 +311,9 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
         {selecting && (
           <div class="row wrap sticky">
             <span class="muted grow">{selected.size} selected</span>
+            <button class="btn small clip" disabled={!selected.size} onClick={() => void act({ personId: id })}>
+              {person?.name ? `This is ${person.name}` : "Confirm"}
+            </button>
             <button class="btn small" disabled={!selected.size} onClick={() => setPicking("move")}>
               Move to...
             </button>

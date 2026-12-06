@@ -55,6 +55,8 @@ type Assigned struct {
 	// person is certainly one the user cares about, whether or not it has a name).
 	// Faces of groups nobody has touched are provisional and are not anchors.
 	Anchor bool
+	// Confirmed marks a face a user placed in its person (not an automatic guess).
+	Confirmed bool
 }
 
 // AssignOptions are the assignment rule's parameters.
@@ -116,32 +118,50 @@ func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32,
 	return person, nn[0].Sim, true
 }
 
+// confirmedMargin is how much better the nearest confirmed face of another person must
+// match than the nearest of the face's own person for the face to move, or to stay.
+const confirmedMargin = 0.05
+
 // Matcher decides moves for faces that may already sit in a group. Voting is in
-// two tiers so that a fragment of a known person can be absorbed: a face's own
-// group-mates would otherwise be its nearest neighbours and keep it where it is.
+// three tiers. The first rests a face's place on what users said; the others let a
+// fragment of a known person be absorbed, where a face's own group-mates would
+// otherwise be its nearest neighbours and keep it where it is.
 //
-//  1. The 5 nearest anchors (see Assigned.Anchor) must agree on one person and
+//  1. Only for a face whose person has a confirmed face (see Assigned.Confirmed): over
+//     confirmed faces alone, the best match among other people must reach the
+//     threshold and beat the best match in the face's own person by 0.05, and the
+//     face goes there; or the own person must reach the threshold and beat the best
+//     other by 0.05, and the face stays, with no later tier consulted. Otherwise
+//     the next tiers decide. Without it, wrongly placed automatic faces of a sibling
+//     would vouch for each other in tier 2.
+//  2. The 5 nearest anchors (see Assigned.Anchor) must agree on one person and
 //     the nearest must reach the threshold: the face goes to that person.
-//  2. Only for a face that sits in no anchored person (unassigned, or in a
+//  3. Only for a face that sits in no anchored person (unassigned, or in a
 //     provisional group), the plain rule over every assigned face, which is how an
 //     unnamed group gains faces.
 //
-// A face that sits in an anchored person moves only by tier 1, and only to a
+// A face that sits in an anchored person moves only by tier 1 or 2, and only to a
 // different anchored person: provisional groups never pull a face out of a person
 // a user cares about.
 type Matcher struct {
 	all, anchors *Index
 	anchored     map[int64]bool
+	confirmed    []Assigned
+	hasConfirmed map[int64]bool
 }
 
 // NewMatcher prepares assigned for Match queries.
 func NewMatcher(assigned []Assigned) *Matcher {
-	m := &Matcher{all: NewIndex(assigned), anchored: map[int64]bool{}}
+	m := &Matcher{all: NewIndex(assigned), anchored: map[int64]bool{}, hasConfirmed: map[int64]bool{}}
 	var anchors []Assigned
 	for _, a := range assigned {
 		if a.Anchor {
 			anchors = append(anchors, a)
 			m.anchored[a.Person] = true
+		}
+		if a.Confirmed {
+			m.confirmed = append(m.confirmed, a)
+			m.hasConfirmed[a.Person] = true
 		}
 	}
 	m.anchors = NewIndex(anchors)
@@ -154,6 +174,11 @@ func (m *Matcher) Anchored(person int64) bool { return m.anchored[person] }
 // Match proposes a person for a face currently in `current` (0 for none). It is
 // safe for concurrent use.
 func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int64, sim float32, ok bool) {
+	if current != 0 && m.hasConfirmed[current] {
+		if p, s, decided := m.byConfirmed(q, current, o); decided {
+			return p, s, p != 0
+		}
+	}
 	if p, s, ok := m.anchors.Assign(q, o); ok {
 		return p, s, true
 	}
@@ -161,6 +186,37 @@ func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int
 		return 0, 0, false
 	}
 	return m.all.Assign(q, o)
+}
+
+// byConfirmed is tier 1: it weighs the nearest confirmed face of current against the
+// nearest of any other person. decided is false when neither side wins clearly;
+// person is 0 when the face stays.
+func (m *Matcher) byConfirmed(q []float32, current int64, o AssignOptions) (person int64, sim float32, decided bool) {
+	if o.MinSim == 0 {
+		o.MinSim = 0.5
+	}
+	own, s := float32(-1), float32(-1)
+	var other int64
+	for _, c := range m.confirmed {
+		if o.Rejected[c.Person] || (o.Self != 0 && c.ID == o.Self) {
+			continue
+		}
+		d := Dot(q, c.Vec)
+		if c.Person == current {
+			if d > own {
+				own = d
+			}
+		} else if d > s {
+			s, other = d, c.Person
+		}
+	}
+	switch {
+	case other != 0 && s >= o.MinSim && s-own >= confirmedMargin:
+		return other, s, true
+	case own >= o.MinSim && own-s >= confirmedMargin:
+		return 0, 0, true
+	}
+	return 0, 0, false
 }
 
 // Options are the clustering parameters.

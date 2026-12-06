@@ -18,7 +18,7 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `faces` | SCRFD detection, 5-point alignment, embedding, 160 px crops, swappable recognition models |
 | `siglip` | SigLIP 2 image/text embeddings and the sentencepiece tokenizer |
 | `caption` | supervised `llama-server` child, caption + tags parsing |
-| `cluster` | brute-force cosine search, nearest-neighbour assignment (two tiers), clustering of unassigned faces, person-to-person similarity |
+| `cluster` | brute-force cosine search, nearest-neighbour assignment (three tiers), clustering of unassigned faces, person-to-person similarity |
 | `faceeval` | same/different distributions, top-1, cluster purity and fragmentation |
 | `pipeline` | per-file stages with timings |
 | `cloud` | the Worker protocol: RPC over the hibernating WebSocket (reconnect with backoff, HTTP fallback), byte routes, capped downloads |
@@ -136,13 +136,13 @@ those of at least 5 faces. Mutual links stop one common face from chaining two p
 Brute force, deterministic (ties go to the lower index). The 0.5 and 0.6 are starting points to tune
 with `faces-eval` on real photos.
 
-**Two tiers, so a fragment can be absorbed.** An unnamed group made by clustering is provisional, but
+**Three tiers: what users said first, then so a fragment can be absorbed.** An unnamed group made by clustering is provisional, but
 if all groups voted, a face in a fragment of a known person would have its own group-mates for nearest
-neighbours and stay put. So `cluster.Matcher` votes in two tiers. An *anchor* is a face of a person a
-user has placed (a face a user put in them or a person the Worker's `PullPeople` says is named). Tier 1: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
-to that person, from an unnamed group or from nowhere. Tier 2, only for a face that is in no anchored person
+neighbours and stay put. So `cluster.Matcher` votes in three tiers. An *anchor* is a face of a person a
+user has placed (a face a user put in them or a person the Worker's `PullPeople` says is named). Tier 1, only for a face whose person has a face a user placed (*confirmed*): over confirmed faces alone, if the nearest one of another person reaches 0.5 and beats the nearest of the face's own person by 0.05, the face moves to that person; if the own person reaches 0.5 and beats every other by 0.05, the face stays and no later tier is consulted; otherwise the next tiers decide. This is what separates look-alikes (siblings) whose automatic faces were mingled and would otherwise vouch for each other in tier 2; a person with no confirmed face skips the tier. Tier 2: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
+to that person, from an unnamed group or from nowhere. Tier 3, only for a face that is in no anchored person
 (unassigned, or in a provisional group): the plain rule over every assigned face, which is how an
-unnamed group keeps gaining faces by its own rule. A face in an anchored person moves only by tier 1 and
+unnamed group keeps gaining faces by its own rule. A face in an anchored person moves only by tier 1 or 2 and
 only to another anchored person, so provisional groups never pull a face out of someone a user cares
 about. Unit tests with synthetic vectors (`cluster/matcher_test.go`, and a reassign pass against the fake
 Worker): a fragment of eight faces of a named person is absorbed; a group of a different person is not.
@@ -255,7 +255,7 @@ once every ten minutes and at exit. Each face carries the `model` `PullFaces` re
 runner's own model are ever handed to assignment, clustering and similarity. The mirror also keeps the
 "different people" decisions (`PullDifferent`, with its watermark in the cache).
 
-**Assignment and clustering** follow the sketch, in the two tiers above: for each new face the 5 nearest
+**Assignment and clustering** follow the sketch, in the three tiers above: for each new face the 5 nearest
 assigned faces (not a centroid), leaving out people the face was rejected from, must all be one person and
 the nearest at least 0.5 similar; faces a user decided about (a person, or "not this person") are never
 proposed. Proposals go in `Assign` (at most 1000 a call; scores are clamped to -1..1, since a float32 dot

@@ -135,6 +135,24 @@ describe("corrections", () => {
   });
 });
 
+describe("confirming faces", () => {
+  it("marks automatically placed faces as the user's, keeps them in the person and asks for a reassign pass", async () => {
+    const { faces } = await library();
+    const ed = await signIn("Ed", "editor");
+    const mum = (await J(await call("PATCH", `/api/faces/${faces.p1[0]}`, { newPerson: "Mum" }, ed.cookie))).person.id;
+    const auto = [faces.p2[0], faces.p3[0]];
+    await libraryRows(`UPDATE faces SET person_id = ${mum}, assigned_by = 'auto' WHERE id IN (${auto.join(",")})`);
+    const before = await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'");
+    const r = await J(await call("PATCH", "/api/faces", { ids: auto, personId: mum }, ed.cookie));
+    expect(r).toMatchObject({ changed: 2, person: { id: mum, faces: 3 } });
+    expect(await libraryRows(`SELECT id, person_id, assigned_by FROM faces WHERE id IN (${auto.join(",")}) ORDER BY id`)).toEqual(
+      auto.map((id) => ({ id, person_id: mum, assigned_by: "user" })),
+    );
+    const after = await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'");
+    expect(Number(after[0].value)).toBe(Number(before[0].value) + 1);
+  });
+});
+
 describe("GET /api/people", () => {
   it("lists named people by name, then suggestions by size, without hidden ones unless asked", async () => {
     const { faces } = await library();
