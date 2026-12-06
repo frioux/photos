@@ -58,7 +58,8 @@ type fakeWorker struct {
 	refuseMeta           bool          // Finish answers invalid when it carries exif_original
 	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
-	failPull             bool // PullFaces answers an error
+	failPull             bool                // PullFaces answers an error
+	taken                map[int64]time.Time // photo id -> the date the Worker holds, from an EXIF source; PullFaces sends it
 
 	reassignSeq, reassignDone, reassignClaimed, reassignTries int
 	reassignAfter                                             int64
@@ -107,7 +108,7 @@ const fakeToken = "test-token"
 
 func newFake(t *testing.T) *fakeWorker {
 	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, named: map[int64]bool{}, hidden: map[int64]bool{}, simStage: map[int64][]map[string]any{}, thumbs: map[string][]byte{},
-		waitCh: make(chan struct{}, 1), thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}}
+		waitCh: make(chan struct{}, 1), thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}, taken: map[int64]time.Time{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/runner/rpc", f.auth(f.handleRPC))
 	mux.HandleFunc("/runner/ws", f.auth(f.handleWS))
@@ -174,6 +175,13 @@ func (f *fakeWorker) addFace(photo, person int64, by string, vec []float32) *fFa
 		f.people[person] = true
 	}
 	return fc
+}
+
+// setTaken gives the photo a date the way the Worker would hold one: PullFaces sends it with every face of the photo.
+func (f *fakeWorker) setTaken(photo int64, t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.taken[photo] = t
 }
 
 func (f *fakeWorker) addPerson(id int64) { f.mu.Lock(); f.people[id] = true; f.mu.Unlock() }
@@ -1002,6 +1010,11 @@ func (f *fakeWorker) pull(a map[string]any) (any, map[string]any) {
 			rej = append(rej, p)
 		}
 		e := map[string]any{"id": fc.id, "photo_id": fc.photo, "model": nilIfEmpty(fc.model), "person_id": nilIf0(fc.person), "assigned_by": nilIfEmpty(fc.by), "rejected": rej}
+		if t, ok := f.taken[fc.photo]; ok {
+			e["taken_at"], e["taken_source"] = t.UTC().Format("2006-01-02T15:04:05Z"), "exif_original"
+		} else {
+			e["taken_at"], e["taken_source"] = nil, nil
+		}
 		if emb {
 			e["embedding"] = b64(fc.vec)
 		}

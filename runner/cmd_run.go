@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/frioux/photos/runner/internal/cloud"
+	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/runloop"
 )
@@ -77,6 +78,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	clusterAfter := fs.Int("cluster-after", 100, "new unassigned faces that start a clustering pass when idle")
 	similarityAfter := fs.Int("similarity-after", 500, "new faces that make comparing people worthwhile in the middle of a long backfill (a big library waits for a tenth of its size)")
 	mergeAt := fs.Float64("merge-threshold", float64(runloop.DefaultMergeThreshold), "similarity score (0..1) at which two people are proposed for an automatic merge; above 1 never merges")
+	windowDays := fs.Float64("window", cluster.DefaultWindow.Hours()/24, "days within which faces count as evidence for each other (assignment, clustering, merges); 0 turns the same-time rule off")
+	dupSim := fs.Float64("dup-sim", cluster.DefaultDupSim, "cosine from which two faces of one photo are one face (a mirror, a photo of a photo); under it they are different people. 0 turns the same-photo rule off")
+	clusterK := fs.Int("cluster-k", cluster.DefaultClusterK, "neighbours of each face considered when clustering unassigned faces")
+	clusterMinSim := fs.Float64("cluster-minsim", cluster.DefaultClusterMinSim, "smallest cosine of a link between two faces when clustering")
 	yield := fs.Bool("yield-to-games", false, "claim nothing and give back what is held while a Steam game runs (Linux), like podpipes")
 	keepAwake := fs.Bool("keep-awake", true, "hold a systemd sleep inhibitor (systemd-inhibit) while working and a minute after; does nothing where there is none")
 	reindex := fs.Bool("reindex-faces", false, "ask the Worker to redo the faces made by any other model (RequeueFaces), once, at start")
@@ -88,6 +93,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 	if err := checkClaimFlags(*batch, *lease); err != nil {
 		return err
+	}
+	if *windowDays < 0 || *dupSim < 0 || *dupSim > 1 || *clusterK < 1 || *clusterMinSim <= 0 || *clusterMinSim >= 1 {
+		return fmt.Errorf("-window must be 0 or more, -dup-sim 0 to 1, -cluster-k 1 or more and -cluster-minsim between 0 and 1")
 	}
 	loadEnvFile()
 	base, token := *cloudURL, os.Getenv("PHOTOS_RUNNER_TOKEN")
@@ -110,6 +118,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		Kinds: splitList(*kinds), Batch: *batch, LeaseSeconds: *lease, Workers: *workers, DataDir: c.dataDir,
 		StopAfter: *stopAfter, ClusterAfter: *clusterAfter, ReindexFaces: *reindex,
 		SimilarityAfter: *similarityAfter, MergeThreshold: float32(*mergeAt), YieldToGames: *yield,
+		Window: time.Duration(*windowDays * float64(24*time.Hour)), DupSim: float32(*dupSim), ClusterK: *clusterK, ClusterMinSim: float32(*clusterMinSim),
 		MaxOriginal: int64(*maxMB) << 20, Log: log,
 	}
 	if *keepAwake {
@@ -154,7 +163,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		case <-hard.Done():
 		}
 	}()
-	log.Info("running", "cloud", base, "kinds", cfg.Kinds, "data", c.dataDir)
+	log.Info("running", "cloud", base, "kinds", cfg.Kinds, "data", c.dataDir, "window_days", *windowDays, "dup_sim", *dupSim, "cluster_k", *clusterK, "cluster_minsim", *clusterMinSim, "merge_threshold", *mergeAt)
 	return r.Run(ctx, hard)
 }
 

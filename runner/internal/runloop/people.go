@@ -15,12 +15,10 @@ import (
 const (
 	// pairsPerCall is the most pairs one SimilarityReplace takes.
 	pairsPerCall = 500
-	// mergeMinFaces: both people of an automatic merge have at least this many faces.
-	mergeMinFaces = 5
-	// mergeMargin: the unplaced side's next best match must score this much less.
-	mergeMargin = 0.05
-	// mergesPerPass keeps one pass's merges few enough to look at (and Undo) by hand.
-	mergesPerPass = 25
+	// mergeReach: only pairs whose plain similarity is within this of the merge threshold are scored again
+	// under the rules. The rules leave out faces (other times, the same photo), so they rarely lift a pair far
+	// above its plain score, and scoring every pair is what made merging slow.
+	mergeReach = 0.12
 )
 
 // similarityDue says whether a comparison of people is worth doing now, in the middle
@@ -35,17 +33,18 @@ func (r *Runner) similarityDue() bool {
 }
 
 // peopleOf groups the assigned faces of the mirror's model by person.
-func peopleOf(assigned []cluster.Assigned) (people []cluster.Person, anchored map[int64]bool) {
-	by := map[int64]*cluster.Person{}
+func peopleOf(assigned []cluster.Assigned) (people []cluster.DatedPerson, anchored map[int64]bool) {
+	by := map[int64]*cluster.DatedPerson{}
 	anchored = map[int64]bool{}
 	for _, a := range assigned {
 		p := by[a.Person]
 		if p == nil {
-			p = &cluster.Person{ID: a.Person}
+			p = &cluster.DatedPerson{Person: cluster.Person{ID: a.Person}}
 			by[a.Person] = p
 		}
 		p.IDs = append(p.IDs, a.ID)
 		p.Vecs = append(p.Vecs, a.Vec)
+		p.Meta = append(p.Meta, a.Meta)
 		if a.Anchor {
 			anchored[a.Person] = true
 		}
@@ -105,13 +104,17 @@ func (r *Runner) similarityPass(ctx context.Context, why string) error {
 
 // scorePeople scores the people of the mirror and leaves out the pairs a user said are
 // different.
-func (r *Runner) scorePeople(ctx context.Context) ([]cluster.PairScore, []cluster.Person, map[int64]bool, error) {
+func (r *Runner) scorePeople(ctx context.Context) ([]cluster.PairScore, []cluster.DatedPerson, map[int64]bool, error) {
 	assigned, _ := r.mir.Snapshot()
 	people, anchored := peopleOf(assigned)
-	people = slices.DeleteFunc(people, func(p cluster.Person) bool { return r.mir.Hidden(p.ID) }) // never shown, never merged
+	people = slices.DeleteFunc(people, func(p cluster.DatedPerson) bool { return r.mir.Hidden(p.ID) }) // never shown, never merged
 	opts := r.cfg.Similarity
 	opts.Stop = func() bool { return ctx.Err() != nil }
-	all := cluster.Similarities(people, opts)
+	plain := make([]cluster.Person, len(people))
+	for i, p := range people {
+		plain[i] = p.Person
+	}
+	all := cluster.Similarities(plain, opts)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, context.Cause(ctx)
 	}
@@ -170,83 +173,74 @@ func (r *Runner) mergeAllowed() bool {
 	return r.mir.Foreign() == 0 || r.drained
 }
 
-type mergeCandidate struct {
-	a, b  int64
-	score float32
-}
-
-// mergeCandidates picks the pairs worth proposing, best first and each person once:
-//   - the score reaches the threshold and both people have at least mergeMinFaces faces;
+// mergeCandidates picks the pairs worth proposing, best first and each person once (cluster.PickMerges):
+//   - the score under the rules (faces within the window, not of one photo) reaches the threshold and both people
+//     have at least cluster.DefaultMergeMinFaces faces that took part;
+//   - they share at most cluster.DefaultMergeMaxShared photos (different people in one photo), and at most
+//     cluster.DefaultMergeSharedFrac of the smaller one's photos;
 //   - not both people are anchored, that is have a face a user placed: those are almost
 //     certainly named, and the Worker never merges two named people;
-//   - for each side that is not anchored, no other person scores within mergeMargin of
+//   - for each side that is not anchored, no other person scores within cluster.DefaultMergeMargin of
 //     this pair (two lookalikes, siblings, make a merge a coin toss);
-//   - the Worker has not refused the pair before.
-func (r *Runner) mergeCandidates(pairs []cluster.PairScore, people []cluster.Person, anchored map[int64]bool) []mergeCandidate {
-	size := map[int64]int{}
-	for _, p := range people {
-		size[p.ID] = len(p.IDs)
-	}
-	best := map[int64][]float32{} // each person's scores, best first (the pairs arrive sorted)
+//   - the Worker has not refused the pair before (not for being in photos together either).
+//
+// Only the pairs that could reach the threshold are scored under the rules; sorting out the rest is the plain
+// similarity's work, which has been done.
+func (r *Runner) mergeCandidates(ctx context.Context, pairs []cluster.PairScore, people []cluster.DatedPerson, anchored map[int64]bool) ([]cluster.MergeScore, error) {
+	var near []cluster.PairScore
 	for _, p := range pairs {
-		best[p.A] = append(best[p.A], p.Score)
-		best[p.B] = append(best[p.B], p.Score)
-	}
-	runnerUp := func(person int64, score float32) float32 {
-		var seenSelf bool
-		for _, s := range best[person] {
-			if !seenSelf && s == score {
-				seenSelf = true
-				continue
-			}
-			return s
+		if p.Score >= r.cfg.MergeThreshold-mergeReach {
+			near = append(near, p)
 		}
-		return 0
 	}
-	var out []mergeCandidate
-	for _, p := range pairs {
-		switch {
-		case p.Score < r.cfg.MergeThreshold:
-			continue
-		case size[p.A] < mergeMinFaces || size[p.B] < mergeMinFaces:
-			continue
-		case anchored[p.A] && anchored[p.B]:
-			continue
-		case r.refused[[2]int64{p.A, p.B}] != "":
-			continue
-		}
-		if (!anchored[p.A] && runnerUp(p.A, p.Score) > p.Score-mergeMargin) || (!anchored[p.B] && runnerUp(p.B, p.Score) > p.Score-mergeMargin) {
-			r.mergeAmbiguous++
-			continue
-		}
-		out = append(out, mergeCandidate{p.A, p.B, p.Score})
+	if len(near) == 0 {
+		return nil, nil // not nil to MergeScores, which would then search for pairs itself
 	}
-	used := map[int64]bool{}
-	var picked []mergeCandidate
-	for _, c := range out { // already best first
-		if used[c.a] || used[c.b] || len(picked) == mergesPerPass {
-			continue
-		}
-		used[c.a], used[c.b] = true, true
-		picked = append(picked, c)
+	t0 := time.Now()
+	opts := r.cfg.Similarity
+	opts.Stop = func() bool { return ctx.Err() != nil }
+	scores := cluster.MergeScores(people, cluster.MergeScoreOptions{Constraints: r.constraints(), Pairs: near, Candidates: opts})
+	if err := ctx.Err(); err != nil {
+		return nil, context.Cause(ctx)
 	}
-	return picked
+	l := cluster.MergeLimits{
+		MinScore: r.cfg.MergeThreshold, MaxShared: cluster.DefaultMergeMaxShared, MaxSharedFrac: cluster.DefaultMergeSharedFrac,
+		MinFaces: cluster.DefaultMergeMinFaces, Margin: cluster.DefaultMergeMargin, Anchored: anchored, Max: mergesPerPass,
+		Refused: func(a, b int64) bool { return r.refused[[2]int64{a, b}] != "" },
+	}
+	if r.cfg.DupSim <= 0 {
+		l.MaxShared, l.MaxSharedFrac = cluster.NoLimit, cluster.NoLimit // without the same-photo rule shared photos mean nothing
+	}
+	picked := cluster.PickMerges(scores, l)
+	loose := l
+	loose.MaxShared, loose.MaxSharedFrac = cluster.NoLimit, cluster.NoLimit
+	above := 0
+	for _, s := range scores {
+		if s.Score >= r.cfg.MergeThreshold {
+			above++
+		}
+	}
+	r.log.Info("merge scores", "plain_pairs_near", len(near), "scored", len(scores), "at_threshold", above, "picked", len(picked),
+		"skipped_for_shared_photos", len(cluster.PickMerges(scores, loose))-len(picked), "ms", time.Since(t0).Milliseconds())
+	return picked, nil
 }
+
+// mergesPerPass keeps one pass's merges few enough to look at (and Undo) by hand.
+const mergesPerPass = cluster.DefaultMergesPerPass
 
 // proposeMerges is ProposeMerges for the candidates; what the Worker applied goes into the
 // mirror, and what it refused is counted by reason and not proposed again.
-func (r *Runner) proposeMerges(ctx context.Context, pairs []cluster.PairScore, people []cluster.Person, anchored map[int64]bool) (int, error) {
-	r.mergeAmbiguous = 0
-	picked := r.mergeCandidates(pairs, people, anchored)
+func (r *Runner) proposeMerges(ctx context.Context, pairs []cluster.PairScore, people []cluster.DatedPerson, anchored map[int64]bool) (int, error) {
+	picked, err := r.mergeCandidates(ctx, pairs, people, anchored)
+	if err != nil {
+		return 0, err
+	}
 	if len(picked) == 0 {
-		if r.mergeAmbiguous > 0 {
-			r.log.Info("merges: no safe candidate", "ambiguous", r.mergeAmbiguous, "threshold", r.cfg.MergeThreshold)
-		}
 		return 0, nil
 	}
 	wire := make([]map[string]any, len(picked))
 	for i, c := range picked {
-		wire[i] = map[string]any{"person_a": c.a, "person_b": c.b, "score": float64(c.score)}
+		wire[i] = map[string]any{"person_a": c.A, "person_b": c.B, "score": float64(c.Score)}
 	}
 	var res struct {
 		Enabled bool `json:"enabled"`
@@ -275,7 +269,7 @@ func (r *Runner) proposeMerges(ctx context.Context, pairs []cluster.PairScore, p
 			if r.refused == nil {
 				r.refused = map[[2]int64]string{}
 			}
-			r.refused[[2]int64{picked[f.Index].a, picked[f.Index].b}] = f.Reason
+			r.refused[[2]int64{picked[f.Index].A, picked[f.Index].B}] = f.Reason
 		}
 	}
 	moved := 0
@@ -292,7 +286,7 @@ func (r *Runner) proposeMerges(ctx context.Context, pairs []cluster.PairScore, p
 		r.merges.refused[k] += n
 	}
 	r.log.Info("merges proposed", "proposed", len(picked), "applied", len(res.Applied), "faces_moved", moved, "refused", fmt.Sprint(reasons),
-		"ambiguous", r.mergeAmbiguous, "threshold", r.cfg.MergeThreshold)
+		"threshold", r.cfg.MergeThreshold)
 	return len(res.Applied), nil
 }
 

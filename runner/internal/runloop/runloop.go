@@ -51,6 +51,14 @@ type Config struct {
 	// MergeThreshold is the score at which two people are proposed for an automatic merge (default 0.62; above 1 never).
 	MergeThreshold float32
 	Similarity     cluster.SimOptions
+	// Window and DupSim are the same-time and same-photo rules (cluster.Constraints); zero turns each off. The
+	// command line defaults are cluster.DefaultWindow and cluster.DefaultDupSim.
+	Window time.Duration
+	DupSim float32
+	// ClusterK and ClusterMinSim are the neighbours and the weakest link of clustering (zero: the defaults of
+	// cluster.ClusterConstrained; the command line defaults are cluster.DefaultClusterK and DefaultClusterMinSim).
+	ClusterK      int
+	ClusterMinSim float32
 	// YieldToGames stops claiming, and gives back what is held, while a Steam game runs (Linux).
 	YieldToGames bool
 	GameProc     string        // where /proc is (default /proc on Linux; tests give their own)
@@ -133,13 +141,12 @@ type Runner struct {
 	phase           atomic.Value // string
 	working         sync.Map     // kind -> *atomic.Int64
 
-	hintMu         sync.Mutex
-	reassignOK     bool // the Worker's reassign_ready of the latest Claim or Report
-	autoMerge      bool // its auto_merge
-	readyTries     int  // consecutive times reassign_ready was true and no pass came
-	refused        map[[2]int64]string
-	mergeAmbiguous int
-	merges         struct {
+	hintMu     sync.Mutex
+	reassignOK bool // the Worker's reassign_ready of the latest Claim or Report
+	autoMerge  bool // its auto_merge
+	readyTries int  // consecutive times reassign_ready was true and no pass came
+	refused    map[[2]int64]string
+	merges     struct {
 		proposed, applied int
 		refused           map[string]int
 	}

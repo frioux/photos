@@ -18,7 +18,7 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `faces` | SCRFD detection, 5-point alignment, embedding, 160 px crops, swappable recognition models |
 | `siglip` | SigLIP 2 image/text embeddings and the sentencepiece tokenizer |
 | `caption` | supervised `llama-server` child, caption + tags parsing |
-| `cluster` | brute-force cosine search, nearest-neighbour assignment (three tiers), clustering of unassigned faces, person-to-person similarity; the same-photo and same-time variants of all of those (`constrained.go`, not used by `run` yet) |
+| `cluster` | brute-force cosine search, nearest-neighbour assignment (three tiers), clustering of unassigned faces, person-to-person similarity; the same-photo and same-time variants of all of those (`constrained.go`, used by `run`) |
 | `sim` | replays the constrained rules on a mirror of the library in memory and measures them (`faces-sim`) |
 | `faceeval` | same/different distributions, top-1, cluster purity and fragmentation |
 | `pipeline` | per-file stages with timings |
@@ -145,8 +145,8 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
   over all cores; 150,000 faces take a few seconds of compute after the pull.
 - `faces-sim` replays the same-photo and same-time rules (below) on the library, in memory, and reports what they would have done. It
   reads the mirror exactly as `faces-audit` does (same `-data`, so the same cache; `-offline` on either command uses the cache with
-  no call to the Worker and no credentials; otherwise only the three Pulls). It writes nothing anywhere and `run` does not use these
-  rules yet. Steps: (1) `-dissolve all|twice>=N|id,id` (default `twice>=3`) makes every automatically assigned face of those people
+  no call to the Worker and no credentials; otherwise only the three Pulls). It writes nothing anywhere; its defaults are `run`'s
+  (`cluster.Default*`, defined once). Steps: (1) `-dissolve all|twice>=N|id,id` (default `twice>=3`) makes every automatically assigned face of those people
   unassigned; faces a user placed stay, people stay (possibly empty). (2) `-holdout` (default 0.5) of the photos with two or more faces,
   by a hash of the photo id, are hidden from the same-photo rules (also from the shared-photo count of merges) and used only to score.
   (3) Rounds (`-rounds`, default 4) of: constrained assignment of unassigned faces to people, best proposal first with a re-check
@@ -158,7 +158,7 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
   and over pairs with a dissolved face, and for the library as it is now, with the number of photos that have a person twice before
   and after. Every parameter flag takes a comma-separated list and the command runs each combination, one summary row each
   (`-window 0,180,365,730` in days, 0 = off; `-samephoto on,off`; `-dupsim`, `-minsim`, `-k`, `-mutual on,off`, `-assign-k`,
-  `-assign-minsim`, `-merge` (0 = no merging), `-maxshared`, `-sharedfrac`, `-cohesion`, `-undated keep,skip`); neighbour
+  `-assign-minsim`, `-merge` (0 = no merging), `-maxshared` and `-sharedfrac` (-1 = no limit), `-cohesion`, `-undated keep,skip`); neighbour
   searches that two combinations share are done once. With the same-photo rule off only the first `-dupsim` is run (it then only
   sets the cosine violations are counted at). `-samephoto off -window 0` is the control: the old rules. Only faces with a trusted
   date (`mirror.Face.DateTrusted`) are dated; the rest are undated. About 100 s a run on 75,000 faces and 12 cores.
@@ -187,7 +187,13 @@ only to another anchored person, so provisional groups never pull a face out of 
 about. Unit tests with synthetic vectors (`cluster/matcher_test.go`, and a reassign pass against the fake
 Worker): a fragment of eight faces of a named person is absorbed; a group of a different person is not.
 
-### Same-photo and same-time rules (`cluster/constrained.go`, not used by `run` yet)
+### Same-photo and same-time rules (`cluster/constrained.go`, used by `run`)
+
+`run` assigns, clusters and merges under these rules by default (flags below); `-window 0 -dup-sim 0` gives the plain rules. The
+defaults, defined once in `cluster` for `run` and `faces-sim`, were measured with `faces-sim` on the real library (75,791 faces, of which a
+27,237-face blob of several children and adults): with the same-photo rule on, `DupSim` 0.6 and a 365-day window, held-out mix-ups (two
+faces of one photo in one person) fall from 12% of same-photo pairs to about 0.45%. Clustering with K 30 and MinSim 0.5 brings the dissolved
+blob back as about 20 groups covering 90% of its faces; K 10 needed 270 groups.
 
 Two things the rules above ignore. *Same photo*: two faces in one photo are different people unless their cosine reaches `DupSim`
 (about 0.6; then it is the same face twice: a mirror, a photo of a photo, one face found twice). *Same time*: a face is shown to be a
@@ -200,7 +206,7 @@ photo ids the results are the plain rules' (tested).
 - `KNN(vecs, meta, KNNOptions) [][]Neighbor`: each face's K nearest within the window, spread over the cores, `Stop` honoured.
   `ClusterLinks(vecs, meta, knn, ConstrainedOptions)` then links mutual (or `Either`) neighbours with cosine at least `MinSim`
   strongest first, and refuses a link when the joined component would hold two faces of one photo under `DupSim` (per-component
-  photo to faces maps, the small merged into the large); `ClusterConstrained` is both. 30,000 faces take well under a minute.
+  photo to faces maps, the small merged into the large); `ClusterConstrained` is both. 30,000 faces take about 25 seconds (27,000 about 5 on an M2 Pro).
 - `Matcher.MatchConstrained(q, Meta, current, AssignOptions, Constraints, *Occupancy)` is `Match` where the neighbours of a dated
   face are the assigned faces within the window (`Assigned.Meta` carries their dates) and a person with a different face of the same photo
   (per the `Occupancy`, built by `NewOccupancy(assigned)`) is never proposed. Several unassigned faces of a photo may want one person:
@@ -212,7 +218,28 @@ photo ids the results are the plain rules' (tested).
   side's photos, and each side's own cohesion (best 3 to its own other faces within the window, not of the same photo).
   `PickMerges(pairs, MergeLimits)` picks merges: minimum score, most shared photos (absolute and as a share of the smaller side's
   photos), minimum faces taking part, cross score at least a share of the higher cohesion, margin over each unanchored person's
-  runner-up, two anchored people never, each person once per pass.
+  runner-up, two anchored people never, each person once per pass. `MaxShared`, `MaxSharedFrac` and `Max` are limits, so 0 means none
+  allowed; `cluster.NoLimit` (-1) says there is none.
+
+What `run` does with them:
+
+- Every face the mirror gives to a rule carries `cluster.Meta`: its photo, and its date only when `DateTrusted()` (a date from the
+  picture itself). A face the runner has just stored has no date in the mirror until `PullFaces` sends it, and an undated face counts as
+  near everything, so `afterBatch` pulls (as it always did, for corrections) before it assigns: the Worker sends a photo's date with each
+  of its faces, and the new faces are newer than the watermark. A photo whose date arrives later (Dropbox metadata) only dates its
+  faces for the next pass.
+- Assignment (new faces, and `reassign`): `MatchConstrained` with an `Occupancy` of the assigned faces, then `Accept` takes proposals
+  best first, so two faces of one photo never go to one person unless they are the same face. A face is never in conflict with itself.
+  Tiers, rejections, user decisions and the parallelism of `reassign` are as before. The log says how many proposals were dropped.
+- Clustering: `ClusterConstrained` with `-cluster-k`, `-cluster-minsim`, the window and `DupSim`. One pass takes up to 40,000
+  unassigned faces (a rebuilt person of 27,000 in one window, about 5 s and a few hundred MB on the real mirror); more are swept in
+  windows by id as before.
+- Merging: the pairs `Similarities` finds are what the Worker's suggestion list gets (the Worker hides people who are together).
+  Pairs within 0.12 of the threshold are scored again by `MergeScores` (on the same candidates, not a second search) and `PickMerges`
+  takes at most 25 with: score at least `-merge-threshold`; at least 5 faces taking part a side; at most 2 shared (non-duplicate)
+  photos and at most 10% of the smaller side's photos; margin 0.05 over the runner-up for a side nobody placed a face in; not both
+  anchored; not refused before (a `together` refusal from the Worker too); each person once. With `-dup-sim 0` shared photos are not
+  counted. On the real mirror (873 people) the plain comparison takes about 0.5 s and the rescoring about 10 ms.
 
 ### Similar people (`cluster.Similarities`)
 
@@ -257,6 +284,9 @@ the token is never logged or printed). Flags:
 | `-stop-after N` | stop after N items are claimed and settled (the smoke-test limit) |
 | `-cluster-after 100` | new unassigned faces that make an idle clustering pass worthwhile (it also runs when the faces queue has drained) |
 | `-similarity-after 500` | new faces that make comparing people worthwhile in the middle of a long backfill: at least this many, and a tenth of the library once that is bigger; and never sooner than ten times the last comparison took (at least 2 minutes) |
+| `-window 365` | days within which faces count as evidence for each other when assigning, clustering and merging; 0 turns the same-time rule off |
+| `-dup-sim 0.6` | cosine from which two faces of one photo are one face (a mirror, a photo of a photo); under it they are different people; 0 turns the same-photo rule off |
+| `-cluster-k 30`, `-cluster-minsim 0.5` | neighbours per face and the weakest link when clustering unassigned faces |
 | `-merge-threshold 0.62` | similarity score at which two people are proposed for an automatic merge (above 1: never) |
 | `-yield-to-games` | like podpipes: while a Steam game runs, claim nothing, give back what is held, and unload the face model (Linux; on macOS it logs that it does nothing) |
 | `-keep-awake` | on: hold a systemd sleep inhibitor while working and for a minute after; `-keep-awake=false` to leave the machine's sleep alone |
@@ -348,12 +378,11 @@ millisecond clock, never lower than the last), 500 pairs a call, `final` on the 
 different are never sent. A person known to be hidden (see "Protocol gaps") is left out.
 
 When the Worker's `auto_merge` is on, the same pass proposes merges with `ProposeMerges`, a pair at a time
-where all of these hold: the score is at least `-merge-threshold`; both people have at least 5 faces; not
+where all of these hold: the rescored pair (see "Same-photo and same-time rules") reaches `-merge-threshold`, with at most 2 photos in which they are different people; both people have at least 5 faces; not
 both have a user-placed face or a name (the Worker never merges two named people; a person is taken as named
 if the Worker says so, else if a user placed a face in them); no other person scores within 0.05 of the pair
-for the side that is not placed (lookalikes make a merge a coin toss: the pair is counted as ambiguous and
-left to the owner's suggestion list); not a pair the Worker refused before; at most 25 a pass and each person
-in at most one of them. Refusals are counted by reason (`hidden`, `both_named`, `different`, `rejected`, ...), logged,
+for the side that is not placed (lookalikes make a merge a coin toss: it is left to the owner's suggestion list); not a pair the Worker refused before; at most 25 a pass and each person
+in at most one of them. Refusals are counted by reason (`hidden`, `both_named`, `different`, `rejected`, `together`, ...), logged,
 kept for the life of the process and never proposed again; applied merges move the faces in the mirror
 (`from` into `into`, who decided about each unchanged) and the people are compared again before the list is
 sent, so it holds no stale pair. Merges wait while faces of two models are in the library, until the

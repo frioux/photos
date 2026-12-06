@@ -61,6 +61,15 @@ var pictureSources = map[string]bool{"media_info": true, "exif_original": true, 
 // photos' dates can be compared to say how far apart the shots were.
 func (f *Face) DateTrusted() bool { return f.HasDate() && pictureSources[f.Source] }
 
+// Meta is what the constrained rules know of the face: its photo, and its date when that is trusted.
+func (f *Face) Meta() cluster.Meta {
+	m := cluster.Meta{Photo: f.Photo}
+	if f.DateTrusted() {
+		m.Taken = f.Taken
+	}
+	return m
+}
+
 // parseTaken reads a stored taken_at: "2019-07-04T12:34:56Z" is what the Worker writes; a stamp with an offset, a
 // fraction, a space for the T or no zone at all (read as UTC, the same wall-clock reading the Worker makes) is
 // accepted too (to the second). Anything else is unknown (the zero time).
@@ -279,7 +288,7 @@ func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 		m.assigned = m.assigned[:0]
 		for _, f := range m.faces {
 			if f.Person != 0 && f.Model == m.model {
-				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person], Confirmed: f.Decided()})
+				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person], Confirmed: f.Decided(), Meta: f.Meta()})
 			}
 		}
 		sort.Slice(m.assigned, func(i, j int) bool { return m.assigned[i].ID < m.assigned[j].ID })

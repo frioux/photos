@@ -19,6 +19,8 @@ type fakeDet struct {
 	per   int
 	// dir gives the axis of the n-th face made (0-based), so a test says whom it looks like.
 	dir func(n int) int
+	// vecs, when set, gives the embedding of the n-th face made instead of one along an axis.
+	vecs func(n int) []float32
 
 	mu      sync.Mutex
 	made    int
@@ -56,7 +58,11 @@ func (d *fakeDet) Detect(*image.RGBA) ([]faces.Face, faces.Timings, error) {
 		if d.dir != nil {
 			dir = d.dir(n)
 		}
-		out = append(out, faces.Face{Box: [4]float32{0.1, 0.1 + 0.1*float32(i), 0.3, 0.4 + 0.1*float32(i)}, Score: 0.9, Embedding: vec(dir, n), Crop: testJPEG(24, 24)})
+		emb := vec(dir, n)
+		if d.vecs != nil {
+			emb = d.vecs(n)
+		}
+		out = append(out, faces.Face{Box: [4]float32{0.1, 0.1 + 0.1*float32(i), 0.3, 0.4 + 0.1*float32(i)}, Score: 0.9, Embedding: emb, Crop: testJPEG(24, 24)})
 	}
 	return out, faces.Timings{}, nil
 }

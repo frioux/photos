@@ -143,7 +143,9 @@ type proposal struct {
 func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
 	assigned, _ := r.mir.Snapshot()
 	idx := cluster.NewMatcher(assigned)
-	var props []proposal
+	c := r.constraints()
+	occ := cluster.NewOccupancy(assigned)
+	var found []cluster.Proposal
 	fresh := 0
 	for _, id := range ids {
 		f, ok := r.mir.Get(id)
@@ -151,16 +153,37 @@ func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
 			continue // gone, or a user decided about it meanwhile
 		}
 		fresh++
-		if p, sim, ok := idx.Match(f.Vec, f.Person, assignOptions(f)); ok {
-			props = append(props, proposal{f.ID, p, sim})
-			fresh--
+		meta := f.Meta()
+		if p, sim, ok := idx.MatchConstrained(f.Vec, meta, f.Person, assignOptions(f), c, occ); ok {
+			found = append(found, cluster.Proposal{ID: f.ID, Meta: meta, Vec: f.Vec, Person: p, Sim: sim})
 		}
 	}
-	r.newSinceCluster += fresh
+	props := r.accept(occ, found)
+	r.newSinceCluster += fresh - len(props)
 	if len(props) == 0 {
 		return nil
 	}
 	return r.sendAssignments(ctx, props)
+}
+
+// constraints are the same-photo and same-time rules the loop was configured with.
+func (r *Runner) constraints() cluster.Constraints {
+	return cluster.Constraints{Window: r.cfg.Window, DupSim: r.cfg.DupSim}
+}
+
+// accept applies the proposals best first, each checked against what its person holds of the photo by then
+// (see cluster.Occupancy.Accept), so two faces of one photo do not both go to one person unless they are the
+// same face. The result is in that order, ready to send.
+func (r *Runner) accept(occ *cluster.Occupancy, found []cluster.Proposal) []proposal {
+	accepted := occ.Accept(found, r.cfg.DupSim)
+	if n := len(found) - len(accepted); n > 0 {
+		r.log.Info("proposals dropped: two faces of one photo for one person", "dropped", n, "kept", len(accepted))
+	}
+	props := make([]proposal, len(accepted))
+	for i, p := range accepted {
+		props[i] = proposal{p.ID, p.Person, p.Sim}
+	}
+	return props
 }
 
 func assignOptions(f mirror.Face) cluster.AssignOptions {
@@ -220,7 +243,9 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 	t0 := time.Now()
 	assigned, movable := r.mir.Snapshot()
 	idx := cluster.NewMatcher(assigned)
-	found := make([]*proposal, len(movable))
+	c := r.constraints()
+	occ := cluster.NewOccupancy(assigned)
+	found := make([]*cluster.Proposal, len(movable))
 	var wg sync.WaitGroup
 	workers := runtime.GOMAXPROCS(0)
 	for w := 0; w < workers; w++ {
@@ -232,8 +257,9 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 					return
 				}
 				f := movable[i]
-				if p, sim, ok := idx.Match(f.Vec, f.Person, assignOptions(f)); ok && p != f.Person {
-					found[i] = &proposal{f.ID, p, sim}
+				meta := f.Meta()
+				if p, sim, ok := idx.MatchConstrained(f.Vec, meta, f.Person, assignOptions(f), c, occ); ok && p != f.Person {
+					found[i] = &cluster.Proposal{ID: f.ID, Meta: meta, Vec: f.Vec, Person: p, Sim: sim}
 				}
 			}
 		}()
@@ -242,12 +268,13 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var props []proposal
+	var list []cluster.Proposal
 	for _, p := range found {
 		if p != nil {
-			props = append(props, *p)
+			list = append(list, *p)
 		}
 	}
+	props := r.accept(occ, list)
 	fromGroups, toAnchored, betweenPlaced := 0, 0, 0
 	for _, p := range props {
 		if f, ok := r.mir.Get(p.face); ok && f.Person != 0 {
@@ -278,9 +305,11 @@ const (
 )
 
 // maxClusterFaces bounds one clustering pass: it compares every face with every other, 512 floats
-// each, so 5000 faces is about 1.3e10 multiply-adds, around ten seconds. A sweep takes the unassigned
-// faces in id order, one window per pass (a variable so that tests can shrink it).
-var maxClusterFaces = 5000
+// each, in parallel and in blocks of rows, which takes about 25 seconds for 30,000 faces and holds some 1.5 KB
+// of neighbours and links per face besides the vectors the mirror has anyway. 40,000 holds a rebuilt person of
+// 27,000 faces in one window. A sweep takes the unassigned faces in id order, one window per pass (a variable
+// so that tests can shrink it).
+var maxClusterFaces = 40000
 
 // clusterUnassigned groups the unassigned faces and has the Worker make an unnamed person of each group
 // that still has 5 unassigned faces. Sending the same groups again makes nothing new.
@@ -316,11 +345,13 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	r.clusterMore = true // until this window is sent: a failed pass leaves the sweep to be tried again
 	t0 := time.Now()
 	vecs := make([][]float32, len(un))
+	meta := make([]cluster.Meta, len(un))
 	for i, f := range un {
-		vecs[i] = f.Vec
+		vecs[i], meta[i] = f.Vec, f.Meta()
 	}
 	var groups [][]int64
-	clusters := cluster.Cluster(vecs, cluster.Options{Stop: func() bool { return ctx.Err() != nil }})
+	clusters := cluster.ClusterConstrained(vecs, meta, cluster.ConstrainedOptions{
+		K: r.cfg.ClusterK, MinSim: r.cfg.ClusterMinSim, Constraints: r.constraints(), Stop: func() bool { return ctx.Err() != nil }})
 	if err := ctx.Err(); err != nil {
 		return err
 	}
