@@ -280,7 +280,7 @@ unassigned and auto-assigned face (more labelled examples now exist), send the `
 still unassigned, then `Finish`. Also run `Clusters` after the `faces` queue drains. Corrections that arrive during the
 pass keep it wanted.
 
-## Similar people and merging: `SimilarityReplace`, `PullDifferent`, `ProposeMerges`
+## Similar people and merging: `SimilarityReplace`, `PullDifferent`, `PullPeople`, `ProposeMerges`
 
 You compute how alike people are (you hold every embedding); the Worker stores and serves it to the owner's screens and
 decides, under rules, whether a merge you propose happens. The Worker never reads an embedding.
@@ -314,6 +314,20 @@ These are pairs of people a user said are **not** the same: never put them in `S
 Page with `next` until `more` is false and keep the watermark; pull again before you propose merges and before you
 recompute (the Worker also enforces them). When a person is merged into another their decisions pass to the survivor and
 are sent again as new entries; entries naming a person who no longer exists can be ignored.
+
+**`PullPeople`**: args `{"since": "", "limit": 1000}` (`limit` 1 to 5000). Result:
+`{"people": [{"id": 7, "named": true, "hidden": false}, {"id": 12, "gone": true}], "next": "<watermark>", "more": false}`,
+oldest change first. It says who is **named** (has a name; the name itself is never sent) and who is **hidden**, because
+naming a person does not mark their faces `assigned_by = 'user'`, so `PullFaces` cannot tell you. Each person appears once per
+page with their state as it is now. A person who no longer exists (merged into another, or an unnamed group left empty and
+deleted) is `{"id": 12, "gone": true}` with no other fields. A person is listed when they are made, named, un-named, renamed,
+hidden, shown or deleted, by a user or by an automatic merge or its undo (the undo's new group is a new person); a merge into a
+person who takes the source's name or hidden flag lists the target too. Page with `next` until `more` is false and keep the
+watermark (`next` is the one you sent when there was nothing new). A first pull from `""` lists every person that exists
+(and any `gone` markers still kept). Gone markers are kept **7 days**, like gone faces; a runner away longer should pull
+from `""` again and drop every person it holds that is not listed. A malformed `since` is `invalid`. Naming, un-naming,
+renaming, hiding or showing a person from the screens also asks for a reassign pass (the new anchors change what it
+decides); a merge a user makes already did; an automatic merge or its undo does not.
 
 **`ProposeMerges`**: args `{"merges": [{"person_a": 7, "person_b": 12, "score": 0.93}, ...]}` (at most 100). The Worker
 decides which side goes into which and applies a proposal only if **all** hold: the people exist and differ; neither is

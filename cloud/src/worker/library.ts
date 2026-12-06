@@ -13,7 +13,7 @@ import { base64url, type Env } from "./http";
 import { dateFromName, DAY, plausible, rank } from "./capture";
 import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
-import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
+import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
 import { thumbVersion, Work, WORK_INDEXES } from "./work";
 
@@ -225,6 +225,7 @@ export class Library extends DurableObject<Env> {
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
       if (attention && !String(attention.sql).includes("caption_state")) this.sql.exec("DROP INDEX photos_attention");
+      const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
       this.sql.exec(`
@@ -239,6 +240,8 @@ export class Library extends DurableObject<Env> {
         ${CAPTION_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
+      // People who existed before their changes were logged all count as changed, so a first pull lists them.
+      if (!hadPeopleLog) this.sql.exec("INSERT INTO people_changes (person_id, at) SELECT id, ? FROM people ORDER BY id", Date.now());
       // The text index of a Library made before it existed is filled in by the alarm, a bounded unit at a time.
       const top = this.rows("SELECT MAX(id) AS id FROM photos")[0].id as number | null;
       if (!hadText && top !== null) {
@@ -846,6 +849,11 @@ export class Library extends DurableObject<Env> {
       const limit = a.limit === undefined ? PULL_DEFAULT : int(a.limit, "limit", 1, PULL_MAX);
       return this.faces.pull(since, limit, a.embeddings !== false);
     },
+    PullPeople: (a) => {
+      const since = a.since === undefined || a.since === null ? "" : typeof a.since === "string" ? a.since : invalidArg("since");
+      const limit = a.limit === undefined ? PULL_PEOPLE_DEFAULT : int(a.limit, "limit", 1, PULL_PEOPLE_MAX);
+      return this.faces.pullPeople(since, limit);
+    },
     Assign: (a) => this.faces.assign(list(a.assignments, "assignments", MAX_ASSIGNMENTS)),
     Clusters: (a) => this.faces.clusters(list(a.groups, "groups", MAX_GROUPS) as unknown[][]),
     Report: (a) => this.report(a),
@@ -1003,7 +1011,7 @@ export class Library extends DurableObject<Env> {
   }
 
   patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
-    return this.faces.patchPerson(id, name, hidden);
+    return this.faces.patchPerson(id, name, hidden, Date.now());
   }
 
   mergePeople(target: number, from: number[]): PersonSummary {

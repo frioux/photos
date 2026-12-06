@@ -24,6 +24,8 @@ export const MAX_FACES_PER_PHOTO = 200;
 // Pulling faces: a page of 500 is about 1.4 MB of blobs, 2 MB with base64 and 3 MB as JSON text.
 export const PULL_DEFAULT = 500;
 export const PULL_MAX = 1000;
+export const PULL_PEOPLE_DEFAULT = 1000;
+export const PULL_PEOPLE_MAX = 5000;
 export const MAX_ASSIGNMENTS = 1000;
 export const MAX_GROUPS = 200;
 export const MAX_GROUP_FACES = 5000;
@@ -105,6 +107,26 @@ export const FACE_SCHEMA = `
     undone_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS auto_merges_into ON auto_merges (into_id);
+  -- What changed about a person (made, named or un-named, hidden or shown, deleted), written by triggers so that no way of
+  -- changing a person can miss it. The runner's PullPeople reads the latest row of each person after its watermark (seq).
+  -- A person who no longer exists is a "gone" marker; markers and superseded rows go after GONE_KEEP.
+  CREATE TABLE IF NOT EXISTS people_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS people_changes_person ON people_changes (person_id, seq);
+  CREATE INDEX IF NOT EXISTS people_changes_at ON people_changes (at);
+  CREATE TRIGGER IF NOT EXISTS people_changed_insert AFTER INSERT ON people BEGIN
+    INSERT INTO people_changes (person_id, at) VALUES (NEW.id, strftime('%s', 'now') * 1000);
+  END;
+  CREATE TRIGGER IF NOT EXISTS people_changed_update AFTER UPDATE OF name, hidden ON people
+  WHEN OLD.name IS NOT NEW.name OR OLD.hidden != NEW.hidden BEGIN
+    INSERT INTO people_changes (person_id, at) VALUES (NEW.id, strftime('%s', 'now') * 1000);
+  END;
+  CREATE TRIGGER IF NOT EXISTS people_changed_delete AFTER DELETE ON people BEGIN
+    INSERT INTO people_changes (person_id, at) VALUES (OLD.id, strftime('%s', 'now') * 1000);
+  END;
 `;
 
 export interface NewFace {
@@ -257,6 +279,14 @@ export class FaceStore {
 
   // Markers older than GONE_KEEP go, and their crops are queued for deletion from R2.
   purgeGone(now: number): void {
+    // Change rows of people: superseded ones, and the last one of a person who no longer exists, once old enough.
+    this.db.rows(
+      `DELETE FROM people_changes WHERE seq IN (
+         SELECT seq FROM people_changes c WHERE at < ?
+           AND (seq < (SELECT MAX(seq) FROM people_changes WHERE person_id = c.person_id) OR NOT EXISTS (SELECT 1 FROM people WHERE id = c.person_id))
+         LIMIT ?)`,
+      now - GONE_KEEP, GONE_PURGE_UNIT,
+    );
     const old = this.db.rows("SELECT id FROM faces WHERE gone = 1 AND gone_at < ? LIMIT ?", now - GONE_KEEP, GONE_PURGE_UNIT).map((r) => r.id as number);
     if (!old.length) return;
     this.db.rows(`INSERT OR IGNORE INTO face_trash SELECT value FROM json_each(?)`, ids(old));
@@ -265,6 +295,24 @@ export class FaceStore {
   }
 
   // ---- the runner's embedding sync ----
+
+  // People changed since the watermark ("" for everything, else the `next` of an earlier page), oldest change first:
+  // whether each is named and hidden (never the name), or `gone` if the person no longer exists.
+  pullPeople(since: string, limit: number): { people: { id: number; named?: boolean; hidden?: boolean; gone?: true }[]; next: string; more: boolean } {
+    if (!/^\d*$/.test(since)) throw invalid('since: expected "" or the `next` of an earlier page');
+    const rows = this.db.rows(
+      `SELECT c.person_id, c.seq, p.id IS NULL AS gone, p.name IS NOT NULL AS named, p.hidden FROM (
+         SELECT person_id, MAX(seq) AS seq FROM people_changes WHERE seq > ? GROUP BY person_id ORDER BY seq LIMIT ?
+       ) c LEFT JOIN people p ON p.id = c.person_id ORDER BY c.seq`,
+      Number(since || 0), limit + 1,
+    );
+    const page = rows.slice(0, limit);
+    return {
+      people: page.map((r) => (r.gone ? { id: r.person_id as number, gone: true as const } : { id: r.person_id as number, named: r.named === 1, hidden: r.hidden === 1 })),
+      next: page.length ? String(page[page.length - 1].seq) : since,
+      more: rows.length > limit,
+    };
+  }
 
   // Faces changed since the watermark "<rev>:<id>" ("" for everything), oldest change first. A page ends at the
   // last face it holds; `next` is where to ask again, `more` says whether to.
@@ -447,9 +495,11 @@ export class FaceStore {
   }
 
   // Renames (an empty name clears it) and hides or shows.
-  patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
+  // A change asks for a reassign pass: who is named is what the runner's rule about moving faces rests on.
+  patchPerson(id: number, name: unknown, hidden: unknown, now: number): PersonSummary {
     return this.db.tx(() => {
-      if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) throw new Error("not found: person");
+      const before = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", id)[0];
+      if (!before) throw new Error("not found: person");
       if (name !== undefined) {
         if (name !== null && typeof name !== "string") throw new Error("invalid name");
         const n = name === null ? "" : name.trim().replace(/\s+/g, " ");
@@ -460,6 +510,8 @@ export class FaceStore {
         if (typeof hidden !== "boolean") throw new Error("invalid hidden");
         this.db.rows("UPDATE people SET hidden = ? WHERE id = ?", hidden ? 1 : 0, id);
       }
+      const after = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", id)[0];
+      if (after.name !== before.name || after.hidden !== before.hidden) this.markReassign(now);
       return this.person(id)!;
     });
   }

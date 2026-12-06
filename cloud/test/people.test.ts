@@ -103,13 +103,13 @@ describe("corrections", () => {
     expect(back).toMatchObject({ id: cluster, name: "Dad", faces: 6 });
   });
 
-  it("asks the runner for a reassign pass after corrections and not after a rename", async () => {
+  it("asks the runner for a reassign pass after corrections and after a rename, naming or hiding (who is named is what the runner anchors on)", async () => {
     const { faces } = await library();
     const ed = await signIn("Ed", "editor");
     const p = (await J(await call("PATCH", `/api/faces/${faces.p1[0]}`, { newPerson: "A" }, ed.cookie))).person;
     expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: "1" }]);
     await call("PATCH", `/api/people/${p.id}`, { name: "B" }, ed.cookie);
-    expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: "1" }]);
+    expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: "2" }]);
   });
 });
 

@@ -291,7 +291,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
@@ -370,7 +370,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
   await runInDurableObject(stub, async (_old: Library, state) => {
     const sql = state.storage.sql;
     await state.storage.deleteAlarm();
-    for (const t of ["people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "auto_merges"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const t of ["people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "auto_merges", "people_changes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
     sql.exec("DELETE FROM sync_state");
     sql.exec("DELETE FROM photos");
     for (const stmt of HEAD_PEOPLE_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
@@ -404,7 +404,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
     const names = (q: string) => rows(q).map((r) => r.name);
     expect(names("SELECT name FROM pragma_table_info('faces')")).toContain("model");
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "auto_merges"]));
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "auto_merges", "people_changes"]));
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(
       expect.arrayContaining(["person_similarity_a", "person_similarity_b", "person_similarity_score", "person_different_b", "auto_merges_into"]),
     );
@@ -415,6 +415,10 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     ]);
     expect(rows("SELECT face_id, person_id FROM face_rejections")).toEqual([{ face_id: 3, person_id: 3 }]);
     expect(lib.listPeople(false).people.map((p) => [p.name, p.faces])).toEqual([["Mum", 2], [null, 5]]);
+
+    // Every person who existed before changes were logged is in a first pull, named or hidden as they are.
+    const feed = (await lib.runnerCall("PullPeople", { since: "" })) as { result: { people: unknown[]; next: string; more: boolean } };
+    expect(feed.result).toMatchObject({ people: [{ id: 1, named: true, hidden: false }, { id: 2, named: false, hidden: false }, { id: 3, named: true, hidden: true }], more: false });
 
     // The runner is told the model of faces made before faces kept one: their photo's.
     const pull = (await lib.runnerCall("PullFaces", { embeddings: false })) as { result: { faces: { id: number; model: string }[] } };
@@ -431,6 +435,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     expect(refused.refused).toEqual([{ index: 0, reason: "hidden" }]);
     const merged = await call("ProposeMerges", { merges: [{ person_a: 1, person_b: 2, score: 0.8 }] });
     expect(merged.applied).toEqual([{ from: 2, into: 1, faces: 5 }]);
+    expect(((await lib.runnerCall("PullPeople", { since: feed.result.next })) as { result: { people: unknown[] } }).result.people).toEqual([{ id: 2, gone: true }]);
     expect(rows("SELECT person_id, assigned_by, COUNT(*) AS n FROM faces GROUP BY 1, 2 ORDER BY 1, 2")).toEqual([
       { person_id: 1, assigned_by: "auto", n: 5 }, { person_id: 1, assigned_by: "user", n: 2 }, { person_id: 3, assigned_by: "user", n: 1 },
     ]);
@@ -445,6 +450,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     await new Promise((r) => setTimeout(r, 20));
     expect(rows("SELECT COUNT(*) AS n FROM faces")).toEqual([{ n: 8 }]);
     expect(rows("SELECT COUNT(*) AS n FROM person_different")).toEqual([{ n: 1 }]);
+    expect(rows("SELECT COUNT(DISTINCT person_id) AS n FROM people_changes")).toEqual([{ n: 4 }]); // the three, and the fresh group
     await state.storage.deleteAlarm();
   });
 });
