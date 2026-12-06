@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { apiQuery, browseUrl, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span } from "../src/client/filters";
+import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span } from "../src/client/filters";
 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken" });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,7 +30,7 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original" };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
@@ -138,5 +138,17 @@ describe("span and shortcut", () => {
     expect(shortcut({ ...noFilters, ...span(2019, 4) })).toEqual({ year: 2019, month: 4 });
     expect(shortcut({ ...noFilters, from: "2019-01-01", to: "2019-12-30" })).toEqual({ year: null, month: null });
     expect(shortcut(noFilters)).toEqual({ year: null, month: null });
+  });
+});
+
+describe("excluded images", () => {
+  it("is the excluded=1 parameter, counts as a filter and is sent to the API", () => {
+    expect(parseSearch("?excluded=1", PHOTOS).filters.excluded).toBe(true);
+    expect(parseSearch("?excluded=0", PHOTOS).filters.excluded).toBe(false);
+    expect(browseUrl("/", PHOTOS, { ...noFilters, excluded: true }, false)).toBe("/?excluded=1");
+    expect(hasFilters({ ...noFilters, excluded: true })).toBe(true);
+    expect(hasFilters(noFilters)).toBe(false);
+    expect(apiQuery({ ...noFilters, excluded: true })).toContain("excluded=1");
+    expect(apiQuery(noFilters)).not.toContain("excluded");
   });
 });

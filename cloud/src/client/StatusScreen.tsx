@@ -5,6 +5,7 @@ import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
 import { DATE_LABELS } from "./filters";
 import { go } from "./router";
+import { SearchExcludes } from "./SearchExcludes";
 
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
@@ -363,6 +364,7 @@ export function StatusScreen({ user }: { user: User }) {
             <button class="btn" onClick={() => void load()}>
               Refresh
             </button>
+            {user.role === "owner" && <SearchExcludes />}
           </>
         )}
       </div>

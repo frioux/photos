@@ -86,6 +86,7 @@ describe("roles", () => {
     for (const [method, path] of [
       ["GET", "/api/me"], ["GET", "/api/status"], ["GET", "/api/photos"], ["GET", "/api/users"], ["GET", "/api/invites"],
       ["POST", "/api/invites"], ["GET", "/api/passkeys"], ["GET", "/api/exclude-prefixes"], ["PUT", "/api/exclude-prefixes"],
+      ["GET", "/api/search-excludes"], ["PUT", "/api/search-excludes"],
       ["GET", "/api/dropbox/connect"], ["GET", "/api/dropbox/callback"], ["DELETE", "/api/users/x"],
     ]) {
       expect((await call(method, path, method === "GET" ? undefined : {})).status, `${method} ${path}`).toBe(401);

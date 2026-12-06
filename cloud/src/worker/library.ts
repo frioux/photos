@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -105,12 +105,22 @@ const under = (path: string, prefix: string) => path === prefix || path.startsWi
 const FOLDER_RANGE = "path_lower >= ? AND path_lower < ?";
 const folderRange = (p: string) => [p + "/", p + "0"];
 
+// The conditions that leave out the photos at or under each of `prefixes` (none for an empty list).
+function outside(prefixes: string[]): { where: string[]; args: SqlStorageValue[] } {
+  return {
+    where: prefixes.map(() => `NOT (path_lower = ? OR (${FOLDER_RANGE}))`),
+    args: prefixes.flatMap((p) => [p, ...folderRange(p)]),
+  };
+}
+
 const SORT_AT = "COALESCE(taken_at, server_modified)";
 
 // The filter every list of photos, faces and people takes (see photoFilter). Each is as it came in the request.
 export interface PhotoFilter {
   prefix?: string | null; from?: string | null; to?: string | null; people?: number[]; mode?: string | null;
   q?: string | null; in?: string | null; sort?: string | null; person?: number | null;
+  // True shows the photos under the search excludes, which every list leaves out otherwise.
+  excluded?: boolean;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -173,6 +183,7 @@ export class Library extends DurableObject<Env> {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS exclude_prefixes (prefix TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS search_excludes (prefix TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS photos (
           id INTEGER PRIMARY KEY,
           dropbox_id TEXT NOT NULL UNIQUE,
@@ -942,6 +953,34 @@ export class Library extends DurableObject<Env> {
     return order;
   }
 
+  // ---- search excludes: photos that stay indexed but are left out of lists and searches unless asked for ----
+  private searchExcludePrefixes(): string[] {
+    return this.rows("SELECT prefix FROM search_excludes ORDER BY prefix").map((r) => r.prefix as string);
+  }
+
+  searchExcludes(): SearchExcludesResponse {
+    const prefixes = this.searchExcludePrefixes();
+    const count = (where: string, args: SqlStorageValue[]) =>
+      this.rows(`SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND (${where})`, ...args)[0].n as number;
+    const range = `path_lower = ? OR (${FOLDER_RANGE})`;
+    const args = (p: string): SqlStorageValue[] => [p, ...folderRange(p)];
+    return {
+      excludes: prefixes.map((path) => ({ path, photos: count(range, args(path)) })),
+      photos: prefixes.length ? count(prefixes.map(() => `(${range})`).join(" OR "), prefixes.flatMap(args)) : 0,
+    };
+  }
+
+  // Replaces the list. Nothing else changes: the photos stay indexed and only the lists leave them out.
+  setSearchExcludes(values: unknown[]): SearchExcludesResponse {
+    if (values.length > MAX_PREFIXES) throw new Error("invalid: too many prefixes");
+    const next = [...new Set(values.map(normalizePrefix))].sort();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM search_excludes");
+      for (const p of next) this.sql.exec("INSERT INTO search_excludes (prefix) VALUES (?)", p);
+    });
+    return this.searchExcludes();
+  }
+
   // ---- exclusions ----
   excludePrefixes(): string[] {
     return this.rows("SELECT prefix FROM exclude_prefixes ORDER BY prefix").map((r) => r.prefix as string);
@@ -1266,8 +1305,10 @@ export class Library extends DurableObject<Env> {
 
   // ---- people ----
   // With a filter, only the people with a face on the photos it keeps, counted on those photos.
-  listPeople(includeHidden: boolean, filter: PhotoFilter | null): PeopleResponse {
-    const f = filter && this.photoFilter(filter);
+  // Unless `showExcluded`, the photos under the search excludes do not count, so that too makes it a filtered list.
+  listPeople(includeHidden: boolean, filter: PhotoFilter | null, showExcluded: boolean): PeopleResponse {
+    if (!filter && !showExcluded && this.searchExcludePrefixes().length) filter = {};
+    const f = filter && this.photoFilter({ ...filter, excluded: showExcluded });
     if (filter && !f) return { people: [], truncated: false };
     return this.faces.people(includeHidden, PEOPLE_UNNAMED, f?.photos ?? null);
   }
@@ -1479,6 +1520,11 @@ export class Library extends DurableObject<Env> {
       where.push(`(path_lower = ? OR (${FOLDER_RANGE}))`);
       args.push(p, ...folderRange(p));
     }
+    if (!opts.excluded) {
+      const out = outside(this.searchExcludePrefixes());
+      where.push(...out.where);
+      args.push(...out.args);
+    }
     return { photos: { where: where.join(" AND "), args }, key };
   }
 
@@ -1583,10 +1629,19 @@ export class Library extends DurableObject<Env> {
   // path, it hops through the live-path index: find the first path in the range, take its next folder name,
   // count that folder's range (index only), then jump past it. The work is one seek per folder plus the walk
   // over the folders' own entries, never a table scan.
-  folders(prefix: string | null): FoldersResponse {
+  // Unless `showExcluded`, photos at or under a search exclude are left out of every count, a folder under one is
+  // jumped past without counting, and a folder with nothing left is omitted.
+  folders(prefix: string | null, showExcluded: boolean): FoldersResponse {
     const base = prefix ? normalizePrefix(prefix) : "";
     const depth = base ? base.split("/").length - 1 : 0;
     const end = base + "0";
+    const prefixes = showExcluded ? [] : this.searchExcludePrefixes();
+    const out = outside(prefixes);
+    const count = (lo: string, hi: string) =>
+      this.rows(
+        ["SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ?", ...out.where].join(" AND "),
+        lo, hi, ...out.args,
+      )[0].n as number;
     const folders: FolderEntry[] = [];
     let truncated = false;
     let from = base + "/";
@@ -1607,10 +1662,12 @@ export class Library extends DurableObject<Env> {
       const lower = r.path_lower as string;
       const child = lower.slice(0, lower.indexOf("/", base.length + 1));
       const [lo, hi] = folderRange(child);
-      const n = this.rows("SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ?", lo, hi)[0].n as number;
-      folders.push({ name: (r.path_display as string).split("/")[depth + 1], path: child, photos: n });
       from = hi;
+      if (prefixes.some((p) => under(child, p))) continue;
+      const n = count(lo, hi);
+      if (n) folders.push({ name: (r.path_display as string).split("/")[depth + 1], path: child, photos: n });
     }
-    return truncated ? { prefix: base, folders, truncated } : { prefix: base, folders };
+    const photos = count(...(folderRange(base) as [string, string]));
+    return truncated ? { prefix: base, photos, folders, truncated } : { prefix: base, photos, folders };
   }
 }

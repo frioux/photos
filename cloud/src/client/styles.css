@@ -217,3 +217,5 @@ select.input { appearance: auto; }
 .automerge .moved .facebtn { width: 44px; }
 .block { display: block; }
 .review .sides { max-width: 520px; margin: 0 auto; width: 100%; }
+.card > summary { cursor: pointer; font-weight: 600; min-height: 28px; }
+.path-input { font-size: 16px; } /* 16px keeps iOS Safari from zooming the page when the box is focused */

@@ -303,9 +303,26 @@ export interface FolderEntry {
 
 export interface FoldersResponse {
   prefix: string;
+  // Photos and videos anywhere under `prefix` itself (the whole library at the root).
+  photos: number;
   folders: FolderEntry[];
   // Present when the list was cut at the limit.
   truncated?: boolean;
+}
+
+// A folder whose photos stay indexed but are left out of every list and search unless a request asks for them
+// (`excluded=1`). Not the exclude prefixes of the sync, whose photos are not indexed at all.
+export interface SearchExclude {
+  // Lower-case path.
+  path: string;
+  // Photos and videos under it.
+  photos: number;
+}
+
+export interface SearchExcludesResponse {
+  excludes: SearchExclude[];
+  // Photos and videos under any of them, each counted once.
+  photos: number;
 }
 
 // ---- the runner's RPC (RUNNER.md) ----

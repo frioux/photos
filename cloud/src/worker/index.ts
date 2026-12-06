@@ -112,7 +112,7 @@ function photoFilter(q: URLSearchParams): PhotoFilter {
   return {
     prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
-    person: person === null ? null : Number(person),
+    person: person === null ? null : Number(person), excluded: q.get("excluded") === "1",
   };
 }
 
@@ -160,7 +160,8 @@ route("GET", "/api/photos/(\\d+)/original", async (request, env, [id]) => {
 
 route("GET", "/api/folders", async (request, env) => {
   await requireUser(request, env);
-  return json(await library(env).folders(new URL(request.url).searchParams.get("prefix")));
+  const q = new URL(request.url).searchParams;
+  return json(await library(env).folders(q.get("prefix"), q.get("excluded") === "1"));
 });
 
 // Thumbnails come from R2 only, never from Dropbox, and without asking the Library: the URL names the photo and
@@ -192,7 +193,7 @@ route("GET", "/api/people", async (request, env) => {
   const q = new URL(request.url).searchParams;
   // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
   const filtered = ["prefix", "from", "to", "people", "q", "person"].some((name) => q.has(name));
-  return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null));
+  return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null, q.get("excluded") === "1"));
 });
 
 route("GET", "/api/people/(\\d+)", async (request, env, [id]) => {
@@ -287,6 +288,19 @@ route("PUT", "/api/exclude-prefixes", async (request, env) => {
   const { prefixes } = await readJson(request);
   if (!Array.isArray(prefixes)) throw fail(400, "prefixes array required");
   return json({ prefixes: await library(env).setExcludePrefixes(prefixes) });
+});
+
+// Folders whose photos stay indexed but are left out of lists and searches unless a request says `excluded=1`.
+route("GET", "/api/search-excludes", async (request, env) => {
+  await requireUser(request, env, "owner");
+  return json(await library(env).searchExcludes());
+});
+
+route("PUT", "/api/search-excludes", async (request, env) => {
+  await requireUser(request, env, "owner");
+  const { prefixes } = await readJson(request);
+  if (!Array.isArray(prefixes)) throw fail(400, "prefixes array required");
+  return json(await library(env).setSearchExcludes(prefixes));
 });
 
 // Body: { order: ["media_info", ...] }. The owner says which date a photo takes first: the first source in the list that it

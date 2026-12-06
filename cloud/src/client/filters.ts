@@ -14,6 +14,8 @@ export interface Filters {
   in: "" | "caption" | "tags" | "path" | "name";
   // Newest first by the best date ("taken"), by the date added to Dropbox, or by one source of the date (see SORTS).
   sort: string;
+  // Also list the photos in folders the owner keeps out of lists and searches (see /api/search-excludes).
+  excluded: boolean;
 }
 
 // What the screens call each source of a photo's date (the API's `taken_source` names).
@@ -59,6 +61,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
       q: (q.get("q") ?? "").slice(0, 200),
       in: field === "all" ? "" : FIELDS.find((k) => k === field) ?? d.in,
       sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
+      excluded: q.get("excluded") === "1",
     },
     faces: q.get("faces") === "1" ? true : q.get("faces") === "0" ? false : d.faces,
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
@@ -79,6 +82,7 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
     if (f.in !== d.in) q.set("in", f.in || "all");
   }
   if (f.sort !== "taken") q.set("sort", f.sort);
+  if (f.excluded) q.set("excluded", "1");
   if (faces !== d.faces) q.set("faces", faces ? "1" : "0");
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
@@ -108,6 +112,7 @@ export function filterQuery(f: Filters, person?: number): string {
   }
   if (person !== undefined) q.set("person", String(person));
   if (f.sort !== "taken") q.set("sort", f.sort);
+  if (f.excluded) q.set("excluded", "1");
   return q.toString();
 }
 
@@ -138,5 +143,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 }
 
 // The filter panel's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length);
-export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", in: "", sort: "taken" };
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length || f.excluded);
+export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false };

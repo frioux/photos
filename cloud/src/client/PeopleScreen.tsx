@@ -96,7 +96,7 @@ export function PeopleScreen({ user }: { user: User }) {
   const byName = filters.in === "name";
   const word = byName ? filters.q.trim().toLowerCase() : "";
   // A name search is done here, on the people loaded; anything else is asked of the API, which then counts only the faces
-  // on the photos the filters keep.
+  // on the photos the filters keep (and not those in excluded folders, unless asked).
   const narrowed = hasFilters(filters) || (!byName && filters.q.trim() !== "");
   const query = narrowed ? filterQuery(filters) : "";
   const [data, setData] = useState<PeopleResponse | null>(null);
@@ -106,7 +106,7 @@ export function PeopleScreen({ user }: { user: User }) {
   const [version, setVersion] = useState(0);
   useEffect(() => {
     let live = true;
-    (query ? api<PeopleResponse>("GET", `/api/people?hidden=1&${query}`) : loadPeople(true))
+    api<PeopleResponse>("GET", `/api/people?hidden=1${query ? `&${query}` : ""}`)
       .then((r) => live && (setData(r), setError("")))
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);

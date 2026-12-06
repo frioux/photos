@@ -416,7 +416,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
       { id: 1, name: "Mum", hidden: 0, cover_face_id: 1 }, { id: 2, name: null, hidden: 0, cover_face_id: 3 }, { id: 3, name: "Stranger", hidden: 1, cover_face_id: 8 },
     ]);
     expect(rows("SELECT face_id, person_id FROM face_rejections")).toEqual([{ face_id: 3, person_id: 3 }]);
-    expect(lib.listPeople(false, null).people.map((p) => [p.name, p.faces])).toEqual([["Mum", 2], [null, 5]]);
+    expect(lib.listPeople(false, null, false).people.map((p) => [p.name, p.faces])).toEqual([["Mum", 2], [null, 5]]);
 
     // Every person who existed before changes were logged is in a first pull, named or hidden as they are.
     const feed = (await lib.runnerCall("PullPeople", { since: "" })) as { result: { people: unknown[]; next: string; more: boolean } };

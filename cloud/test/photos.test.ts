@@ -828,6 +828,7 @@ describe("GET /api/folders", () => {
     ]);
     expect(await get("?prefix=/trips")).toEqual({
       prefix: "/trips",
+      photos: 4,
       folders: [{ name: "2019", path: "/trips/2019", photos: 2 }, { name: "2020", path: "/trips/2020", photos: 1 }],
     });
     expect((await get("?prefix=/Trips/2019/")).folders).toEqual([{ name: "Spring", path: "/trips/2019/spring", photos: 1 }]);
@@ -845,6 +846,7 @@ describe("GET /api/folders with many direct files", () => {
     const get = async (q: string) => (await (await call("GET", `/api/folders${q}`, undefined, cookie)).json()) as FoldersResponse;
     expect(await get("")).toEqual({
       prefix: "",
+      photos: 176,
       folders: [{ name: "Camera Uploads", path: "/camera uploads", photos: 153 }, { name: "Other", path: "/other", photos: 3 }],
     });
     expect((await get("?prefix=/Camera Uploads")).folders).toEqual([

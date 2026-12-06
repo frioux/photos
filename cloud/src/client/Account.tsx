@@ -105,7 +105,7 @@ function Dropbox({ search }: { search: string }) {
       <a class="btn" href="/api/dropbox/connect">
         {status?.linked ? "Link Dropbox again" : "Link Dropbox"}
       </a>
-      <h3>Excluded folders</h3>
+      <h3>Folders not indexed</h3>
       <p class="muted">Photos under these folders are left out of the index (screenshots, scans).</p>
       <ul class="list">
         {(prefixes ?? []).map((p) => (

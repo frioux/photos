@@ -9,15 +9,15 @@ import { PeoplePicker } from "./PeoplePicker";
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 
 // Browses folders one level at a time; picking one filters to everything under it.
-function Folders({ prefix, onPick }: { prefix: string; onPick: (prefix: string) => void }) {
+function Folders({ prefix, excluded, onPick }: { prefix: string; excluded: boolean; onPick: (prefix: string) => void }) {
   const [data, setData] = useState<FoldersResponse | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     setData(null);
-    api<FoldersResponse>("GET", `/api/folders?prefix=${encodeURIComponent(prefix)}`)
+    api<FoldersResponse>("GET", `/api/folders?prefix=${encodeURIComponent(prefix)}${excluded ? "&excluded=1" : ""}`)
       .then((r) => (setData(r), setError("")))
       .catch((e) => setError(errorMessage(e)));
-  }, [prefix]);
+  }, [prefix, excluded]);
   const crumbs = prefix.split("/").filter(Boolean);
   return (
     <div class="stack">
@@ -116,7 +116,10 @@ export function FilterPanel({ filters, onChange, pinned }: { filters: Filters; o
             </label>
           </div>
           <PeoplePicker filters={filters} onChange={onChange} pinned={pinned} />
-          <Folders prefix={filters.prefix} onPick={(prefix) => set({ prefix })} />
+          <label class="check">
+            <input type="checkbox" checked={filters.excluded} onChange={(e) => set({ excluded: e.currentTarget.checked })} /> Show excluded images
+          </label>
+          <Folders prefix={filters.prefix} excluded={filters.excluded} onPick={(prefix) => set({ prefix })} />
           <div class="row">
             <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q, in: filters.in, sort: filters.sort })}>
               Clear filters
