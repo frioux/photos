@@ -57,6 +57,8 @@ type Assigned struct {
 	Anchor bool
 	// Confirmed marks a face a user placed in its person (not an automatic guess).
 	Confirmed bool
+	// Meta is the face's photo and date, read only by the constrained rules (MatchConstrained, NewOccupancy).
+	Meta Meta
 }
 
 // AssignOptions are the assignment rule's parameters.
@@ -84,20 +86,28 @@ func Assign(q []float32, assigned []Assigned, o AssignOptions) (person int64, si
 type Index struct {
 	assigned []Assigned
 	corpus   [][]float32
+	stamps   []int64 // the dates of assigned, for the constrained rules
 }
 
 // NewIndex prepares assigned for Assign queries.
 func NewIndex(assigned []Assigned) *Index {
 	corpus := make([][]float32, len(assigned))
+	stamps := make([]int64, len(assigned))
 	for i, a := range assigned {
 		corpus[i] = a.Vec
+		stamps[i] = stampOf(a.Meta)
 	}
-	return &Index{assigned, corpus}
+	return &Index{assigned, corpus, stamps}
 }
 
 // Assign is the package-level Assign against the prepared corpus; it is safe
 // for concurrent use.
 func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32, ok bool) {
+	return x.assign(q, o, nil)
+}
+
+// assign is Assign, with the assigned faces the gate allows when it is not nil.
+func (x *Index) assign(q []float32, o AssignOptions, g *gate) (person int64, sim float32, ok bool) {
 	assigned, corpus := x.assigned, x.corpus
 	if o.K == 0 {
 		o.K = 5
@@ -105,7 +115,10 @@ func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32,
 	if o.MinSim == 0 {
 		o.MinSim = 0.5
 	}
-	nn := Nearest(q, corpus, o.K, func(i int) bool { return o.Rejected[assigned[i].Person] || (o.Self != 0 && assigned[i].ID == o.Self) })
+	nn := Nearest(q, corpus, o.K, func(i int) bool {
+		return o.Rejected[assigned[i].Person] || (o.Self != 0 && assigned[i].ID == o.Self) ||
+			(g != nil && !g.sees(x.stamps[i]))
+	})
 	if len(nn) == 0 || nn[0].Sim < o.MinSim {
 		return 0, 0, false
 	}
@@ -174,31 +187,36 @@ func (m *Matcher) Anchored(person int64) bool { return m.anchored[person] }
 // Match proposes a person for a face currently in `current` (0 for none). It is
 // safe for concurrent use.
 func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int64, sim float32, ok bool) {
+	return m.match(q, current, o, nil)
+}
+
+// match is Match, seeing only the assigned faces the gate allows when it is not nil.
+func (m *Matcher) match(q []float32, current int64, o AssignOptions, g *gate) (person int64, sim float32, ok bool) {
 	if current != 0 && m.hasConfirmed[current] {
-		if p, s, decided := m.byConfirmed(q, current, o); decided {
+		if p, s, decided := m.byConfirmed(q, current, o, g); decided {
 			return p, s, p != 0
 		}
 	}
-	if p, s, ok := m.anchors.Assign(q, o); ok {
+	if p, s, ok := m.anchors.assign(q, o, g); ok {
 		return p, s, true
 	}
 	if current != 0 && m.anchored[current] {
 		return 0, 0, false
 	}
-	return m.all.Assign(q, o)
+	return m.all.assign(q, o, g)
 }
 
 // byConfirmed is tier 1: it weighs the nearest confirmed face of current against the
 // nearest of any other person. decided is false when neither side wins clearly;
 // person is 0 when the face stays.
-func (m *Matcher) byConfirmed(q []float32, current int64, o AssignOptions) (person int64, sim float32, decided bool) {
+func (m *Matcher) byConfirmed(q []float32, current int64, o AssignOptions, g *gate) (person int64, sim float32, decided bool) {
 	if o.MinSim == 0 {
 		o.MinSim = 0.5
 	}
 	own, s := float32(-1), float32(-1)
 	var other int64
 	for _, c := range m.confirmed {
-		if o.Rejected[c.Person] || (o.Self != 0 && c.ID == o.Self) {
+		if o.Rejected[c.Person] || (o.Self != 0 && c.ID == o.Self) || (g != nil && !g.sees(stampOf(c.Meta))) {
 			continue
 		}
 		d := Dot(q, c.Vec)
