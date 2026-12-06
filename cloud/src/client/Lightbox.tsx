@@ -48,7 +48,9 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
     return () => ro.disconnect();
   }, []);
 
-  const size = natural ? fitBox(natural.w, natural.h, avail.w, avail.h) : fitBox(photo.width, photo.height, avail.w, avail.h);
+  const size = natural ? fitBox(natural.w, natural.h, avail.w, avail.h) : fitBox(photo.width ?? 4, photo.height ?? 3, avail.w, avail.h);
+  // With no stored size the box is 4:3 until the small image loads, so the faces wait for the real shape.
+  const shaped = natural !== null || (!!photo.width && !!photo.height);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -80,7 +82,7 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
           {state !== "failed" && (
             <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
           )}
-          {children}
+          {shaped && children}
         </div>
       )}
       {state === "failed" && <p class="muted picnote">The large version did not load.</p>}
@@ -184,7 +186,7 @@ export function Lightbox(props: {
   // The grid may have more pages when the last loaded photo is reached.
   useEffect(() => {
     if (!next && hasMore) loadMore();
-  }, [next, hasMore]);
+  }, [next, hasMore, photos.length]);
 
   // Warm the neighbours' large images.
   useEffect(() => {

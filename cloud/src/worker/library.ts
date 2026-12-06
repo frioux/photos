@@ -301,7 +301,10 @@ export class Library extends DurableObject<Env> {
     const { refreshToken, accountId } = await exchangeCode(app, code, pending.verifier, this.redirectUri);
     this.setState("refresh_token", await encryptSecret(tokenKey, refreshToken));
     // A different Dropbox account means a different listing: start over, reconciling by id.
-    if (accountId && this.getState("account_id") !== accountId) this.setState("cursor", null);
+    if (accountId && this.getState("account_id") !== accountId) {
+      this.setState("cursor", null);
+      this.setState("listing_gen", null); // the old account's rows carry the old generation: a new one reconciles them
+    }
     if (accountId) this.setState("account_id", accountId);
     this.setState("last_error", null);
     await this.requestSync();
@@ -352,7 +355,8 @@ export class Library extends DurableObject<Env> {
         const w = this.failed(stage, e);
         lastError = this.getState("last_error") ?? lastError;
         delay = Math.max(delay, w.ms);
-        if (w.stop) halt = true;
+        // A failing clean-up only backs the alarm off: it must not hold up indexing, which does not need R2 deletes.
+        if (w.stop && stage !== "trash") halt = true;
       };
       const once = async (stage: Stage, run: () => Promise<unknown>) => {
         try {
@@ -544,7 +548,9 @@ export class Library extends DurableObject<Env> {
     if (stage === "sync") {
       this.setState("want_sync", null);
     } else if (stage === "trash") {
-      this.setState("work_stopped", 1);
+      // The rows stay queued; indexing goes on and the clean-up is retried after the back-off.
+      this.setState("work_failures", null);
+      return { ms: backoff, stop: true };
     } else {
       this.setState("work_failures", null);
       this.quarantine(stage, message);
@@ -1063,7 +1069,9 @@ export class Library extends DurableObject<Env> {
   }
 
   patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
-    return this.faces.patchPerson(id, name, hidden, Date.now());
+    const person = this.faces.patchPerson(id, name, hidden, Date.now());
+    this.nudgeRunner();
+    return person;
   }
 
   mergePeople(target: number, from: number[]): PersonSummary {
@@ -1177,7 +1185,7 @@ export class Library extends DurableObject<Env> {
 
   // Failed thumbnails and metadata go back to pending, and the work starts again. Returns how many photos.
   async retryFailed(): Promise<number> {
-    const changed = this.rows(
+    this.sql.exec(
       `UPDATE photos SET
          thumb_state = CASE WHEN thumb_state = 'failed' THEN 'pending' ELSE thumb_state END,
          error = CASE WHEN thumb_state = 'failed' THEN NULL ELSE error END,
@@ -1197,8 +1205,9 @@ export class Library extends DurableObject<Env> {
          caption_tries = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_tries END,
          caption_after = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_after END,
          caption_state = CASE WHEN caption_state = 'failed' THEN 'pending' ELSE caption_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed') RETURNING id`,
-    ).length;
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
+    );
+    const changed = this.rows("SELECT changes() AS n")[0].n as number;
     if (changed) this.nudgeRunner();
     this.setState("work_failures", null);
     this.setState("work_stopped", null);
@@ -1300,25 +1309,29 @@ export class Library extends DurableObject<Env> {
     const depth = base ? base.split("/").length - 1 : 0;
     const end = base + "0";
     const folders: FolderEntry[] = [];
+    let truncated = false;
     let from = base + "/";
-    while (folders.length < MAX_FOLDERS) {
+    // Only paths with a "/" after the folder's own are in a subfolder: photos directly in this folder are skipped
+    // inside the one statement. SQLite's substr counts from 1 and in code points, not UTF-16 units.
+    const rest = [...base].length + 2;
+    for (;;) {
       const r = this.rows(
-        "SELECT path_lower, path_display FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ? ORDER BY path_lower LIMIT 1",
+        `SELECT path_lower, path_display FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ?
+           AND instr(substr(path_lower, ${rest}), '/') > 0 ORDER BY path_lower LIMIT 1`,
         from, end,
       )[0];
       if (!r) break;
-      const lower = r.path_lower as string;
-      const slash = lower.indexOf("/", base.length + 1);
-      if (slash < 0) {
-        from = lower + "\0"; // a photo directly in this folder
-        continue;
+      if (folders.length >= MAX_FOLDERS) {
+        truncated = true;
+        break;
       }
-      const child = lower.slice(0, slash);
+      const lower = r.path_lower as string;
+      const child = lower.slice(0, lower.indexOf("/", base.length + 1));
       const [lo, hi] = folderRange(child);
       const n = this.rows("SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ?", lo, hi)[0].n as number;
       folders.push({ name: (r.path_display as string).split("/")[depth + 1], path: child, photos: n });
       from = hi;
     }
-    return { prefix: base, folders };
+    return truncated ? { prefix: base, folders, truncated } : { prefix: base, folders };
   }
 }

@@ -382,10 +382,11 @@ func (m *Mirror) sync(ctx context.Context, pull PullFunc, all bool) error {
 		if err := m.apply(page, withVecs); err != nil {
 			return err
 		}
+		moved := len(page.Faces) > 0 || page.Next != since // an empty page that stands still changes nothing to save
 		since = page.Next
 		m.mu.Lock()
 		m.watermark = since
-		m.dirty = true
+		m.dirty = m.dirty || moved
 		m.mu.Unlock()
 		if !page.More {
 			break
@@ -428,7 +429,9 @@ func (m *Mirror) apply(page Page, withVecs bool) error {
 		}
 		m.faces[e.ID] = f
 	}
-	m.touch()
+	if len(page.Faces) > 0 {
+		m.touch()
+	}
 	return nil
 }
 

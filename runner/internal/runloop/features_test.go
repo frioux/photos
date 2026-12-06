@@ -467,3 +467,124 @@ func TestAWorkerWithoutPullPeopleIsTolerated(t *testing.T) {
 		t.Errorf("%d PullPeople calls: not repeated once the Worker said it has none", n)
 	}
 }
+
+func TestAFailedReassignPassIsTriedAgainAtTheNextIdle(t *testing.T) {
+	fw := newFake(t)
+	g := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"faces"}})
+	g.r.mir, _ = mirror.Open(filepath.Join(g.r.cfg.DataDir, "m.bin"), g.r.det.Model())
+	g.r.pendingReassign, g.r.drained = true, true
+	ctx := context.Background()
+	fw.mutate(func() { fw.failPull = true })
+	if err := g.r.idle(ctx, ctx, nil); err == nil {
+		t.Fatal("a failed pass reported no error")
+	}
+	if !g.r.pendingReassign {
+		t.Fatal("the flag was cleared by a pass that failed")
+	}
+	fw.mutate(func() { fw.failPull = false })
+	if err := g.r.idle(ctx, ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if g.r.pendingReassign {
+		t.Fatal("the flag is still up after a pass that went through")
+	}
+}
+
+// sweepRig has an unassigned face for each vector: a runner whose clustering window is `window` faces.
+func sweepRig(t *testing.T, window int, vecs [][]float32) *rig {
+	old := maxClusterFaces
+	maxClusterFaces = window
+	t.Cleanup(func() { maxClusterFaces = old })
+	fw := newFake(t)
+	for i, v := range vecs {
+		fw.addFace(int64(i+1), 0, "", v)
+	}
+	g := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"faces"}, ClusterAfter: 1})
+	g.r.mir, _ = mirror.Open(filepath.Join(g.r.cfg.DataDir, "m.bin"), g.r.det.Model())
+	return g
+}
+
+func TestAGroupAmongTheOldestUnassignedFacesIsClusteredWhenThereAreMoreThanAWindow(t *testing.T) {
+	var vecs [][]float32
+	for i := 0; i < 6; i++ { // a guest who appears only in the oldest photos
+		vecs = append(vecs, vec(0, i))
+	}
+	for i := 0; i < 50; i++ { // strangers, each alone on an axis of their own
+		vecs = append(vecs, vec(10+i, i))
+	}
+	g := sweepRig(t, 20, vecs)
+	ctx := context.Background()
+	if err := g.r.syncMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.r.newSinceCluster = 1
+	// While photos are still coming in a pass takes the newest window only, and owes the sweep.
+	if err := g.r.clusterUnassigned(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !g.r.clusterMore {
+		t.Fatal("no sweep is owed after a pass over the newest window")
+	}
+	for _, f := range g.fw.liveFaces() {
+		if f.person >= 1000 {
+			t.Fatalf("face %d was clustered before the queue drained", f.id)
+		}
+	}
+	g.r.drained = true
+	passes := 0
+	for {
+		passes++
+		if err := g.r.clusterUnassigned(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !g.r.clusterMore {
+			break
+		}
+		if passes > 10 {
+			t.Fatal("the sweep does not end")
+		}
+	}
+	if passes != 3 { // 50 strangers left after the first window made the guest a person: 20, 20 and the last 10
+		t.Errorf("%d passes, want 3", passes)
+	}
+	made := 0
+	for _, f := range g.fw.liveFaces() {
+		if f.person >= 1000 {
+			made++
+			if f.id > 6 {
+				t.Errorf("face %d was clustered", f.id)
+			}
+		}
+	}
+	if made != 6 {
+		t.Fatalf("%d faces clustered, want the guest's 6", made)
+	}
+}
+
+func TestAFullSweepWithNothingClusteringEndsInAnIdleRunner(t *testing.T) {
+	var vecs [][]float32
+	for i := 0; i < 45; i++ {
+		vecs = append(vecs, vec(10+i, i))
+	}
+	g := sweepRig(t, 20, vecs)
+	ctx := context.Background()
+	g.r.newSinceCluster = 1
+	if err := g.r.idle(ctx, ctx, nil); err != nil { // one idle runs the whole sweep
+		t.Fatal(err)
+	}
+	if g.r.clusterMore || g.r.newSinceCluster != 0 {
+		t.Fatalf("the sweep is not over: more %v, new %d", g.r.clusterMore, g.r.newSinceCluster)
+	}
+	if n := len(g.fw.callsOf("PullFaces")); n == 0 {
+		t.Fatal("nothing was pulled")
+	}
+	pulls := len(g.fw.callsOf("PullFaces"))
+	for i := 0; i < 3; i++ { // later idles find nothing to do
+		if err := g.r.idle(ctx, ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(g.fw.callsOf("PullFaces")); n != pulls {
+		t.Errorf("idle pulled again %d times with nothing new", n-pulls)
+	}
+}

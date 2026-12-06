@@ -9,13 +9,7 @@ import (
 )
 
 // Dot is the cosine similarity of two L2-normalised vectors.
-func Dot(a, b []float32) float32 {
-	var s float32
-	for i := range a {
-		s += a[i] * b[i]
-	}
-	return s
-}
+func Dot(a, b []float32) float32 { return dot(a, b) }
 
 // Neighbor is a corpus index and its similarity to the query.
 type Neighbor struct {

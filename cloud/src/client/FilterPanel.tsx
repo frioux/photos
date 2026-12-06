@@ -45,6 +45,7 @@ function Folders({ prefix, onPick }: { prefix: string; onPick: (prefix: string) 
             </button>
           </li>
         ))}
+        {data?.truncated && <li class="muted">Only the first {data.folders.length.toLocaleString()} folders are shown.</li>}
         {data && data.folders.length === 0 && <li class="muted">No folders below this one.</li>}
       </ul>
     </div>

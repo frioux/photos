@@ -58,6 +58,7 @@ type fakeWorker struct {
 	refuseTakenAt        bool          // Finish answers invalid when it carries taken_at
 	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
+	failPull             bool // PullFaces answers an error
 
 	reassignSeq, reassignDone, reassignClaimed, reassignTries int
 	reassignAfter                                             int64
@@ -491,7 +492,11 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 			res = map[string]any{"url": fmt.Sprintf("%s/dl/%d?secret=abc", f.srv.URL, p.id)}
 		}
 	case "PullFaces":
-		res, errv = f.pull(a)
+		if f.failPull {
+			errv = fail("invalid", "the Worker is unwell")
+		} else {
+			res, errv = f.pull(a)
+		}
 	case "Assign":
 		res = f.assign(a)
 		if m, ok := res.(map[string]any); ok && m["error"] != nil {

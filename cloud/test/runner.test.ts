@@ -622,6 +622,21 @@ describe("GET /runner/wait", () => {
     expect(await wait()).toEqual({ wake: false }); // an idle runner does not spin
   });
 
+  it("wakes an idle runner when a person is renamed or hidden", async () => {
+    const a = await seed("a");
+    const [f] = await findFaces(a, [face(0)]);
+    const { cookie } = await signIn("Ed", "editor");
+    const person = (await J(await call("PATCH", `/api/faces/${f}`, { newPerson: "Mum" }, cookie))).person.id as number;
+    await idle(); // the runner claims after hearing the correction's wake, and sleeps
+    await inLibrary((l) => (l.waitMs = 60));
+    expect(await wait()).toEqual({ wake: false });
+    expect((await call("PATCH", `/api/people/${person}`, { name: "Mother" }, cookie)).status).toBe(200);
+    expect(await wait()).toEqual({ wake: true });
+    await idle();
+    expect((await call("PATCH", `/api/people/${person}`, { hidden: true }, cookie)).status).toBe(200);
+    expect(await wait()).toEqual({ wake: true });
+  });
+
   it("holds the request until work appears, and answers false at the deadline, leaving nothing behind", async () => {
     await seed("a");
     await libraryRows("UPDATE photos SET face_state = 'done', face_model = 'old'");

@@ -278,6 +278,8 @@ export interface FolderEntry {
 export interface FoldersResponse {
   prefix: string;
   folders: FolderEntry[];
+  // Present when the list was cut at the limit.
+  truncated?: boolean;
 }
 
 // ---- the runner's RPC (RUNNER.md) ----

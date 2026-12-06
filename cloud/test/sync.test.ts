@@ -251,6 +251,26 @@ describe("cursor reset in the middle of a full listing", () => {
   });
 });
 
+describe("relinking a different Dropbox account in the middle of a listing", () => {
+  it("starts a new generation, so rows of the abandoned account's listing are tombstoned", async () => {
+    await link();
+    fakeDropbox(page([file("a", "/Pics/a.jpg")], "c1"));
+    await sync();
+    // As the old account's unfinished listing left it: a cursor, its generation, and a row carrying that generation.
+    await libraryRows("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('account_id', 'dbid:old'), ('listing_gen', '1'), ('cursor', 'old-cursor')");
+    expect((await row("a")).seen_gen).toBe(1);
+    const owner = await signIn("Owner", "owner");
+    const fake = fakeDropbox(page([file("b", "/Pics/b.jpg")], "n1"));
+    await call("GET", "/api/dropbox/connect", undefined, owner.cookie);
+    const [{ value }] = await libraryRows<{ value: string }>("SELECT value FROM sync_state WHERE key = 'oauth'");
+    await call("GET", `/api/dropbox/callback?code=abc&state=${JSON.parse(value).state}`, undefined, owner.cookie); // the fake answers account dbid:me
+    await settle();
+    expect(fake.calls[0].cursor).toBeUndefined(); // listed from the start
+    expect((await row("a")).deleted_at).not.toBeNull();
+    expect((await row("b")).deleted_at).toBeNull();
+  });
+});
+
 describe("rate limits", () => {
   it("re-arms the alarm for Retry-After instead of sleeping", async () => {
     await seeded();

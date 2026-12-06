@@ -237,7 +237,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
     }
   };
 
-  const open = (f: PersonFace) => navigate(`/?photo=${f.photoId}`);
+  const open = (f: PersonFace) => setViewing(f);
 
   return (
     <div class="screen">

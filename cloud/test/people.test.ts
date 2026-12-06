@@ -49,6 +49,27 @@ describe("corrections", () => {
     expect(await libraryRows("SELECT COUNT(*) AS n FROM face_rejections")).toEqual([{ n: 0 }]);
   });
 
+  it("creates no person when none of the faces named is still there", async () => {
+    const { faces } = await library();
+    const ed = await signIn("Ed", "editor");
+    const before = await libraryRows("SELECT COUNT(*) AS n FROM people");
+    expect(await J(await call("PATCH", "/api/faces", { ids: [999999], newPerson: "Ghost" }, ed.cookie))).toEqual({ changed: 0, person: null });
+    await libraryRows("UPDATE faces SET gone = 1 WHERE id = ?", faces.p1[0]);
+    expect(await J(await call("PATCH", "/api/faces", { ids: [faces.p1[0]], newPerson: "Ghost" }, ed.cookie))).toEqual({ changed: 0, person: null });
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM people")).toEqual(before);
+  });
+
+  it("counts only the faces of live photos on the status screen", async () => {
+    const { photos } = await library();
+    const ed = await signIn("Ed", "editor");
+    const people = async () => ((await J(await call("GET", "/api/status", undefined, ed.cookie))).people) as { faces: number; unassigned: number };
+    const all = await people();
+    expect(all.faces).toBeGreaterThan(0);
+    expect(all.unassigned).toBe(all.faces);
+    await libraryRows("UPDATE photos SET deleted_at = '2022-01-01T00:00:00Z' WHERE id = ?", photos.p3);
+    expect(await people()).toMatchObject({ faces: all.faces - 3, unassigned: all.unassigned - 3 });
+  });
+
   it("refuses bad bodies, unknown people and viewers", async () => {
     const { faces } = await library();
     const ed = await signIn("Ed", "editor");

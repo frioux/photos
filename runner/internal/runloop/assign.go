@@ -272,23 +272,45 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 const (
 	maxGroups    = 200
 	maxGroupSize = 5000
-	// maxClusterFaces bounds one clustering pass: it compares every face with every other, 512 floats
-	// each, so 5000 faces is about 1.3e10 multiply-adds, around ten seconds. The newest are taken;
-	// what is left stays unassigned for later passes, as these faces leave the set.
-	maxClusterFaces = 5000
 )
+
+// maxClusterFaces bounds one clustering pass: it compares every face with every other, 512 floats
+// each, so 5000 faces is about 1.3e10 multiply-adds, around ten seconds. A sweep takes the unassigned
+// faces in id order, one window per pass (a variable so that tests can shrink it).
+var maxClusterFaces = 5000
 
 // clusterUnassigned groups the unassigned faces and has the Worker make an unnamed person of each group
 // that still has 5 unassigned faces. Sending the same groups again makes nothing new.
+//
+// With more than maxClusterFaces unassigned faces a pass takes one window of them, in id order, after
+// the last face of the previous window (an id and not an index, since faces that cluster leave the set).
+// New faces start the sweep again from the oldest. clusterMore says windows are left; once the last has
+// run nothing more is done until new faces arrive. The sweep runs only while the queue is drained.
 func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	un := r.mir.Unassigned()
+	if r.newSinceCluster > 0 {
+		r.clusterCursor = 0
+	}
 	r.newSinceCluster = 0
-	if len(un) < 5 {
+	r.clusterMore = false
+	start := sort.Search(len(un), func(i int) bool { return un[i].ID > r.clusterCursor })
+	if len(un) < 5 || start >= len(un) {
+		r.clusterCursor = 0
 		return nil
 	}
-	if len(un) > maxClusterFaces {
-		un = un[len(un)-maxClusterFaces:]
+	end := min(start+maxClusterFaces, len(un))
+	if end == len(un) {
+		start = max(0, end-maxClusterFaces) // the last window is a full one, so its faces meet earlier ones
 	}
+	cursor, more := un[end-1].ID, end < len(un)
+	if !r.drained && len(un) > maxClusterFaces {
+		// While photos are still coming in a pass groups only the newest, so that it stays one window
+		// long; the sweep of all of them is owed, and runs from the oldest once the queue has drained.
+		start, end = len(un)-maxClusterFaces, len(un)
+		cursor, more = 0, true
+	}
+	un = un[start:end]
+	r.clusterMore = true // until this window is sent: a failed pass leaves the sweep to be tried again
 	t0 := time.Now()
 	vecs := make([][]float32, len(un))
 	for i, f := range un {
@@ -336,6 +358,7 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	if created+skipped > 0 {
 		r.log.Info("clusters", "created", created, "skipped", skipped)
 	}
+	r.clusterCursor, r.clusterMore = cursor, more
 	return nil
 }
 

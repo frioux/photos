@@ -613,6 +613,8 @@ export class FaceStore {
         todo = found.filter((f) => f.person_id !== null);
       } else {
         if (change.newPerson !== undefined) {
+          // Nothing live to name (a stale page's ids): do not create a person that nothing could delete.
+          if (!found.length) return { changed: 0, personId: null };
           target = this.db.rows("INSERT INTO people (name) VALUES (?) RETURNING id", change.newPerson)[0].id as number;
         } else {
           target = change.personId!;
@@ -646,8 +648,8 @@ export class FaceStore {
       named: one("SELECT COUNT(*) AS n FROM people WHERE name IS NOT NULL AND hidden = 0"),
       suggested: one("SELECT COUNT(*) AS n FROM people WHERE name IS NULL AND hidden = 0"),
       hidden: one("SELECT COUNT(*) AS n FROM people WHERE hidden = 1"),
-      faces: one("SELECT COUNT(*) AS n FROM faces WHERE gone = 0"),
-      unassigned: one("SELECT COUNT(*) AS n FROM faces WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL"),
+      faces: one(`SELECT COUNT(*) AS n FROM faces f WHERE gone = 0 AND ${LIVE_PHOTO}`),
+      unassigned: one(`SELECT COUNT(*) AS n FROM faces f WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL AND ${LIVE_PHOTO}`),
     };
   }
 

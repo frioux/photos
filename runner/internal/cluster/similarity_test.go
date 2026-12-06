@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -219,4 +220,50 @@ func BenchmarkSimilarity200People(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		Similarities(people, SimOptions{})
 	}
+}
+
+func TestSimilaritiesStoppedBeforeOrDuringThePassesReturnsNothingAndDoesNotPanic(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	var people []Person
+	var next int64 = 1
+	for i := 0; i < 30; i++ {
+		people = append(people, newAger(rng).person(rng, int64(i+1), next, 20, 0, 1))
+		next += 20
+	}
+	// Stop fires at once (no row of the cheap pass is made), after a few checks (some rows are) and late
+	// (the cheap pass is whole, the full one is not).
+	for _, after := range []int{0, 1, 10, 100, 400} {
+		var calls atomic.Int64
+		stop := func() bool { return calls.Add(1) > int64(after) }
+		if got := Similarities(people, SimOptions{Workers: 2, Stop: stop}); got != nil {
+			t.Errorf("stop after %d checks: %d pairs returned", after, len(got))
+		}
+	}
+}
+
+func TestDotAgreesWithTheSimpleSumAndTreatsLengthsAlike(t *testing.T) {
+	rng := rand.New(rand.NewSource(4))
+	for _, n := range []int{0, 1, 3, 4, 5, 512} {
+		a, b := make([]float32, n), make([]float32, n)
+		var want float64
+		for i := range a {
+			a[i], b[i] = float32(rng.NormFloat64()), float32(rng.NormFloat64())
+			want += float64(a[i]) * float64(b[i])
+		}
+		if got := float64(Dot(a, b)); math.Abs(got-want) > 1e-3*(1+math.Abs(want)) {
+			t.Errorf("n=%d: Dot %v, sum %v", n, got, want)
+		}
+	}
+	a := []float32{1, 2, 3}
+	if got := Dot(a, []float32{1, 1, 1, 100}); got != 6 {
+		t.Errorf("a longer b: %v, want 6", got)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("a shorter b did not panic")
+			}
+		}()
+		Dot(a, make([]float32, 1, 10)) // spare capacity does not hide it
+	}()
 }

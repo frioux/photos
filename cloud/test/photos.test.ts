@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Library } from "../src/worker/library";
 import type { Entry } from "../src/worker/dropbox";
 import type { FoldersResponse, PhotoDetail, PhotosResponse, Status } from "../src/shared/types";
@@ -530,6 +530,46 @@ describe("GET /api/folders", () => {
   });
 });
 
+describe("GET /api/folders with many direct files", () => {
+  it("steps over the photos sitting directly in a folder in one query, at the root and below it", async () => {
+    const direct = Array.from({ length: 150 }, (_, i) => file(`d${i}`, `/Camera Uploads/${String(i).padStart(4, "0")}.jpg`));
+    const root = Array.from({ length: 20 }, (_, i) => file(`r${i}`, `/${String(i).padStart(2, "0")}.jpg`));
+    await crawl([...direct, ...root, file("s1", "/Camera Uploads/Old/s1.jpg"), file("s2", "/Camera Uploads/Old/deep/s2.jpg"), file("z", "/Camera Uploads/Zed/z.jpg"), file("o", "/Other/o.jpg"), file("e0", "/Other/😀😀/e0.jpg"), file("e1", "/Other/😀😀/a/e1.jpg")]);
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = async (q: string) => (await (await call("GET", `/api/folders${q}`, undefined, cookie)).json()) as FoldersResponse;
+    expect(await get("")).toEqual({
+      prefix: "",
+      folders: [{ name: "Camera Uploads", path: "/camera uploads", photos: 153 }, { name: "Other", path: "/other", photos: 3 }],
+    });
+    expect((await get("?prefix=/Camera Uploads")).folders).toEqual([
+      { name: "Old", path: "/camera uploads/old", photos: 2 },
+      { name: "Zed", path: "/camera uploads/zed", photos: 1 },
+    ]);
+    expect((await get("?prefix=/camera uploads/old")).folders).toEqual([{ name: "deep", path: "/camera uploads/old/deep", photos: 1 }]);
+    expect((await get("?prefix=/other")).folders).toEqual([{ name: "😀😀", path: "/other/😀😀", photos: 2 }]);
+    // A one-letter folder under a name of astral characters, which SQLite and JavaScript count differently.
+    expect((await get("?prefix=/other/😀😀")).folders).toEqual([{ name: "a", path: "/other/😀😀/a", photos: 1 }]);
+  });
+
+  it("flags a list cut at the limit, and only then", async () => {
+    const insert = (n: number) => libraryRows(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${n})
+       INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, meta_state)
+       SELECT 'id:' || i, '/f' || printf('%05d', i) || '/a.jpg', '/F' || printf('%05d', i) || '/a.jpg', 'r', 'h', 10, '2020-01-02T03:04:05Z', 'photo', 'done', 'done' FROM n`,
+    );
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = async () => (await (await call("GET", "/api/folders", undefined, cookie)).json()) as FoldersResponse;
+    await insert(1000);
+    const exact = await get();
+    expect(exact.folders).toHaveLength(1000);
+    expect(exact.truncated).toBeUndefined();
+    await libraryRows("INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, meta_state) VALUES ('id:x', '/g/a.jpg', '/G/a.jpg', 'r', 'h', 10, '2020-01-02T03:04:05Z', 'photo', 'done', 'done')");
+    const cut = await get();
+    expect(cut.folders).toHaveLength(1000);
+    expect(cut.truncated).toBe(true);
+  });
+});
+
 describe("GET /api/photos/{id}/original", () => {
   it("redirects to a fresh Dropbox link and never caches it", async () => {
     const fake = await crawl([file("a", "/a.jpg")]);
@@ -594,6 +634,37 @@ describe("status and retry", () => {
     });
     const owner = await signIn("Owner", "owner");
     expect((await call("POST", "/api/status/retry", undefined, owner.cookie)).status).toBe(200);
+  });
+});
+
+describe("a failing R2 clean-up", () => {
+  const bucket = (failing: boolean) =>
+    runInDurableObject(libraryStub(), (l: Library) => {
+      const env = (l as unknown as { env: { BUCKET: R2Bucket } }).env;
+      const real = ((env as unknown as { real?: R2Bucket }).real ??= env.BUCKET);
+      env.BUCKET = failing ? new Proxy(real, { get: (t, k) => (k === "delete" ? () => Promise.reject(new Error("R2 is down")) : Reflect.get(t, k).bind(t)) }) : real;
+    });
+  afterEach(() => bucket(false));
+
+  it("backs off without stopping indexing or re-arming the alarm for now, and finishes when R2 is back", async () => {
+    await crawl([file("a", "/a.jpg")]);
+    await bucket(true);
+    await libraryRows("INSERT INTO r2_trash (dropbox_id) VALUES ('id:gone')");
+    const fake = fakeDropbox(page([file("b", "/b.jpg")], "c2"));
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    await sync();
+    expect(await row("b")).toMatchObject({ thumb_state: "done", meta_state: "done" }); // indexing ran despite the trash failure
+    expect(await alarmAt()).toBeGreaterThan(Date.now() + 20_000);
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM r2_trash")).toEqual([{ n: 1 }]);
+
+    // Well past the five failures it gives up on: still backing off, still indexing, nothing stopped.
+    for (let i = 0; i < 7; i++) await fire();
+    expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'work_stopped'")).toEqual([]);
+    expect(await alarmAt()).toBeGreaterThan(Date.now() + 20_000);
+    await bucket(false);
+    await fire();
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM r2_trash")).toEqual([{ n: 0 }]);
   });
 });
 

@@ -107,6 +107,8 @@ type Runner struct {
 	claimed         int
 	pending         []int64 // faces stored and not yet assigned
 	newSinceCluster int
+	clusterCursor   int64 // the last face id of the clustering window before
+	clusterMore     bool  // the sweep of the unassigned faces has windows left
 	newSinceSim     int
 	lastSimilarity  time.Time
 	simDuration     time.Duration
@@ -277,7 +279,6 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			}
 			continue
 		}
-		r.drained = res.NextAt == nil
 		if err := r.idle(soft, hard, res.NextAt); err != nil {
 			r.log.Warn("while idle", "err", err)
 			synced = false
@@ -383,23 +384,37 @@ func (r *Runner) waitFor(soft context.Context, nextAt *int64) {
 // idle is what is done when nothing was claimable: sending a held-back Report,
 // and the library-wide passes that wait for it.
 func (r *Runner) idle(soft, hard context.Context, nextAt *int64) error {
+	r.drained = nextAt == nil
 	r.sendReport(hard)
 	if r.mir == nil || !r.has("faces") || r.playing.Load() {
 		return nil
 	}
 	if r.pendingReassign && (r.mir.Foreign() == 0 || r.drained) {
 		r.log.Info("the faces made by the other model are replaced: assigning everything again")
-		r.pendingReassign = false
 		hctx, stop := r.heavyCtx(hard)
 		defer stop()
-		return r.yielded(causeOf(hctx, r.reassignAll(hctx)))
+		// The flag stays up until a pass has gone through, so a failed or interrupted one is tried again at
+		// the next idle (which comes after a wait, not at once).
+		err := causeOf(hctx, r.reassignAll(hctx))
+		if err == nil {
+			r.pendingReassign = false
+		}
+		return r.yielded(err)
 	}
-	if r.newSinceCluster > 0 && (r.newSinceCluster >= r.cfg.ClusterAfter || nextAt == nil) {
+	if (r.newSinceCluster > 0 && (r.newSinceCluster >= r.cfg.ClusterAfter || nextAt == nil)) || (r.clusterMore && nextAt == nil) {
 		defer r.setPhase(hard, "idle")
 		if err := r.syncMirror(hard); err != nil {
 			return err
 		}
-		return r.yielded(r.clusterAndCompare(hard, "clustering"))
+		// One window of a long sweep per pass; the sweep goes on until its last window, then ends.
+		for {
+			if err := r.yielded(r.clusterAndCompare(hard, "clustering")); err != nil {
+				return err
+			}
+			if !r.clusterMore || !r.drained || r.playing.Load() || hard.Err() != nil {
+				return nil
+			}
+		}
 	}
 	r.saveMirror(false)
 	return nil

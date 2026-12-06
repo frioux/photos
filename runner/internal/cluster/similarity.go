@@ -207,6 +207,9 @@ func Similarities(people []Person, o SimOptions) []PairScore {
 		}
 		coarse[i] = row
 	})
+	if o.Stop != nil && o.Stop() {
+		return nil // rows a worker never started are nil
+	}
 	// The cheap score is noisier and, taken on few faces, lower than the full one for the same pair.
 	reach := o.Floor - 0.12
 	type cand struct {
@@ -260,6 +263,9 @@ func Similarities(people []Person, o SimOptions) []PairScore {
 		}
 		full[k] = pair
 	})
+	if o.Stop != nil && o.Stop() {
+		return nil // pairs a worker never scored are zero
+	}
 
 	// Floor, then the best PerPerson of each person.
 	var above []PairScore
@@ -290,8 +296,13 @@ func Similarities(people []Person, o SimOptions) []PairScore {
 	return out
 }
 
-// dot is Dot with four accumulators, which the compiler can keep in registers.
+// dot is the cosine similarity of two L2-normalised vectors, with four accumulators, which the compiler can keep
+// in registers. A longer b is read as far as a goes; a shorter one panics.
 func dot(a, b []float32) float32 {
+	if len(a) == 0 {
+		return 0
+	}
+	_ = b[len(a)-1] // a shorter b panics, even when its capacity would allow the reslice
 	b = b[:len(a)]
 	var s0, s1, s2, s3 float32
 	i := 0

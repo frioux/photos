@@ -234,3 +234,36 @@ func TestPeopleAreKeptAndNamedPeopleAnchor(t *testing.T) {
 		return PeoplePage{Next: since}, nil
 	})
 }
+
+func TestAnEmptyPageLeavesTheMirrorCleanSoSaveSkips(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.bin")
+	m, _ := Open(path, "m@1")
+	pull := func(_ context.Context, since string, _ int, _ bool) (Page, error) {
+		if since == "" {
+			return Page{Faces: []Entry{entry(1, nil, nil, true)}, Next: "1:1"}, nil
+		}
+		return Page{Next: since}, nil
+	}
+	if err := m.Sync(context.Background(), pull); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Sync(context.Background(), pull); err != nil { // an empty page
+		t.Fatal(err)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("Save rewrote the cache after an empty sync (%v, first size %d)", err, before.Size())
+	}
+}
