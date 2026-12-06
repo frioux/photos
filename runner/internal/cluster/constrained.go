@@ -126,31 +126,37 @@ func KNN(vecs [][]float32, meta []Meta, o KNNOptions) [][]Neighbor {
 		stamps = stampsOf(meta)
 	}
 	out := make([][]Neighbor, n)
-	parallelFor(o.Workers, n, o.Stop, func(i int) {
-		if stamps != nil && !o.usable(stamps[i]) {
-			return
+	// A block of rows is compared with every face before the next block, so that each face is read from memory once
+	// per block, not once per row: the search is bound by memory, not by arithmetic.
+	const block = 16
+	parallelFor(o.Workers, (n+block-1)/block, o.Stop, func(b int) {
+		lo, hi := b*block, min((b+1)*block, n)
+		for i := lo; i < hi; i++ {
+			out[i] = make([]Neighbor, 0, o.K+1)
 		}
-		top := make([]Neighbor, 0, o.K+1)
 		for j, v := range vecs {
-			if j == i {
-				continue
-			}
-			if stamps != nil && (!o.usable(stamps[j]) || !o.near(stamps[i], stamps[j])) {
-				continue
-			}
-			s := dot(vecs[i], v)
-			if len(top) == o.K && s <= top[o.K-1].Sim {
-				continue
-			}
-			top = append(top, Neighbor{j, s})
-			for x := len(top) - 1; x > 0 && top[x].Sim > top[x-1].Sim; x-- {
-				top[x], top[x-1] = top[x-1], top[x]
-			}
-			if len(top) > o.K {
-				top = top[:o.K]
+			for i := lo; i < hi; i++ {
+				if i == j {
+					continue
+				}
+				if stamps != nil && (!o.usable(stamps[i]) || !o.usable(stamps[j]) || !o.near(stamps[i], stamps[j])) {
+					continue
+				}
+				s := dot(vecs[i], v)
+				top := out[i]
+				if len(top) == o.K && s <= top[o.K-1].Sim {
+					continue
+				}
+				top = append(top, Neighbor{j, s})
+				for x := len(top) - 1; x > 0 && top[x].Sim > top[x-1].Sim; x-- {
+					top[x], top[x-1] = top[x-1], top[x]
+				}
+				if len(top) > o.K {
+					top = top[:o.K]
+				}
+				out[i] = top
 			}
 		}
-		out[i] = top
 	})
 	if o.Stop != nil && o.Stop() {
 		return nil
