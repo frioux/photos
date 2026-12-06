@@ -89,7 +89,13 @@ func isHEIF(data []byte) bool {
 
 // Decode decodes image bytes in any supported format, applying EXIF
 // orientation.
-func Decode(data []byte) (*Image, error) {
+func Decode(data []byte) (*Image, error) { return decode(data, true) }
+
+// DecodeUpright decodes a picture that is already upright, such as a thumbnail
+// the Worker holds: EXIF orientation is read but not applied.
+func DecodeUpright(data []byte) (*Image, error) { return decode(data, false) }
+
+func decode(data []byte, applyOrientation bool) (*Image, error) {
 	var src image.Image
 	var format string
 	var err error
@@ -107,7 +113,7 @@ func Decode(data []byte) (*Image, error) {
 	readExif(data, &meta)
 	rgba := toRGBA(src)
 	// HEIF carries its rotation in an irot box, which the decoder applies.
-	if !heif && meta.Orientation > 1 && meta.Orientation <= 8 {
+	if applyOrientation && !heif && meta.Orientation > 1 && meta.Orientation <= 8 {
 		rgba = orient(rgba, meta.Orientation)
 		meta.Rotated = true
 	}

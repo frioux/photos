@@ -1,0 +1,808 @@
+package runloop
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// fakeWorker implements the protocol of cloud/RUNNER.md in memory, over HTTP and a WebSocket.
+type fakeWorker struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	photos   map[int64]*fPhoto
+	faces    map[int64]*fFace
+	people   map[int64]bool
+	thumbs   map[string][]byte // "<dropbox id>/<size>" -> version tag "|" bytes
+	thumbVer map[string]string
+	crops    map[int64][]byte
+	calls    []fCall
+	rev      int64
+	nextFace int64
+	conns    []*websocket.Conn
+	accepts  int
+	noSocket bool // /runner/ws answers 404
+	rpcHTTP  int  // calls that came by POST /runner/rpc
+	rpcWS    int
+
+	reassignSeq, reassignDone, reassignClaimed, reassignTries int
+	reassignAfter                                             int64
+	requeued                                                  int
+	report                                                    map[string]any
+	conflictStore                                             map[int64]bool // photo ids whose next StoreFaces answers conflict
+	failStatus                                                map[int64]int  // photo ids whose download answers this status
+}
+
+type fPhoto struct {
+	id       int64
+	dropbox  string
+	thumb    string // unsupported | done
+	state    map[string]string
+	tries    map[string]int
+	after    map[string]int64
+	version  string
+	size     int64
+	path     string
+	original []byte
+	lg       []byte
+	lease    int64 // overrides the claim's lease when not 0 (ms from now)
+	meta     map[string]any
+	errs     map[string]string
+	perm     map[string]bool
+	model    string
+}
+
+type fFace struct {
+	id, photo, person int64
+	by                string
+	rejected          map[int64]bool
+	vec               []float32
+	rev               int64
+	gone              bool
+	score             float64
+}
+
+type fCall struct {
+	method string
+	args   map[string]any
+}
+
+const fakeToken = "test-token"
+
+func newFake(t *testing.T) *fakeWorker {
+	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, thumbs: map[string][]byte{},
+		thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/runner/rpc", f.auth(f.handleRPC))
+	mux.HandleFunc("/runner/ws", f.auth(f.handleWS))
+	mux.HandleFunc("/runner/thumb/", f.auth(f.handleThumb))
+	mux.HandleFunc("/runner/face/", f.auth(f.handleFace))
+	mux.HandleFunc("/dl/", f.handleDownload)
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeWorker) auth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+fakeToken {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (f *fakeWorker) now() int64 { return time.Now().UnixMilli() }
+
+// ---- seeding ----
+
+func newPhoto(id int64) *fPhoto {
+	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending"},
+		tries: map[string]int{}, after: map[string]int64{}, errs: map[string]string{}, perm: map[string]bool{}}
+}
+
+// addFacesPhoto is a photo whose thumbnail exists, waiting for faces.
+func (f *fakeWorker) addFacesPhoto(id int64) *fPhoto {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := newPhoto(id)
+	p.thumb = "done"
+	p.lg = testJPEG(300, 200)
+	f.photos[id] = p
+	return p
+}
+
+// addRenderPhoto is a photo Dropbox could not thumbnail, with its original.
+func (f *fakeWorker) addRenderPhoto(id int64, original []byte) *fPhoto {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := newPhoto(id)
+	p.thumb = "unsupported"
+	p.original, p.size, p.path = original, int64(len(original)), fmt.Sprintf("/Camera/IMG_%d.jpg", id)
+	f.photos[id] = p
+	return p
+}
+
+// addFace puts a face straight into the Worker's store.
+func (f *fakeWorker) addFace(photo, person int64, by string, vec []float32) *fFace {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextFace++
+	f.rev++
+	fc := &fFace{id: f.nextFace, photo: photo, person: person, by: by, vec: vec, rev: f.rev, rejected: map[int64]bool{}, score: 0.9}
+	f.faces[fc.id] = fc
+	if person != 0 {
+		f.people[person] = true
+	}
+	return fc
+}
+
+func (f *fakeWorker) addPerson(id int64) { f.mu.Lock(); f.people[id] = true; f.mu.Unlock() }
+
+func testJPEG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{uint8(x), uint8(y), 128, 255})
+		}
+	}
+	var b bytes.Buffer
+	jpeg.Encode(&b, img, nil)
+	return b.Bytes()
+}
+
+// vec is a unit vector near axis dir; seed makes small differences.
+func vec(dir int, seed int) []float32 {
+	v := make([]float32, 512)
+	v[dir] = 1
+	v[100+seed%300] += 0.05 * float32(1+seed%7)
+	var s float64
+	for _, x := range v {
+		s += float64(x * x)
+	}
+	for i := range v {
+		v[i] /= float32(math.Sqrt(s))
+	}
+	return v
+}
+
+func b64(v []float32) string {
+	b := make([]byte, 4*len(v))
+	for i, x := range v {
+		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(x))
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// ---- inspection ----
+
+func (f *fakeWorker) callsOf(method string) []fCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fCall
+	for _, c := range f.calls {
+		if c.method == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (f *fakeWorker) photo(id int64) *fPhoto {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := *f.photos[id]
+	cp := func(m map[string]string) map[string]string {
+		out := map[string]string{}
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	c.state, c.errs = cp(c.state), cp(c.errs)
+	tries, after, perm := map[string]int{}, map[string]int64{}, map[string]bool{}
+	for k, v := range c.tries {
+		tries[k] = v
+	}
+	for k, v := range c.after {
+		after[k] = v
+	}
+	for k, v := range c.perm {
+		perm[k] = v
+	}
+	c.tries, c.after, c.perm = tries, after, perm
+	return &c
+}
+
+func (f *fakeWorker) face(id int64) fFace {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return *f.faces[id]
+}
+
+func (f *fakeWorker) liveFaces() []*fFace {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*fFace
+	for _, fc := range f.faces {
+		if !fc.gone {
+			c := *fc
+			out = append(out, &c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out
+}
+
+func (f *fakeWorker) mutate(fn func()) { f.mu.Lock(); fn(); f.mu.Unlock() }
+
+// wake pushes {"wake":true} to the runner's socket.
+func (f *fakeWorker) wake() {
+	f.mu.Lock()
+	conns := append([]*websocket.Conn(nil), f.conns...)
+	f.mu.Unlock()
+	for _, c := range conns {
+		c.Write(context.Background(), websocket.MessageText, []byte(`{"wake":true}`))
+	}
+}
+
+// dropSockets closes every socket the way a dead network would.
+func (f *fakeWorker) dropSockets() {
+	f.mu.Lock()
+	conns := f.conns
+	f.conns = nil
+	f.mu.Unlock()
+	for _, c := range conns {
+		c.CloseNow()
+	}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// ---- HTTP ----
+
+type rpcErr struct{ Code, Message string }
+
+func (f *fakeWorker) handleRPC(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var req struct {
+		Method string         `json:"method"`
+		Args   map[string]any `json:"args"`
+	}
+	json.Unmarshal(body, &req)
+	f.mu.Lock()
+	f.rpcHTTP++
+	f.mu.Unlock()
+	json.NewEncoder(w).Encode(f.call(req.Method, req.Args))
+}
+
+func (f *fakeWorker) handleWS(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	no := f.noSocket
+	f.mu.Unlock()
+	if no {
+		http.NotFound(w, r)
+		return
+	}
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	c.SetReadLimit(8 << 20)
+	f.mu.Lock()
+	for _, old := range f.conns {
+		old.Close(websocket.StatusNormalClosure, "replaced")
+	}
+	f.conns = []*websocket.Conn{c}
+	f.accepts++
+	f.mu.Unlock()
+	for {
+		_, data, err := c.Read(context.Background())
+		if err != nil {
+			return
+		}
+		if string(data) == "ping" {
+			c.Write(context.Background(), websocket.MessageText, []byte("pong"))
+			continue
+		}
+		var req struct {
+			ID     *int64         `json:"id"`
+			Method string         `json:"method"`
+			Args   map[string]any `json:"args"`
+		}
+		json.Unmarshal(data, &req)
+		f.mu.Lock()
+		f.rpcWS++
+		f.mu.Unlock()
+		out := f.call(req.Method, req.Args)
+		out["id"] = req.ID
+		b, _ := json.Marshal(out)
+		c.Write(context.Background(), websocket.MessageText, b)
+	}
+}
+
+func (f *fakeWorker) handleThumb(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/runner/thumb/"), "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	key := parts[0] + "/" + parts[1]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch r.Method {
+	case "GET":
+		var data []byte
+		for _, p := range f.photos {
+			if p.dropbox == parts[0] && parts[1] == "lg" && p.lg != nil {
+				data = p.lg
+			}
+		}
+		if data == nil {
+			data = f.thumbs[key]
+		}
+		if data == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(data)
+	case "PUT":
+		var p *fPhoto
+		for _, c := range f.photos {
+			if c.dropbox == parts[0] {
+				p = c
+			}
+		}
+		if p == nil || p.thumb != "unsupported" || p.state["render"] != "pending" || p.version != r.URL.Query().Get("version") {
+			w.WriteHeader(409)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if len(body) < 4 || body[0] != 0xff || body[1] != 0xd8 || body[2] != 0xff {
+			w.WriteHeader(400)
+			return
+		}
+		f.thumbs[key], f.thumbVer[key] = body, p.version
+		io.WriteString(w, `{"ok":true}`)
+	}
+}
+
+func (f *fakeWorker) handleFace(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/runner/face/"), 10, 64)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fc := f.faces[id]
+	if fc == nil || fc.gone {
+		w.WriteHeader(404)
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 256<<10+1))
+	if len(body) < 4 || body[0] != 0xff || body[1] != 0xd8 || body[2] != 0xff {
+		w.WriteHeader(400)
+		return
+	}
+	f.crops[id] = body
+	io.WriteString(w, `{"ok":true}`)
+}
+
+func (f *fakeWorker) handleDownload(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/dl/"), 10, 64)
+	f.mu.Lock()
+	p, status := f.photos[id], f.failStatus[id]
+	f.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	if p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Write(p.original)
+}
+
+// ---- the protocol ----
+
+func fail(code, msg string) map[string]any {
+	return map[string]any{"error": map[string]any{"code": code, "message": msg}}
+}
+
+func num(a map[string]any, k string) int64 { v, _ := a[k].(float64); return int64(v) }
+
+func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fCall{method, a})
+	var res any
+	var errv map[string]any
+	switch method {
+	case "Claim":
+		res = f.claim(a)
+	case "Finish":
+		res, errv = f.finish(a)
+	case "Fail":
+		res, errv = f.failCall(a)
+	case "StoreFaces":
+		res, errv = f.storeFaces(a)
+	case "RequeueFaces":
+		res = map[string]any{"requeued": f.requeued}
+	case "OriginalLink":
+		p := f.photos[num(a, "photo_id")]
+		if p == nil {
+			errv = fail("not_found", "no such photo")
+		} else {
+			res = map[string]any{"url": fmt.Sprintf("%s/dl/%d?secret=abc", f.srv.URL, p.id)}
+		}
+	case "PullFaces":
+		res, errv = f.pull(a)
+	case "Assign":
+		res = f.assign(a)
+	case "Clusters":
+		res = f.clusters(a)
+	case "Report":
+		f.report = a
+		res = map[string]any{}
+	default:
+		errv = fail("invalid", "unknown method "+method)
+	}
+	if errv != nil {
+		return errv
+	}
+	return map[string]any{"result": res}
+}
+
+func (f *fakeWorker) queued(p *fPhoto, kind string) bool {
+	if p.state[kind] != "pending" {
+		return false
+	}
+	if kind == "render" {
+		return p.thumb == "unsupported"
+	}
+	return p.thumb == "done"
+}
+
+func (f *fakeWorker) claim(a map[string]any) map[string]any {
+	limit := int(num(a, "limit"))
+	if limit == 0 {
+		limit = 1
+	}
+	lease := num(a, "lease_s") * 1000
+	t := f.now()
+	items := []map[string]any{}
+	var next *int64
+	soonest := func(at int64) {
+		if next == nil || at < *next {
+			next = &at
+		}
+	}
+	kinds, _ := a["kinds"].([]any)
+	for _, k := range kinds {
+		kind := k.(string)
+		if kind == "reassign" {
+			if f.reassignSeq > f.reassignDone && f.reassignAfter <= t {
+				if len(items) < limit {
+					f.reassignTries++
+					f.reassignClaimed = f.reassignSeq
+					f.reassignAfter = t + lease
+					items = append(items, map[string]any{"kind": "reassign", "attempt": f.reassignTries, "lease_until": t + lease})
+				}
+			} else if f.reassignSeq > f.reassignDone {
+				soonest(f.reassignAfter)
+			}
+			continue
+		}
+		ids := []int64{}
+		for id := range f.photos {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			p := f.photos[id]
+			if !f.queued(p, kind) {
+				continue
+			}
+			if p.after[kind] > t {
+				soonest(p.after[kind])
+				continue
+			}
+			if len(items) >= limit {
+				continue
+			}
+			p.tries[kind]++
+			l := lease
+			if p.lease != 0 {
+				l = p.lease
+			}
+			p.after[kind] = t + l
+			it := map[string]any{"kind": kind, "photo_id": p.id, "dropbox_id": p.dropbox, "version": p.version, "attempt": p.tries[kind], "lease_until": t + l}
+			if kind == "render" {
+				it["path"], it["size"] = p.path, p.size
+			} else {
+				it["width"], it["height"] = nil, nil
+			}
+			items = append(items, it)
+		}
+	}
+	return map[string]any{"items": items, "next_at": next}
+}
+
+func (f *fakeWorker) current(kind string, a map[string]any) (*fPhoto, map[string]any) {
+	p := f.photos[num(a, "photo_id")]
+	if p == nil || !f.queued(p, kind) {
+		return nil, fail("conflict", "not waiting for "+kind)
+	}
+	if v, _ := a["version"].(string); v != p.version {
+		return nil, fail("conflict", "new content")
+	}
+	if int(num(a, "attempt")) != p.tries[kind] {
+		return nil, fail("conflict", fmt.Sprintf("claimed again (attempt %d)", p.tries[kind]))
+	}
+	return p, nil
+}
+
+func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
+	switch a["kind"] {
+	case "reassign":
+		if int(num(a, "attempt")) != f.reassignTries || f.reassignClaimed <= f.reassignDone {
+			return nil, fail("conflict", "reassign claimed again")
+		}
+		f.reassignDone = f.reassignClaimed
+		if f.reassignSeq <= f.reassignDone {
+			f.reassignAfter = 0
+		}
+		return map[string]any{}, nil
+	case "render":
+		p, e := f.current("render", a)
+		if e != nil {
+			return nil, e
+		}
+		for _, s := range []string{"lg", "sm"} {
+			if f.thumbVer[p.dropbox+"/"+s] != p.version {
+				return nil, fail("invalid", "the "+s+" thumbnail is not uploaded")
+			}
+		}
+		p.meta = a
+		p.thumb, p.state["render"] = "done", "done"
+		f.wakeLocked()
+		return map[string]any{}, nil
+	case "faces":
+		p, e := f.current("faces", a)
+		if e != nil {
+			return nil, e
+		}
+		for _, fc := range f.faces {
+			if fc.photo == p.id && !fc.gone && f.crops[fc.id] == nil {
+				return nil, fail("invalid", fmt.Sprintf("no crop uploaded for face %d", fc.id))
+			}
+		}
+		p.state["faces"], p.model = "done", a["model"].(string)
+		return map[string]any{}, nil
+	}
+	return nil, fail("invalid", "unknown kind")
+}
+
+// wakeLocked pushes a wake without waiting for the lock.
+func (f *fakeWorker) wakeLocked() {
+	conns := append([]*websocket.Conn(nil), f.conns...)
+	go func() {
+		for _, c := range conns {
+			c.Write(context.Background(), websocket.MessageText, []byte(`{"wake":true}`))
+		}
+	}()
+}
+
+func (f *fakeWorker) failCall(a map[string]any) (any, map[string]any) {
+	kind, _ := a["kind"].(string)
+	if kind == "reassign" {
+		f.reassignAfter = f.now() + 60_000
+		return map[string]any{"state": "pending", "retry_at": f.reassignAfter}, nil
+	}
+	p, e := f.current(kind, a)
+	if e != nil {
+		return nil, e
+	}
+	p.errs[kind] = a["error"].(string)
+	perm, _ := a["permanent"].(bool)
+	p.perm[kind] = perm
+	if perm || p.tries[kind] >= 5 {
+		p.state[kind], p.after[kind] = "failed", 0
+		return map[string]any{"state": "failed", "retry_at": nil}, nil
+	}
+	p.after[kind] = f.now() + 60_000
+	return map[string]any{"state": "pending", "retry_at": p.after[kind]}, nil
+}
+
+func (f *fakeWorker) storeFaces(a map[string]any) (any, map[string]any) {
+	p, e := f.current("faces", a)
+	if e != nil {
+		return nil, e
+	}
+	if f.conflictStore[p.id] {
+		delete(f.conflictStore, p.id)
+		return nil, fail("conflict", "claimed again")
+	}
+	f.rev++
+	for _, fc := range f.faces {
+		if fc.photo == p.id && !fc.gone {
+			fc.gone, fc.rev, fc.vec = true, f.rev, nil
+		}
+	}
+	out := []map[string]any{}
+	list, _ := a["faces"].([]any)
+	for _, raw := range list {
+		m := raw.(map[string]any)
+		box := m["box"].(map[string]any)
+		if box["x"].(float64)+box["w"].(float64) > 1.001 {
+			return nil, fail("invalid", "box extends past the image")
+		}
+		b, err := base64.StdEncoding.DecodeString(m["embedding"].(string))
+		if err != nil || len(b) != 2048 {
+			return nil, fail("invalid", "embedding")
+		}
+		v := make([]float32, 512)
+		var s float64
+		for i := range v {
+			v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
+			s += float64(v[i] * v[i])
+		}
+		if math.Abs(math.Sqrt(s)-1) > 0.02 {
+			return nil, fail("invalid", "norm")
+		}
+		f.nextFace++
+		fc := &fFace{id: f.nextFace, photo: p.id, vec: v, rev: f.rev, rejected: map[int64]bool{}, score: m["det_score"].(float64)}
+		f.faces[fc.id] = fc
+		out = append(out, map[string]any{"id": fc.id, "person_id": nil, "assigned_by": nil})
+	}
+	return map[string]any{"faces": out}, nil
+}
+
+func (f *fakeWorker) pull(a map[string]any) (any, map[string]any) {
+	since, _ := a["since"].(string)
+	limit := int(num(a, "limit"))
+	emb := a["embeddings"] != false
+	var wr, wid int64
+	if since != "" {
+		if _, err := fmt.Sscanf(since, "%d:%d", &wr, &wid); err != nil {
+			return nil, fail("invalid", "since")
+		}
+	}
+	var all []*fFace
+	for _, fc := range f.faces {
+		if fc.rev > wr || fc.rev == wr && fc.id > wid {
+			all = append(all, fc)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].rev < all[j].rev || all[i].rev == all[j].rev && all[i].id < all[j].id
+	})
+	more := len(all) > limit
+	if more {
+		all = all[:limit]
+	}
+	out := []map[string]any{}
+	next := since
+	for _, fc := range all {
+		next = fmt.Sprintf("%d:%d", fc.rev, fc.id)
+		if fc.gone {
+			out = append(out, map[string]any{"id": fc.id, "gone": true})
+			continue
+		}
+		rej := []int64{}
+		for p := range fc.rejected {
+			rej = append(rej, p)
+		}
+		e := map[string]any{"id": fc.id, "photo_id": fc.photo, "person_id": nilIf0(fc.person), "assigned_by": nilIfEmpty(fc.by), "rejected": rej}
+		if emb {
+			e["embedding"] = b64(fc.vec)
+		}
+		out = append(out, e)
+	}
+	return map[string]any{"faces": out, "next": next, "more": more}, nil
+}
+
+func nilIf0(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func (f *fakeWorker) assign(a map[string]any) map[string]any {
+	list, _ := a["assignments"].([]any)
+	applied := 0
+	skipped := []map[string]any{}
+	for _, raw := range list {
+		m := raw.(map[string]any)
+		id, person := num(m, "face_id"), num(m, "person_id")
+		fc := f.faces[id]
+		reason := ""
+		switch {
+		case fc == nil || fc.gone:
+			reason = "no_such_face"
+		case fc.by == "user":
+			reason = "user_assigned"
+		case !f.people[person]:
+			reason = "no_such_person"
+		case fc.rejected[person]:
+			reason = "rejected"
+		case fc.person == person:
+			reason = "unchanged"
+		}
+		if reason != "" {
+			skipped = append(skipped, map[string]any{"face_id": id, "reason": reason})
+			continue
+		}
+		f.rev++
+		fc.person, fc.by, fc.rev = person, "auto", f.rev
+		applied++
+	}
+	return map[string]any{"applied": applied, "skipped": skipped}
+}
+
+func (f *fakeWorker) clusters(a map[string]any) map[string]any {
+	groups, _ := a["groups"].([]any)
+	created := []map[string]any{}
+	skipped := []map[string]any{}
+	for i, g := range groups {
+		var eligible []int64
+		for _, v := range g.([]any) {
+			fc := f.faces[int64(v.(float64))]
+			if fc != nil && !fc.gone && fc.person == 0 && fc.by == "" {
+				eligible = append(eligible, fc.id)
+			}
+		}
+		if len(eligible) < 5 {
+			skipped = append(skipped, map[string]any{"index": i, "eligible": len(eligible)})
+			continue
+		}
+		person := int64(1000 + len(f.people))
+		f.people[person] = true
+		f.rev++
+		for _, id := range eligible {
+			fc := f.faces[id]
+			fc.person, fc.by, fc.rev = person, "auto", f.rev
+		}
+		created = append(created, map[string]any{"person_id": person, "face_ids": eligible})
+	}
+	return map[string]any{"created": created, "skipped": skipped}
+}

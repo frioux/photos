@@ -4,8 +4,8 @@ The home-machine half of the household photo index. It does all model work: deco
 HEIC), `lg`/`sm` thumbnail rendering, face detection and embedding, SigLIP 2 image and text
 embeddings, captions, and nearest-face assignment and clustering as pure functions.
 
-This directory is the model core and a local CLI. It does not yet talk to the Worker; the network
-protocol is designed separately. Everything here runs on local files.
+This directory is the model core, a local CLI that runs on local files, and `run`, which connects to the
+Worker (`../cloud`, protocol in `../cloud/RUNNER.md`) and does its model work.
 
 Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/<pkg>`:
 
@@ -21,6 +21,9 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `cluster` | brute-force cosine search, nearest-neighbour assignment, clustering of unassigned faces |
 | `faceeval` | same/different distributions, top-1, cluster purity and fragmentation |
 | `pipeline` | per-file stages with timings |
+| `cloud` | the Worker protocol: RPC over the hibernating WebSocket (reconnect with backoff, HTTP fallback), byte routes, capped downloads |
+| `mirror` | every face embedding in memory, kept current with `PullFaces`, with a disposable cache file |
+| `runloop` | the work loop: claim, render, faces, assignment, clusters, reassign, `Report` |
 
 No camera RAW (the HEIC and image libraries have none). No Python at runtime.
 
@@ -108,6 +111,7 @@ go run . faces-eval people/ -models buffalo_l,antelopev2,auraface,adaface_ir101 
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
+go run . run [-kinds render,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
 ```
 
 All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-json file` writes both).
@@ -136,6 +140,103 @@ those of at least 5 faces. Mutual links stop one common face from chaining two p
 Brute force, deterministic (ties go to the lower index). The 0.5 and 0.6 are starting points to tune
 with `faces-eval` on real photos.
 
+## Running against the Worker (`run`)
+
+```sh
+go build -o runner . && ./runner run            # reads PHOTOS_CLOUD and PHOTOS_RUNNER_TOKEN
+./runner run -kinds faces -stop-after 20        # a bounded try: 20 items, then exit
+```
+
+Configuration is the environment: `PHOTOS_CLOUD` (the Worker's base URL) and `PHOTOS_RUNNER_TOKEN`
+(its `RUNNER_TOKEN`). Unset variables are read from `~/.config/photos/env` (`KEY=value` lines, mode 600;
+the token is never logged or printed). Flags:
+
+| Flag | |
+| --- | --- |
+| `-kinds render,faces,reassign` | what to do. `faces` and `reassign` need a face model; `render` alone loads none |
+| `-faces buffalo_l` | the face model set; its name and version (`buffalo_l@insightface-buffalo_l/det_10g+w600k_r50`) is what the Worker records and what the cache is keyed by |
+| `-batch 8`, `-lease 900` | items per `Claim`, and their lease in seconds: the batch must fit in the lease |
+| `-workers 3` | items in flight. Decode and network overlap; detection and embedding are one at a time (one GPU/CoreML session) and decoding or rendering at most two at a time |
+| `-stop-after N` | stop after N items are claimed and settled (the smoke-test limit) |
+| `-cluster-after 100` | new unassigned faces that make an idle clustering pass worthwhile (it also runs when the faces queue has drained) |
+| `-reindex-faces` | call `RequeueFaces` for this model once, at start; never automatic |
+| `-max-original-mb 256` | largest original downloaded for `render` |
+| `-grace 1m` | after SIGINT or SIGTERM, how long items in flight may finish |
+| `-data-dir` | the face cache `faces-mirror.bin` and `tmp/` (downloads, emptied at start and exit) |
+
+**Loop.** The socket (`GET /runner/ws`) carries the calls and a ping every 15 s; it reconnects with a
+1 s to 1 minute backoff, and while it is down calls go by `POST /runner/rpc`. Every connect and every
+`{"wake":true}` triggers a `Claim`; after an empty one the runner sleeps until a wake or `next_at`
+(never polls; at least 1 s past `next_at`, so a skewed clock cannot spin). Every call has a 60 s
+deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max-original-mb`.
+
+- `render`: `OriginalLink`, stream the original to a temp file, decode (HEIC included), render `lg` and
+  `sm`, `PUT` both, `Finish` with EXIF time, GPS and displayed size (a time or GPS the Worker would
+  refuse is left out; if `Finish` refuses the metadata anyway it is retried without it).
+- `faces`: `GET` the `lg` thumbnail, detect and embed, `StoreFaces`, `PUT` each crop, `Finish`.
+- Failures: a file that does not decode, is over the cap, or is gone from Dropbox is `permanent`;
+  network errors, 5xx, `unavailable`, `internal` and everything else are temporary (the Worker's
+  1/5/25/125 minute waits). A `conflict` (or `not_found` on a faces item) is stale: dropped, not
+  retried and not failed. An item whose lease runs out is dropped, not failed.
+- Shutdown (SIGINT/SIGTERM): stops claiming, finishes the items already started (up to `-grace`),
+  saves the cache. Items claimed but not started are left alone, so they come back when their lease
+  runs out (see "Protocol gaps").
+- `Report` goes only when kinds, models, what is being worked on or the status line changed, and a
+  change of the latter two not more than every 30 s.
+
+**Mirror.** Every face's embedding is held in memory (2 KB each) and in `faces-mirror.bin`, with the
+`PullFaces` watermark. At start the runner pulls from the watermark (with vectors, for what changed
+while away), after each batch it pulls again (without vectors; it produced them), applying `gone`
+markers, user moves and rejections. A face it has no vector for (another runner made it) makes it pull
+everything again. A missing, damaged or other-model cache is rebuilt from the Worker. The cache is
+written at most once a minute and at exit.
+
+**Assignment and clustering** follow the sketch: for each new face the 5 nearest assigned faces (auto or
+user; not a centroid), leaving out people the face was rejected from, must all be one person and the
+nearest at least 0.5 similar; faces a user decided about (a person, or "not this person") are never
+proposed. Proposals go in `Assign` (at most 1000 a call), and what the Worker applied goes into the
+mirror. The `reassign` item is claimed on start, on a wake, and when its `next_at` falls due, with a one
+hour lease of its own: it pulls, re-runs the rule for every unassigned and auto-assigned face (in
+parallel over the cores), sends the changes, clusters what is left unassigned (`Clusters`, at most 200
+groups of 5000 per call) and `Finish`es. When the faces queue is empty and `-cluster-after` new faces
+are waiting (or the queue has drained), the same clustering runs alone.
+
+**Model changes.** Embeddings of different models are not comparable. `-reindex-faces` sends
+`RequeueFaces` for the loaded model and puts the cache in a "reindexing" state, which survives restarts:
+no assignment, clustering or reassign happens until a `faces` claim finds the queue drained, because
+the mirror may hold faces of both models (`PullFaces` does not say which model made a face). When it
+drains, everything is reassigned once. Starting with another model and a cache for the first one only
+rebuilds the cache and warns.
+
+## Service
+
+macOS, a launchd user agent (starts at login, restarts if it stops; log in
+`~/Library/Logs/photos-runner.log`). Put `PHOTOS_CLOUD`, `PHOTOS_RUNNER_TOKEN` and optionally
+`PHOTOS_RUNNER_FLAGS="-workers 3"` in `~/.config/photos/env` (mode 600), then:
+
+```sh
+go build -o runner .
+service/install.sh            # install (or reinstall) and start
+service/install.sh restart    # after rebuilding the binary
+service/install.sh remove
+```
+
+Linux, a systemd user unit (`service/photos-runner.service`, the commands are at its top): build for
+the machine, put the binary at `~/photos-runner/runner`, copy the unit to `~/.config/systemd/user/`,
+write the same `~/.config/photos/env` (add `ORT_LIB=/path/to/libonnxruntime.so.X.Y.Z` and the CUDA
+`LD_LIBRARY_PATH` there, see "Linux"), then `systemctl --user enable --now photos-runner` and
+`sudo loginctl enable-linger "$USER"`. Models download on first use into the data dir.
+
+## Protocol gaps found while building `run`
+
+1. No way to extend or give back a lease. Items claimed but not started at shutdown, or whose lease
+   ran out while working, cost an attempt (five and the photo is `failed`) and wait out the lease. A
+   `Release` call (or a lease extension) would fix it. Mitigation: small batches, a lease that covers them.
+2. `PullFaces` entries do not say which model made a face, so after a model change the runner must
+   stop assigning until the queue drains (above). A `model` field per face would remove that.
+3. `Claim` for `reassign` has no cheap "is it wanted" answer except claiming it; the runner probes on
+   start, on wakes, and at `next_at`.
+
 ## Tests
 
 ```sh
@@ -144,7 +245,8 @@ go vet ./... && go test ./...
 
 Tests that need models skip with a message naming the command that fetches them
 (`go run . models download buffalo_l antelopev2 auraface adaface_ir101 siglip2_base`); point
-`PHOTOS_RUNNER_DATA` at a dir that has them. `RUNNER_TEST_CAPTION=1` also runs the real
+`PHOTOS_RUNNER_DATA` at a dir that has them. `internal/runloop` tests run the loop against `fake_test.go`, an in-memory Worker (httptest and a WebSocket) that implements `../cloud/RUNNER.md`; they need no models.
+`RUNNER_TEST_CAPTION=1` also runs the real
 llama-server and Gemma (needs `gemma4_12b`, loads about 7 GB). Fixtures and their licences are in
 `testdata/README.md`; the SigLIP token-id reference is `internal/siglip/testdata/tokenizer_reference.json`
 (generated once, offline, by `make_tokenizer_reference.py`).
@@ -207,4 +309,6 @@ bake-off.
 - AdaFace channel order (see above) follows its code, not a measurement.
 - CoreML MLProgram is not used: it fails on the SigLIP vision model, and the NeuralNetwork format
   is used for the face models.
-- The runner does not yet speak to the Worker.
+- `run` against the live Worker: only `-kinds faces` was tried (40 photos, an empty people table, so no `Assign` or `Clusters` call ever left the machine live; they are covered by the fake Worker tests). `render` against the live Worker, `reassign`, `-reindex-faces`, socket reconnects and SIGTERM handling were exercised only against the fake Worker.
+- `render` does not convert an embedded ICC colour profile to sRGB (RUNNER.md asks for it); pixels are rendered as decoded.
+- Reassign and clustering are brute force: a pass over 120,000 faces is about 7e12 multiply-adds, untried at that size.

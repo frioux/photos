@@ -53,6 +53,7 @@ func Nearest(q []float32, corpus [][]float32, k int, skip func(i int) bool) []Ne
 
 // Assigned is a face whose person is known.
 type Assigned struct {
+	ID     int64 // the face; see AssignOptions.Self
 	Vec    []float32
 	Person int64
 }
@@ -63,6 +64,9 @@ type AssignOptions struct {
 	MinSim float32 // best similarity must reach this (default 0.5)
 	// Rejected people are never proposed for this face.
 	Rejected map[int64]bool
+	// Self, when not zero, is the ID of the face being matched, which is left
+	// out of its own neighbours (it may be in the assigned list).
+	Self int64
 }
 
 // Assign proposes a person for a face: the K nearest assigned faces, leaving
@@ -72,17 +76,35 @@ type AssignOptions struct {
 // proposal. Matching faces rather than a per-person centroid lets one person
 // span ages.
 func Assign(q []float32, assigned []Assigned, o AssignOptions) (person int64, sim float32, ok bool) {
+	return NewIndex(assigned).Assign(q, o)
+}
+
+// Index is a corpus of assigned faces prepared for many queries.
+type Index struct {
+	assigned []Assigned
+	corpus   [][]float32
+}
+
+// NewIndex prepares assigned for Assign queries.
+func NewIndex(assigned []Assigned) *Index {
+	corpus := make([][]float32, len(assigned))
+	for i, a := range assigned {
+		corpus[i] = a.Vec
+	}
+	return &Index{assigned, corpus}
+}
+
+// Assign is the package-level Assign against the prepared corpus; it is safe
+// for concurrent use.
+func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32, ok bool) {
+	assigned, corpus := x.assigned, x.corpus
 	if o.K == 0 {
 		o.K = 5
 	}
 	if o.MinSim == 0 {
 		o.MinSim = 0.5
 	}
-	corpus := make([][]float32, len(assigned))
-	for i, a := range assigned {
-		corpus[i] = a.Vec
-	}
-	nn := Nearest(q, corpus, o.K, func(i int) bool { return o.Rejected[assigned[i].Person] })
+	nn := Nearest(q, corpus, o.K, func(i int) bool { return o.Rejected[assigned[i].Person] || (o.Self != 0 && assigned[i].ID == o.Self) })
 	if len(nn) == 0 || nn[0].Sim < o.MinSim {
 		return 0, 0, false
 	}

@@ -8,6 +8,7 @@ require (
 )
 
 require (
+	github.com/coder/websocket v1.8.15 // indirect
 	github.com/ebitengine/purego v0.10.1 // indirect
 	github.com/eliben/go-sentencepiece v0.7.0 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect

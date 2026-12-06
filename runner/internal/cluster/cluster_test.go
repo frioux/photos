@@ -69,7 +69,7 @@ func TestAssign(t *testing.T) {
 	vecs, label := blobs(r, 16, 8, 0.05, axis(16, 0), axis(16, 1))
 	var as []Assigned
 	for i, v := range vecs {
-		as = append(as, Assigned{v, int64(label[i] + 1)})
+		as = append(as, Assigned{Vec: v, Person: int64(label[i] + 1)})
 	}
 	q := axis(16, 1)
 	q[0] = 0.05
@@ -99,7 +99,7 @@ func TestAssign(t *testing.T) {
 }
 
 func TestAssignFewerThanK(t *testing.T) {
-	as := []Assigned{{axis(4, 0), 7}, {axis(4, 0), 7}}
+	as := []Assigned{{Vec: axis(4, 0), Person: 7}, {Vec: axis(4, 0), Person: 7}}
 	if p, _, ok := Assign(axis(4, 0), as, AssignOptions{}); !ok || p != 7 {
 		t.Fatal("two agreeing faces should assign")
 	}
@@ -157,5 +157,16 @@ func TestClusterMutualKStopsChaining(t *testing.T) {
 	cl := Cluster(vecs, Options{K: 5, MaxDist: 0.75})
 	if len(cl) != 2 {
 		t.Fatalf("want 2 clusters, got %d", len(cl))
+	}
+}
+
+func TestAssignLeavesOutTheFaceItself(t *testing.T) {
+	a := axis(4, 0)
+	as := []Assigned{{ID: 1, Vec: a, Person: 7}, {ID: 2, Vec: axis(4, 1), Person: 7}}
+	if p, _, ok := Assign(a, as, AssignOptions{}); !ok || p != 7 {
+		t.Fatal("without Self the face finds itself")
+	}
+	if _, _, ok := NewIndex(as).Assign(a, AssignOptions{Self: 1}); ok {
+		t.Fatal("a face was matched to itself")
 	}
 }

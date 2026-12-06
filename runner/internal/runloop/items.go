@@ -1,0 +1,336 @@
+package runloop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/frioux/photos/runner/internal/cloud"
+	"github.com/frioux/photos/runner/internal/decode"
+	"github.com/frioux/photos/runner/internal/mirror"
+	"github.com/frioux/photos/runner/internal/render"
+)
+
+// item is one claimed piece of work.
+type item struct {
+	Kind       string `json:"kind"`
+	PhotoID    int64  `json:"photo_id"`
+	DropboxID  string `json:"dropbox_id"`
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	Version    string `json:"version"`
+	Attempt    int    `json:"attempt"`
+	LeaseUntil int64  `json:"lease_until"`
+}
+
+// outcome of one item, for the log and the rate.
+type outcome int
+
+const (
+	done      outcome = iota
+	failed            // reported with Fail
+	dropped           // stale (conflict) or never started: nothing to report
+	abandoned         // shutdown cut it short: its lease runs out
+)
+
+// permanentError marks a failure that retrying cannot fix (a corrupt file).
+type permanentError struct{ error }
+
+func (e permanentError) Unwrap() error { return e.error }
+
+func permanent(format string, a ...any) error { return permanentError{fmt.Errorf(format, a...)} }
+
+// leaseMargin is what is kept back from a lease when deciding whether an item can still be done.
+const leaseMargin = 3 * time.Second
+
+// runBatch does the items with at most Workers in flight, and returns when all
+// are settled. Once soft is done, items not yet started are left alone: they come
+// back when their lease runs out (the protocol has no way to give them back).
+func (r *Runner) runBatch(soft, hard context.Context, items []item) {
+	counts := map[string]int{}
+	for _, it := range items {
+		counts[it.Kind]++
+	}
+	for k, n := range counts {
+		r.counter(k).Store(int64(n))
+	}
+	r.setPhase(hard, "working")
+	jobs := make(chan item)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var newFaces []int64
+	for range min(r.cfg.Workers, len(items)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range jobs {
+				t0 := time.Now()
+				out, ids, err := r.process(soft, hard, it)
+				r.counter(it.Kind).Add(-1)
+				if out == done {
+					r.rep.completed(it.Kind, time.Now())
+				}
+				mu.Lock()
+				newFaces = append(newFaces, ids...)
+				mu.Unlock()
+				l := r.log.With("kind", it.Kind, "photo", it.PhotoID, "ms", time.Since(t0).Milliseconds())
+				switch out {
+				case done:
+					l.Info("done", "faces", len(ids))
+				case failed:
+					l.Warn("failed", "err", err)
+				case dropped:
+					l.Info("dropped", "why", err)
+				case abandoned:
+					l.Info("abandoned", "why", err)
+				}
+			}
+		}()
+	}
+	for _, it := range items {
+		jobs <- it
+	}
+	close(jobs)
+	wg.Wait()
+	r.pending = append(r.pending, newFaces...)
+	for k := range counts {
+		r.counter(k).Store(0)
+	}
+}
+
+func (r *Runner) counter(kind string) *atomic.Int64 {
+	c, _ := r.working.LoadOrStore(kind, new(atomic.Int64))
+	return c.(*atomic.Int64)
+}
+
+// process does one item and reports a failure. ids are the new faces of a faces item.
+func (r *Runner) process(soft, hard context.Context, it item) (out outcome, ids []int64, err error) {
+	if soft.Err() != nil {
+		return abandoned, nil, errors.New("shutting down before it was started")
+	}
+	deadline := time.UnixMilli(it.LeaseUntil).Add(-leaseMargin)
+	if time.Now().After(deadline) {
+		return dropped, nil, errors.New("its lease ran out before it was started")
+	}
+	ctx, cancel := context.WithDeadline(hard, deadline)
+	defer cancel()
+	switch it.Kind {
+	case "render":
+		err = r.render(ctx, it)
+	case "faces":
+		ids, err = r.faces(ctx, it)
+	default:
+		err = permanent("unknown kind %q", it.Kind)
+	}
+	switch {
+	case err == nil:
+		return done, ids, nil
+	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render":
+		return dropped, nil, err // stale: the Worker has moved on
+	case hard.Err() != nil:
+		return abandoned, nil, err
+	case ctx.Err() != nil:
+		return dropped, nil, fmt.Errorf("the lease ran out while working: %w", err)
+	}
+	var perm permanentError
+	isPerm := errors.As(err, &perm) || cloud.IsCode(err, "not_found")
+	r.fail(hard, it, err, isPerm)
+	return failed, nil, err
+}
+
+// fail tells the Worker the try did not work out.
+func (r *Runner) fail(ctx context.Context, it item, err error, isPerm bool) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	msg := err.Error()
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	args := map[string]any{"kind": it.Kind, "attempt": it.Attempt, "error": msg}
+	if it.Kind != "reassign" {
+		args["photo_id"], args["version"], args["permanent"] = it.PhotoID, it.Version, isPerm
+	}
+	var res struct {
+		State   string `json:"state"`
+		RetryAt *int64 `json:"retry_at"`
+	}
+	if ferr := r.cloud.Call(ctx, "Fail", args, &res); ferr != nil {
+		r.log.Warn("could not report a failure", "photo", it.PhotoID, "err", ferr)
+		return
+	}
+	r.log.Info("failure reported", "kind", it.Kind, "photo", it.PhotoID, "permanent", isPerm, "state", res.State)
+}
+
+// ---- render ----
+
+func (r *Runner) render(ctx context.Context, it item) error {
+	var link struct {
+		URL string `json:"url"`
+	}
+	if err := r.cloud.Call(ctx, "OriginalLink", map[string]any{"photo_id": it.PhotoID}, &link); err != nil {
+		if cloud.IsCode(err, "not_found") {
+			return permanent("the file is gone from Dropbox: %v", err)
+		}
+		return err
+	}
+	if it.Size > r.cfg.MaxOriginal {
+		return permanent("the original is %d bytes, over the %d byte cap", it.Size, r.cfg.MaxOriginal)
+	}
+	t0 := time.Now()
+	path, err := cloud.Download(ctx, link.URL, r.tmpDir(), r.cfg.MaxOriginal, r.cfg.Download)
+	if err != nil {
+		var se *cloud.StatusError
+		switch {
+		case errors.Is(err, cloud.ErrTooLarge):
+			return permanent("the original is over the %d byte cap", r.cfg.MaxOriginal)
+		case errors.As(err, &se) && (se.Status == 404 || se.Status == 410):
+			return permanent("download: %v", err)
+		}
+		return fmt.Errorf("download: %w", err)
+	}
+	defer os.Remove(path)
+	fetch := time.Since(t0)
+
+	select {
+	case r.cpu <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	t0 = time.Now()
+	img, err := decode.Open(path)
+	if err != nil {
+		<-r.cpu
+		return permanent("not a decodable image: %v", err)
+	}
+	lg, _, _, err1 := render.JPEG(img.RGBA, render.Lg)
+	sm, _, _, err2 := render.JPEG(img.RGBA, render.Sm)
+	<-r.cpu
+	if err := errors.Join(err1, err2); err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+	meta := img.Meta
+	img = nil
+	rendered := time.Since(t0)
+
+	t0 = time.Now()
+	if err := r.cloud.PutThumb(ctx, it.DropboxID, "lg", it.Version, lg); err != nil {
+		return fmt.Errorf("upload lg: %w", err)
+	}
+	if err := r.cloud.PutThumb(ctx, it.DropboxID, "sm", it.Version, sm); err != nil {
+		return fmt.Errorf("upload sm: %w", err)
+	}
+	args := map[string]any{"kind": "render", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version}
+	if meta.Width > 0 && meta.Height > 0 {
+		args["width"], args["height"] = meta.Width, meta.Height
+	}
+	if plausibleTime(meta.TakenLocal) {
+		args["taken_at"] = meta.TakenLocal
+	}
+	if g := meta.GPS; g != nil && (g.Lat != 0 || g.Lon != 0) && g.Lat >= -90 && g.Lat <= 90 && g.Lon >= -180 && g.Lon <= 180 {
+		args["lat"], args["lon"] = g.Lat, g.Lon
+	}
+	err = r.cloud.Call(ctx, "Finish", args, nil)
+	if cloud.IsCode(err, "invalid") && len(args) > 4 {
+		// The metadata is what the Worker may refuse; the thumbnails are in place.
+		r.log.Warn("the Worker refused the EXIF; finishing without it", "photo", it.PhotoID, "err", err)
+		err = r.cloud.Call(ctx, "Finish", map[string]any{"kind": "render", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version}, nil)
+	}
+	if err != nil {
+		return err
+	}
+	r.log.Info("rendered", "photo", it.PhotoID, "bytes", it.Size, "fetch_ms", fetch.Milliseconds(), "render_ms", rendered.Milliseconds(), "upload_ms", time.Since(t0).Milliseconds(),
+		"lg", len(lg), "sm", len(sm))
+	return nil
+}
+
+// plausibleTime is what the Worker accepts as a capture time: between 1990 and tomorrow.
+func plausibleTime(s string) bool {
+	t, err := time.Parse("2006-01-02T15:04:05", s)
+	return err == nil && t.Year() >= 1990 && t.Before(time.Now().Add(48*time.Hour))
+}
+
+// ---- faces ----
+
+func (r *Runner) faces(ctx context.Context, it item) ([]int64, error) {
+	t0 := time.Now()
+	data, err := r.cloud.GetThumb(ctx, it.DropboxID, "lg", 16<<20)
+	if err != nil {
+		return nil, fmt.Errorf("fetch lg: %w", err)
+	}
+	fetch := time.Since(t0)
+
+	t0 = time.Now()
+	img, err := decode.DecodeUpright(data)
+	if err != nil {
+		return nil, permanent("the lg thumbnail is not decodable: %v", err)
+	}
+	var found []sentFace
+	var detect time.Duration
+	err = func() error {
+		r.gpu.Lock()
+		defer r.gpu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		t := time.Now()
+		fs, _, err := r.det.Detect(img.RGBA)
+		detect = time.Since(t)
+		if err != nil {
+			return fmt.Errorf("detect: %w", err)
+		}
+		found = toSent(fs)
+		return nil
+	}()
+	if err != nil {
+		return nil, err
+	}
+	decoded := time.Since(t0) - detect
+
+	t0 = time.Now()
+	model := r.det.Model()
+	wire := make([]map[string]any, len(found))
+	for i, f := range found {
+		wire[i] = f.wire
+	}
+	var stored struct {
+		Faces []struct {
+			ID       int64   `json:"id"`
+			Person   *int64  `json:"person_id"`
+			Assigned *string `json:"assigned_by"`
+		} `json:"faces"`
+	}
+	err = r.cloud.Call(ctx, "StoreFaces", map[string]any{"photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version, "model": model, "faces": wire}, &stored)
+	if err != nil {
+		return nil, err
+	}
+	if len(stored.Faces) != len(found) {
+		return nil, fmt.Errorf("StoreFaces answered %d faces for %d", len(stored.Faces), len(found))
+	}
+	ids := make([]int64, len(found))
+	for i, s := range stored.Faces {
+		ids[i] = s.ID
+		f := mirror.Face{ID: s.ID, Photo: it.PhotoID, Vec: found[i].vec}
+		if s.Person != nil {
+			f.Person = *s.Person
+		}
+		if s.Assigned != nil {
+			f.By = *s.Assigned
+		}
+		r.mir.Put(f)
+	}
+	for i, s := range stored.Faces {
+		if err := r.cloud.PutFace(ctx, s.ID, found[i].crop); err != nil {
+			return nil, fmt.Errorf("upload crop %d: %w", s.ID, err)
+		}
+	}
+	if err := r.cloud.Call(ctx, "Finish", map[string]any{"kind": "faces", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version, "model": model}, nil); err != nil {
+		return nil, err
+	}
+	r.log.Info("faces", "photo", it.PhotoID, "found", len(found), "fetch_ms", fetch.Milliseconds(), "decode_ms", decoded.Milliseconds(),
+		"detect_embed_ms", detect.Milliseconds(), "store_ms", time.Since(t0).Milliseconds())
+	return ids, nil
+}

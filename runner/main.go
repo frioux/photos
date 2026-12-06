@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/frioux/photos/runner/internal/ep"
 	"github.com/frioux/photos/runner/internal/models"
@@ -25,6 +26,7 @@ commands:
   faces-eval <dir>             compare face models on a dir with one subfolder per person
   search <dir> "<query>"       rank images by text with SigLIP 2
   render <file>                write the lg (2048 px) and sm (640 px) JPEGs
+  run [flags]                  claim work from the Worker ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN) and do it
   models [download|verify]     list, download or verify model sets
 
 common flags: -data-dir (or $PHOTOS_RUNNER_DATA), -ort-lib (or $ORT_LIB)
@@ -35,7 +37,7 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
@@ -46,6 +48,8 @@ func main() {
 		err = cmdFacesEval(ctx, args)
 	case "search":
 		err = cmdSearch(ctx, args)
+	case "run":
+		err = cmdRun(ctx, args)
 	case "render":
 		err = cmdRender(ctx, args)
 	case "models":

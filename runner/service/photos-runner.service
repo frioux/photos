@@ -1,0 +1,25 @@
+# The photos runner on the machine with the GPU. A user unit, so that it may hold off the
+# machine's sleep while it works: systemd refuses that to a plain login.
+#
+#   mkdir -p ~/.config/systemd/user ~/.config/photos ~/photos-runner
+#   cp photos-runner.service ~/.config/systemd/user/
+#   $EDITOR ~/.config/photos/env          # see the README, "Service"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now photos-runner
+#   sudo loginctl enable-linger "$USER"   # run without anyone logged in
+[Unit]
+Description=photos runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/photos/env
+WorkingDirectory=%h/photos-runner
+ExecStart=/bin/sh -c 'exec %h/photos-runner/runner run $PHOTOS_RUNNER_FLAGS'
+# Items in flight get 60 s (-grace) after SIGTERM to finish.
+TimeoutStopSec=90
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
