@@ -633,14 +633,15 @@ export class Library extends DurableObject<Env> {
       throw e;
     }
     this.tally("thumb", { calls: 1, dropboxMs: Date.now() - began });
-    for (const [i, r] of rows.entries()) {
+    // The six writes of a batch go out together: one after another they took longer than the Dropbox call itself
+    // (measured live: 251 ms a write against 953 ms a call). Past six connections the runtime queues the rest.
+    await Promise.all(rows.map(async (r, i) => {
       const [lg, sm] = [results[2 * i], results[2 * i + 1]];
       if ("jpeg" in lg && "jpeg" in sm) {
         const [lgKey, smKey] = thumbKeys(r.dropbox_id as string);
         const put = { httpMetadata: { contentType: "image/jpeg" }, customMetadata: { version: thumbVersion(r.content_hash, r.rev) } };
         const wrote = Date.now();
-        await this.env.BUCKET.put(lgKey, lg.jpeg, put);
-        await this.env.BUCKET.put(smKey, sm.jpeg, put);
+        await Promise.all([this.env.BUCKET.put(lgKey, lg.jpeg, put), this.env.BUCKET.put(smKey, sm.jpeg, put)]);
         this.tally("thumb", { puts: 2, r2Ms: Date.now() - wrote, photos: 1 });
         await this.thumbOutcome(r, "done", null);
       } else {
@@ -648,7 +649,7 @@ export class Library extends DurableObject<Env> {
         const unsupported = [lg, sm].some((x) => "error" in x && x.unsupported);
         await this.thumbOutcome(r, unsupported ? "unsupported" : "failed", bad.error);
       }
-    }
+    }));
   }
 
   // Records the result for a photo, if its content is still the content that was fetched. Anything but `done`
