@@ -29,21 +29,31 @@ type fakeWorker struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	photos   map[int64]*fPhoto
-	faces    map[int64]*fFace
-	people   map[int64]bool
-	thumbs   map[string][]byte // "<dropbox id>/<size>" -> version tag "|" bytes
-	thumbVer map[string]string
-	crops    map[int64][]byte
-	calls    []fCall
-	rev      int64
-	nextFace int64
-	conns    []*websocket.Conn
-	accepts  int
-	noSocket bool // /runner/ws answers 404
-	rpcHTTP  int  // calls that came by POST /runner/rpc
-	rpcWS    int
+	mu                   sync.Mutex
+	photos               map[int64]*fPhoto
+	faces                map[int64]*fFace
+	people               map[int64]bool
+	named                map[int64]bool
+	hidden               map[int64]bool
+	different            [][2]int64 // decisions in the order they were made, low id first
+	noMerge              bool       // automatic merging is switched off
+	hasPeople            bool       // the Worker answers PullPeople
+	simGen               int64      // the live generation
+	simLive              []map[string]any
+	simStage             map[int64][]map[string]any
+	simCalls             int
+	merges               []map[string]any  // applied automatic merges
+	thumbs               map[string][]byte // "<dropbox id>/<size>" -> version tag "|" bytes
+	thumbVer             map[string]string
+	crops                map[int64][]byte
+	calls                []fCall
+	rev                  int64
+	nextFace, nextPerson int64
+	conns                []*websocket.Conn
+	accepts              int
+	noSocket             bool // /runner/ws answers 404
+	rpcHTTP              int  // calls that came by POST /runner/rpc
+	rpcWS                int
 
 	reassignSeq, reassignDone, reassignClaimed, reassignTries int
 	reassignAfter                                             int64
@@ -73,6 +83,7 @@ type fPhoto struct {
 }
 
 type fFace struct {
+	model             string
 	id, photo, person int64
 	by                string
 	rejected          map[int64]bool
@@ -90,7 +101,7 @@ type fCall struct {
 const fakeToken = "test-token"
 
 func newFake(t *testing.T) *fakeWorker {
-	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, thumbs: map[string][]byte{},
+	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, named: map[int64]bool{}, hidden: map[int64]bool{}, simStage: map[int64][]map[string]any{}, thumbs: map[string][]byte{},
 		thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/runner/rpc", f.auth(f.handleRPC))
@@ -151,7 +162,7 @@ func (f *fakeWorker) addFace(photo, person int64, by string, vec []float32) *fFa
 	defer f.mu.Unlock()
 	f.nextFace++
 	f.rev++
-	fc := &fFace{id: f.nextFace, photo: photo, person: person, by: by, vec: vec, rev: f.rev, rejected: map[int64]bool{}, score: 0.9}
+	fc := &fFace{id: f.nextFace, photo: photo, person: person, by: by, vec: vec, rev: f.rev, rejected: map[int64]bool{}, score: 0.9, model: "buffalo_l@test"}
 	f.faces[fc.id] = fc
 	if person != 0 {
 		f.people[person] = true
@@ -160,6 +171,13 @@ func (f *fakeWorker) addFace(photo, person int64, by string, vec []float32) *fFa
 }
 
 func (f *fakeWorker) addPerson(id int64) { f.mu.Lock(); f.people[id] = true; f.mu.Unlock() }
+
+// addNamed is a person with a name.
+func (f *fakeWorker) addNamed(id int64) {
+	f.mu.Lock()
+	f.people[id], f.named[id] = true, true
+	f.mu.Unlock()
+}
 
 func testJPEG(w, h int) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -470,11 +488,30 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 		res, errv = f.pull(a)
 	case "Assign":
 		res = f.assign(a)
+		if m, ok := res.(map[string]any); ok && m["error"] != nil {
+			errv, res = m, nil
+		}
 	case "Clusters":
 		res = f.clusters(a)
 	case "Report":
 		f.report = a
-		res = map[string]any{}
+		res = f.hints()
+	case "Release":
+		res, errv = f.releaseOrExtend(a, false)
+	case "Extend":
+		res, errv = f.releaseOrExtend(a, true)
+	case "SimilarityReplace":
+		res, errv = f.similarityReplace(a)
+	case "PullPeople":
+		if !f.hasPeople {
+			errv = fail("invalid", "unknown method PullPeople")
+		} else {
+			res = f.pullPeople(a)
+		}
+	case "PullDifferent":
+		res = f.pullDifferent(a)
+	case "ProposeMerges":
+		res = f.proposeMerges(a)
 	default:
 		errv = fail("invalid", "unknown method "+method)
 	}
@@ -556,7 +593,204 @@ func (f *fakeWorker) claim(a map[string]any) map[string]any {
 			items = append(items, it)
 		}
 	}
-	return map[string]any{"items": items, "next_at": next}
+	h := f.hints()
+	return map[string]any{"items": items, "next_at": next, "reassign_ready": h["reassign_ready"], "auto_merge": h["auto_merge"]}
+}
+
+func (f *fakeWorker) hints() map[string]any {
+	ready := f.reassignSeq > f.reassignDone && f.reassignAfter <= f.now()
+	return map[string]any{"reassign_ready": ready, "auto_merge": !f.noMerge}
+}
+
+// releaseOrExtend is Release and Extend: stale claims are listed, the rest applied.
+func (f *fakeWorker) releaseOrExtend(a map[string]any, extend bool) (any, map[string]any) {
+	raw, _ := a["items"].([]any)
+	if len(raw) == 0 || len(raw) > 100 {
+		return nil, fail("invalid", "items: expected 1 to 100 claims")
+	}
+	lease := num(a, "lease_s") * 1000
+	if lease == 0 {
+		lease = 600_000
+	}
+	t := f.now()
+	extended, stale := []map[string]any{}, []map[string]any{}
+	released := 0
+	for i, r := range raw {
+		c := r.(map[string]any)
+		kind, _ := c["kind"].(string)
+		if kind == "reassign" {
+			if int(num(c, "attempt")) != f.reassignTries || f.reassignClaimed <= f.reassignDone {
+				stale = append(stale, map[string]any{"index": i, "message": "reassign claimed again"})
+				continue
+			}
+			if extend {
+				f.reassignAfter = max(f.reassignAfter, t+lease)
+				extended = append(extended, map[string]any{"index": i, "lease_until": f.reassignAfter})
+			} else {
+				f.reassignTries--
+				f.reassignAfter = 0
+				released++
+			}
+			continue
+		}
+		p, e := f.current(kind, c)
+		if e != nil {
+			stale = append(stale, map[string]any{"index": i, "message": e["error"].(map[string]any)["message"]})
+			continue
+		}
+		if extend {
+			p.after[kind] = max(p.after[kind], t+lease)
+			extended = append(extended, map[string]any{"index": i, "lease_until": p.after[kind]})
+		} else {
+			p.tries[kind]--
+			p.after[kind] = 0
+			released++
+		}
+	}
+	if extend {
+		return map[string]any{"extended": extended, "stale": stale}, nil
+	}
+	return map[string]any{"released": released, "stale": stale}, nil
+}
+
+func (f *fakeWorker) similarityReplace(a map[string]any) (any, map[string]any) {
+	gen := num(a, "generation")
+	if gen <= 0 {
+		return nil, fail("invalid", "generation")
+	}
+	if gen == f.simGen {
+		return nil, fail("conflict", "that generation is live")
+	}
+	pairs, _ := a["pairs"].([]any)
+	if len(pairs) > 500 {
+		return nil, fail("invalid", "pairs: at most 500")
+	}
+	f.simCalls++
+	stored := 0
+	for _, raw := range pairs {
+		p := raw.(map[string]any)
+		sc, _ := p["score"].(float64)
+		fa, _ := p["faces_a"].([]any)
+		fb, _ := p["faces_b"].([]any)
+		if sc < 0 || sc > 1 || len(fa) > 8 || len(fb) > 8 {
+			return nil, fail("invalid", "pair out of range")
+		}
+		if num(p, "person_a") == num(p, "person_b") || !f.people[num(p, "person_a")] || !f.people[num(p, "person_b")] {
+			continue
+		}
+		f.simStage[gen] = append(f.simStage[gen], p)
+		stored++
+	}
+	final, _ := a["final"].(bool)
+	if final {
+		f.simGen, f.simLive = gen, f.simStage[gen]
+		f.simStage = map[int64][]map[string]any{}
+	}
+	return map[string]any{"stored": stored, "skipped": len(pairs) - stored, "live": final}, nil
+}
+
+func (f *fakeWorker) pullDifferent(a map[string]any) map[string]any {
+	since, _ := a["since"].(string)
+	from, _ := strconv.Atoi(since)
+	limit := int(num(a, "limit"))
+	out := []map[string]any{}
+	for i := from; i < len(f.different) && len(out) < limit; i++ {
+		out = append(out, map[string]any{"person_a": f.different[i][0], "person_b": f.different[i][1]})
+	}
+	next := from + len(out)
+	return map[string]any{"pairs": out, "next": strconv.Itoa(next), "more": next < len(f.different)}
+}
+
+func (f *fakeWorker) pullPeople(a map[string]any) map[string]any {
+	ids := []int64{}
+	for id := range f.people {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := []map[string]any{}
+	for _, id := range ids {
+		out = append(out, map[string]any{"id": id, "named": f.named[id], "hidden": f.hidden[id]})
+	}
+	return map[string]any{"people": out, "next": "1", "more": false}
+}
+
+func (f *fakeWorker) isDifferent(a, b int64) bool {
+	if a > b {
+		a, b = b, a
+	}
+	for _, d := range f.different {
+		if d == [2]int64{a, b} {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeWorker) faceCount(p int64) int {
+	n := 0
+	for _, fc := range f.faces {
+		if !fc.gone && fc.person == p {
+			n++
+		}
+	}
+	return n
+}
+
+// proposeMerges applies cloud/src/worker/merging.ts's rules.
+func (f *fakeWorker) proposeMerges(a map[string]any) map[string]any {
+	list, _ := a["merges"].([]any)
+	applied, refused := []map[string]any{}, []map[string]any{}
+	for i, raw := range list {
+		m := raw.(map[string]any)
+		x, y := num(m, "person_a"), num(m, "person_b")
+		reason := ""
+		var from, into int64
+		switch {
+		case f.noMerge:
+			reason = "disabled"
+		case x == y:
+			reason = "same"
+		case !f.people[x] || !f.people[y]:
+			reason = "no_such_person"
+		case f.hidden[x] || f.hidden[y]:
+			reason = "hidden"
+		case f.named[x] && f.named[y]:
+			reason = "both_named"
+		case f.isDifferent(x, y):
+			reason = "different"
+		default:
+			for _, fc := range f.faces {
+				if !fc.gone && (fc.rejected[x] && fc.person == y || fc.rejected[y] && fc.person == x) {
+					reason = "rejected"
+				}
+			}
+		}
+		if reason == "" {
+			switch {
+			case f.named[x]:
+				from, into = y, x
+			case f.named[y]:
+				from, into = x, y
+			case f.faceCount(x) > f.faceCount(y) || f.faceCount(x) == f.faceCount(y) && x < y:
+				from, into = y, x
+			default:
+				from, into = x, y
+			}
+			n := f.faceCount(from)
+			f.rev++
+			for _, fc := range f.faces {
+				if !fc.gone && fc.person == from {
+					fc.person, fc.rev = into, f.rev
+				}
+			}
+			delete(f.people, from)
+			f.merges = append(f.merges, map[string]any{"from": from, "into": into, "score": m["score"]})
+			applied = append(applied, map[string]any{"from": from, "into": into, "faces": n})
+			continue
+		}
+		refused = append(refused, map[string]any{"index": i, "reason": reason})
+	}
+	return map[string]any{"enabled": !f.noMerge, "applied": applied, "refused": refused}
 }
 
 func (f *fakeWorker) current(kind string, a map[string]any) (*fPhoto, map[string]any) {
@@ -682,7 +916,8 @@ func (f *fakeWorker) storeFaces(a map[string]any) (any, map[string]any) {
 			return nil, fail("invalid", "norm")
 		}
 		f.nextFace++
-		fc := &fFace{id: f.nextFace, photo: p.id, vec: v, rev: f.rev, rejected: map[int64]bool{}, score: m["det_score"].(float64)}
+		model, _ := a["model"].(string)
+		fc := &fFace{id: f.nextFace, photo: p.id, vec: v, rev: f.rev, rejected: map[int64]bool{}, score: m["det_score"].(float64), model: model}
 		f.faces[fc.id] = fc
 		out = append(out, map[string]any{"id": fc.id, "person_id": nil, "assigned_by": nil})
 	}
@@ -724,7 +959,7 @@ func (f *fakeWorker) pull(a map[string]any) (any, map[string]any) {
 		for p := range fc.rejected {
 			rej = append(rej, p)
 		}
-		e := map[string]any{"id": fc.id, "photo_id": fc.photo, "person_id": nilIf0(fc.person), "assigned_by": nilIfEmpty(fc.by), "rejected": rej}
+		e := map[string]any{"id": fc.id, "photo_id": fc.photo, "model": nilIfEmpty(fc.model), "person_id": nilIf0(fc.person), "assigned_by": nilIfEmpty(fc.by), "rejected": rej}
 		if emb {
 			e["embedding"] = b64(fc.vec)
 		}
@@ -754,6 +989,9 @@ func (f *fakeWorker) assign(a map[string]any) map[string]any {
 	for _, raw := range list {
 		m := raw.(map[string]any)
 		id, person := num(m, "face_id"), num(m, "person_id")
+		if sc, ok := m["score"].(float64); !ok || sc < -1 || sc > 1 {
+			return map[string]any{"error": fail("invalid", "score: expected a number from -1 to 1")["error"]}
+		}
 		fc := f.faces[id]
 		reason := ""
 		switch {
@@ -795,7 +1033,8 @@ func (f *fakeWorker) clusters(a map[string]any) map[string]any {
 			skipped = append(skipped, map[string]any{"index": i, "eligible": len(eligible)})
 			continue
 		}
-		person := int64(1000 + len(f.people))
+		f.nextPerson++
+		person := 1000 + f.nextPerson
 		f.people[person] = true
 		f.rev++
 		for _, id := range eligible {

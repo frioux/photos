@@ -2,7 +2,7 @@ package runloop
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"math"
 	"runtime"
 	"sort"
@@ -76,22 +76,60 @@ func (r *Runner) afterBatch(soft, hard context.Context) error {
 	}
 	ids := r.pending
 	r.pending = nil
-	if !r.mir.Reindexing() {
-		if err := r.assignNew(hard, ids); err != nil {
-			return err
+	if len(ids) > 0 && r.mir.Foreign() > 0 {
+		r.pendingReassign = true // faces of two models are in the library: everything is placed again once the old ones are gone
+	}
+	if r.playing.Load() {
+		return nil
+	}
+	if err := r.assignNew(hard, ids); err != nil {
+		return err
+	}
+	r.newSinceSim += len(ids)
+	// Suggestions should appear while a long backfill runs, not only once the queue drains. A pass
+	// compares every unassigned face with every other, so it comes less often as the library grows.
+	last := r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter
+	switch {
+	case r.newSinceCluster > 0 && (last || r.newSinceCluster >= max(r.cfg.ClusterAfter, r.mir.Len()/20)):
+		if err := r.clusterAndCompare(hard, "clustering"); err != nil {
+			return r.yielded(err)
 		}
-		// Suggestions should appear while a long backfill runs, not only once the queue drains. A pass
-		// compares every unassigned face with every other, so it comes less often as the library grows.
-		last := r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter
-		if r.newSinceCluster > 0 && (last || r.newSinceCluster >= max(r.cfg.ClusterAfter, r.mir.Len()/20)) {
-			r.setPhase(hard, "clustering")
-			if err := r.clusterUnassigned(hard); err != nil {
-				return err
-			}
+	case r.newSinceSim > 0 && (last || r.similarityDue()):
+		if err := r.similarityPass(hard, "new faces"); err != nil {
+			return r.yielded(err)
 		}
 	}
 	r.saveMirror(false)
 	return nil
+}
+
+// yielded makes the end of a pass cut short by a game a quiet one.
+func (r *Runner) yielded(err error) error {
+	if errors.Is(err, errGame) {
+		r.log.Info("a pass was stopped for a game")
+		return nil
+	}
+	return err
+}
+
+// clusterAndCompare groups the unassigned faces and then compares people (and, if
+// allowed, merges), as people were just made or changed.
+func (r *Runner) clusterAndCompare(ctx context.Context, phase string) error {
+	r.setPhase(ctx, phase)
+	hctx, stop := r.heavyCtx(ctx)
+	defer stop()
+	if err := r.clusterUnassigned(hctx); err != nil {
+		return causeOf(hctx, err)
+	}
+	return causeOf(hctx, r.similarityPass(hctx, phase))
+}
+
+// causeOf is err, or the cause of the context's end (a game) if that is what ended it.
+func causeOf(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil && errors.Is(context.Cause(ctx), errGame) {
+		return errGame
+	}
+	return err
 }
 
 type proposal struct {
@@ -104,7 +142,7 @@ type proposal struct {
 // must reach the threshold.
 func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
 	assigned, _ := r.mir.Snapshot()
-	idx := cluster.NewIndex(assigned)
+	idx := cluster.NewMatcher(assigned)
 	var props []proposal
 	fresh := 0
 	for _, id := range ids {
@@ -113,7 +151,7 @@ func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
 			continue // gone, or a user decided about it meanwhile
 		}
 		fresh++
-		if p, sim, ok := idx.Assign(f.Vec, assignOptions(f)); ok {
+		if p, sim, ok := idx.Match(f.Vec, f.Person, assignOptions(f)); ok {
 			props = append(props, proposal{f.ID, p, sim})
 			fresh--
 		}
@@ -142,7 +180,8 @@ func (r *Runner) sendAssignments(ctx context.Context, props []proposal) error {
 		props = props[n:]
 		wire := make([]map[string]any, n)
 		for i, p := range chunk {
-			wire[i] = map[string]any{"face_id": p.face, "person_id": p.person, "score": float64(p.score)}
+			// Dot products of unit vectors in float32 can come out a hair over 1; the Worker refuses anything outside -1..1.
+			wire[i] = map[string]any{"face_id": p.face, "person_id": p.person, "score": min(max(float64(p.score), -1), 1)}
 		}
 		var res struct {
 			Applied int `json:"applied"`
@@ -180,7 +219,7 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 	}
 	t0 := time.Now()
 	assigned, movable := r.mir.Snapshot()
-	idx := cluster.NewIndex(assigned)
+	idx := cluster.NewMatcher(assigned)
 	found := make([]*proposal, len(movable))
 	var wg sync.WaitGroup
 	workers := runtime.GOMAXPROCS(0)
@@ -193,7 +232,7 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 					return
 				}
 				f := movable[i]
-				if p, sim, ok := idx.Assign(f.Vec, assignOptions(f)); ok && p != f.Person {
+				if p, sim, ok := idx.Match(f.Vec, f.Person, assignOptions(f)); ok && p != f.Person {
 					found[i] = &proposal{f.ID, p, sim}
 				}
 			}
@@ -209,13 +248,25 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 			props = append(props, *p)
 		}
 	}
-	r.log.Info("reassign", "faces", len(movable), "proposals", len(props), "ms", time.Since(t0).Milliseconds())
+	fromGroups, toAnchored := 0, 0
+	for _, p := range props {
+		if f, ok := r.mir.Get(p.face); ok && f.Person != 0 {
+			fromGroups++
+			if idx.Anchored(p.person) && !idx.Anchored(f.Person) {
+				toAnchored++
+			}
+		}
+	}
+	r.log.Info("reassign", "faces", len(movable), "proposals", len(props), "moves", fromGroups, "from_unplaced_groups_to_placed_people", toAnchored, "ms", time.Since(t0).Milliseconds())
 	if len(props) > 0 {
 		if err := r.sendAssignments(ctx, props); err != nil {
 			return err
 		}
 	}
-	return r.clusterUnassigned(ctx)
+	if err := r.clusterUnassigned(ctx); err != nil {
+		return err
+	}
+	return r.similarityPass(ctx, "reassign")
 }
 
 const (
@@ -277,42 +328,39 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	return nil
 }
 
-// claimReassign asks for the library-wide pass and does it if it is offered. It
-// has its own, long lease, since a pass over a large library takes a while.
-func (r *Runner) claimReassign(soft, hard context.Context) error {
-	var res claimResult
-	err := r.cloud.Call(hard, "Claim", map[string]any{"kinds": []string{"reassign"}, "limit": 1, "lease_s": 3600}, &res)
-	if err != nil {
-		return err
-	}
-	r.reassignDue = time.Time{}
-	if res.NextAt != nil {
-		r.reassignDue = time.UnixMilli(*res.NextAt)
-	}
-	if len(res.Items) == 0 {
-		return nil
-	}
-	it := res.Items[0]
-	r.claimed++
+// reassignItem does the claimed library-wide pass: pull, place faces again, cluster, compare
+// people, then Finish. Its lease is kept up with the others', since a pass over a large library takes a while.
+func (r *Runner) reassignItem(soft, hard, bctx context.Context, h *held) {
+	it := h.it
+	ctx, stop := h.context(bctx)
+	defer stop(nil)
 	t0 := time.Now()
-	ctx, cancel := context.WithDeadline(hard, time.UnixMilli(it.LeaseUntil).Add(-leaseMargin))
-	defer cancel()
-	err = r.reassignAll(ctx)
-	if err == nil {
-		err = r.cloud.Call(ctx, "Finish", map[string]any{"kind": "reassign", "attempt": it.Attempt}, nil)
+	var err error
+	if ctx.Err() != nil {
+		err = context.Cause(ctx)
+	} else if soft.Err() != nil {
+		err = errors.New("shutting down before it was started")
+		stop(errShutdown)
+	} else {
+		err = r.reassignAll(ctx)
+		if err == nil {
+			err = r.cloud.Call(ctx, "Finish", map[string]any{"kind": "reassign", "attempt": it.Attempt}, nil)
+		}
 	}
-	r.reassignDue = time.Now() // corrections made during the pass keep it wanted: ask again
 	switch {
 	case err == nil:
+		h.settle()
 		r.log.Info("reassign pass done", "ms", time.Since(t0).Milliseconds())
-	case cloud.IsCode(err, "conflict"):
+	case cloud.IsCode(err, "conflict") || errors.Is(context.Cause(ctx), errStaleClaim):
+		h.settle()
 		r.log.Info("reassign pass dropped: it was claimed again or is finished", "err", err)
-	case hard.Err() != nil:
-		return nil
+	case bctx.Err() != nil || soft.Err() != nil:
+		r.log.Info("reassign pass given back", "why", err)
+	case ctx.Err() != nil:
+		r.log.Warn("reassign pass: the lease ran out", "err", err)
 	default:
 		r.log.Warn("reassign pass failed", "err", err)
-		r.fail(hard, item{Kind: "reassign", Attempt: it.Attempt}, fmt.Errorf("%w", err), false)
-		r.reassignDue = time.Time{} // it waits out its retry; a wake or next_at brings it back
+		r.fail(hard, it, err, false)
+		h.settle()
 	}
-	return nil
 }

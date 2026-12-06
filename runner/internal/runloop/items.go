@@ -33,8 +33,8 @@ type outcome int
 const (
 	done      outcome = iota
 	failed            // reported with Fail
-	dropped           // stale (conflict) or never started: nothing to report
-	abandoned         // shutdown cut it short: its lease runs out
+	dropped           // stale (conflict): nothing to report
+	abandoned         // shutdown or a game cut it short: it is given back
 )
 
 // permanentError marks a failure that retrying cannot fix (a corrupt file).
@@ -44,32 +44,51 @@ func (e permanentError) Unwrap() error { return e.error }
 
 func permanent(format string, a ...any) error { return permanentError{fmt.Errorf(format, a...)} }
 
-// leaseMargin is what is kept back from a lease when deciding whether an item can still be done.
-const leaseMargin = 3 * time.Second
+// defaultLeaseMargin is what is kept back from a lease when deciding whether an item can still be done.
+const defaultLeaseMargin = 3 * time.Second
 
 // runBatch does the items with at most Workers in flight, and returns when all
-// are settled. Once soft is done, items not yet started are left alone: they come
-// back when their lease runs out (the protocol has no way to give them back).
+// are settled. Meanwhile the leases of what is still open are extended. Once soft
+// is done, or a game starts, items not yet started are not started; whatever was not
+// finished is given back with Release, so that it is claimed again at once and does
+// not cost a try.
 func (r *Runner) runBatch(soft, hard context.Context, items []item) {
 	counts := map[string]int{}
-	for _, it := range items {
+	hs := make([]*held, len(items))
+	for i, it := range items {
 		counts[it.Kind]++
+		hs[i] = newHeld(it, r.cfg.LeaseMargin)
 	}
 	for k, n := range counts {
 		r.counter(k).Store(int64(n))
 	}
 	r.setPhase(hard, "working")
-	jobs := make(chan item)
+	bctx, stopBatch := r.heavyCtx(hard)
+	defer stopBatch()
+	keepCtx, stopKeep := context.WithCancel(hard)
+	var kept sync.WaitGroup
+	kept.Add(1)
+	go func() { defer kept.Done(); r.keepAlive(keepCtx, hs) }()
+
+	// The library-wide pass first: the leases of the rest are extended meanwhile.
+	for _, h := range hs {
+		if h.it.Kind == "reassign" {
+			r.reassignItem(soft, hard, bctx, h)
+			r.counter("reassign").Store(0)
+		}
+	}
+	jobs := make(chan *held)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var newFaces []int64
-	for range min(r.cfg.Workers, len(items)) {
+	for range max(min(r.cfg.Workers, len(items)), 1) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for it := range jobs {
+			for h := range jobs {
+				it := h.it
 				t0 := time.Now()
-				out, ids, err := r.process(soft, hard, it)
+				out, ids, err := r.process(soft, hard, bctx, h)
 				r.counter(it.Kind).Add(-1)
 				if out == done {
 					r.rep.completed(it.Kind, time.Now())
@@ -91,11 +110,16 @@ func (r *Runner) runBatch(soft, hard context.Context, items []item) {
 			}
 		}()
 	}
-	for _, it := range items {
-		jobs <- it
+	for _, h := range hs {
+		if h.it.Kind != "reassign" {
+			jobs <- h
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	stopKeep()
+	kept.Wait()
+	r.release(hs)
 	r.pending = append(r.pending, newFaces...)
 	for k := range counts {
 		r.counter(k).Store(0)
@@ -108,16 +132,21 @@ func (r *Runner) counter(kind string) *atomic.Int64 {
 }
 
 // process does one item and reports a failure. ids are the new faces of a faces item.
-func (r *Runner) process(soft, hard context.Context, it item) (out outcome, ids []int64, err error) {
+// An item that is abandoned (shutdown, a game, a lease that ended before it began) is
+// left open for runBatch to give back.
+func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome, ids []int64, err error) {
+	it := h.it
 	if soft.Err() != nil {
 		return abandoned, nil, errors.New("shutting down before it was started")
 	}
-	deadline := time.UnixMilli(it.LeaseUntil).Add(-leaseMargin)
-	if time.Now().After(deadline) {
-		return dropped, nil, errors.New("its lease ran out before it was started")
+	if bctx.Err() != nil {
+		return abandoned, nil, fmt.Errorf("not started: %w", context.Cause(bctx))
 	}
-	ctx, cancel := context.WithDeadline(hard, deadline)
-	defer cancel()
+	ctx, stop := h.context(bctx)
+	defer stop(nil)
+	if ctx.Err() != nil {
+		return abandoned, nil, fmt.Errorf("its lease ran out before it was started: %w", context.Cause(ctx))
+	}
 	switch it.Kind {
 	case "render":
 		err = r.render(ctx, it)
@@ -128,10 +157,14 @@ func (r *Runner) process(soft, hard context.Context, it item) (out outcome, ids 
 	}
 	switch {
 	case err == nil:
+		h.settle()
 		return done, ids, nil
 	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render":
+		h.settle()
 		return dropped, nil, err // stale: the Worker has moved on
-	case hard.Err() != nil:
+	case errors.Is(context.Cause(ctx), errStaleClaim):
+		return dropped, nil, fmt.Errorf("the claim went stale: %w", err)
+	case bctx.Err() != nil:
 		return abandoned, nil, err
 	case ctx.Err() != nil:
 		return dropped, nil, fmt.Errorf("the lease ran out while working: %w", err)
@@ -139,6 +172,7 @@ func (r *Runner) process(soft, hard context.Context, it item) (out outcome, ids 
 	var perm permanentError
 	isPerm := errors.As(err, &perm) || cloud.IsCode(err, "not_found")
 	r.fail(hard, it, err, isPerm)
+	h.settle()
 	return failed, nil, err
 }
 

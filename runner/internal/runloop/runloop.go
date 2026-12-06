@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/frioux/photos/runner/internal/cloud"
+	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/mirror"
 )
@@ -29,6 +30,10 @@ type Detector interface {
 	Detect(img *image.RGBA) ([]faces.Face, faces.Timings, error)
 }
 
+// DefaultMergeThreshold is the similarity score (see cluster.Similarities) at which an automatic merge is
+// proposed. See the README for how it was chosen.
+const DefaultMergeThreshold = 0.62
+
 // Config is what the loop is told.
 type Config struct {
 	Kinds        []string // render, faces, reassign: the kinds claimed, in this order
@@ -39,8 +44,19 @@ type Config struct {
 	StopAfter    int      // when not 0, stop once this many items were claimed and settled
 	ClusterAfter int      // new unassigned faces that make a clustering pass worthwhile (default 100)
 	ReindexFaces bool     // RequeueFaces for this model at start
-	MaxOriginal  int64    // largest original downloaded (default 256 MiB)
+	// SimilarityAfter is the fewest new faces that make a comparison of people worthwhile in the middle of a
+	// backfill (default 500; a big library waits for a tenth of its size).
+	SimilarityAfter int
+	// MergeThreshold is the score at which two people are proposed for an automatic merge (default 0.62; above 1 never).
+	MergeThreshold float32
+	Similarity     cluster.SimOptions
+	// YieldToGames stops claiming, and gives back what is held, while a Steam game runs (Linux).
+	YieldToGames bool
+	GameProc     string        // where /proc is (default /proc on Linux; tests give their own)
+	GamePoll     time.Duration // how often to look (default 3 s)
+	MaxOriginal  int64         // largest original downloaded (default 256 MiB)
 	Download     time.Duration
+	LeaseMargin  time.Duration // kept back from a lease (default 3 s)
 	MinWait      time.Duration // shortest sleep after an empty Claim (default 1 s)
 	ReportEvery  time.Duration // fewest seconds between Reports that only differ in what is going on (default 30 s)
 	Log          *slog.Logger
@@ -56,11 +72,18 @@ func (c *Config) defaults() {
 	set(&c.LeaseSeconds, 900)
 	set(&c.Workers, 3)
 	set(&c.ClusterAfter, 100)
+	set(&c.SimilarityAfter, 500)
+	if c.MergeThreshold == 0 {
+		c.MergeThreshold = DefaultMergeThreshold
+	}
 	if c.MaxOriginal == 0 {
 		c.MaxOriginal = 256 << 20
 	}
 	if c.Download == 0 {
 		c.Download = 15 * time.Minute
+	}
+	if c.LeaseMargin == 0 {
+		c.LeaseMargin = defaultLeaseMargin
 	}
 	if c.MinWait == 0 {
 		c.MinWait = time.Second
@@ -82,13 +105,35 @@ type Runner struct {
 	cpu chan struct{} // decoding and rendering, which are heavy in memory
 
 	claimed         int
-	pending         []int64   // faces stored and not yet assigned
-	reassignDue     time.Time // when a reassign pass becomes claimable, if one is wanted
+	pending         []int64 // faces stored and not yet assigned
 	newSinceCluster int
+	newSinceSim     int
+	lastSimilarity  time.Time
+	simDuration     time.Duration
+	lastGeneration  int64
 	lastSave        time.Time
+	noPeople        bool // the Worker answered that it has no PullPeople
+	drained         bool // the last Claim of work found nothing waiting for anything
+	pendingReassign bool // faces of two models were held: place everything again once the old ones are gone
 	rep             reporter
 	phase           atomic.Value // string
 	working         sync.Map     // kind -> *atomic.Int64
+
+	hintMu         sync.Mutex
+	reassignOK     bool // the Worker's reassign_ready of the latest Claim or Report
+	autoMerge      bool // its auto_merge
+	readyTries     int  // consecutive times reassign_ready was true and no pass came
+	refused        map[[2]int64]string
+	mergeAmbiguous int
+	merges         struct {
+		proposed, applied int
+		refused           map[string]int
+	}
+
+	playing        atomic.Bool
+	resume         chan struct{} // a game started or ended
+	games          games
+	leasesExtended atomic.Int64
 }
 
 // New makes a Runner. det may be nil when only render is done.
@@ -114,7 +159,7 @@ func New(cfg Config, c *cloud.Client, det Detector) (*Runner, error) {
 	if len(cfg.Kinds) == 0 {
 		return nil, errors.New("no kinds to do")
 	}
-	r := &Runner{cfg: cfg, cloud: c, det: det, log: cfg.Log, cpu: make(chan struct{}, min(2, cfg.Workers))}
+	r := &Runner{cfg: cfg, cloud: c, det: det, log: cfg.Log, cpu: make(chan struct{}, min(2, cfg.Workers)), resume: make(chan struct{}, 1)}
 	r.phase.Store("idle")
 	return r, nil
 }
@@ -140,14 +185,12 @@ func (r *Runner) Run(soft, hard context.Context) error {
 	go func() { defer served.Done(); r.cloud.Serve(serveCtx) }()
 	defer func() { stopServe(); served.Wait() }()
 
+	r.startGames(serveCtx)
 	if r.det != nil {
 		var note string
 		r.mir, note = mirror.Open(filepath.Join(r.cfg.DataDir, "faces-mirror.bin"), r.det.Model())
 		if note != "" {
 			r.log.Warn(note)
-			if !r.cfg.ReindexFaces {
-				r.log.Warn("if the face model changed, run once with -reindex-faces so that the Worker's faces are made again with it")
-			}
 		}
 		r.log.Info("face mirror", "faces", r.mir.Len(), "model", r.det.Model())
 		defer func() {
@@ -163,9 +206,7 @@ func (r *Runner) Run(soft, hard context.Context) error {
 				return fmt.Errorf("-reindex-faces: %w", err)
 			}
 			r.log.Info("requeued faces made by another model", "photos", res.Requeued)
-			if res.Requeued > 0 {
-				r.mir.SetReindexing(true)
-			}
+			r.pendingReassign = r.pendingReassign || res.Requeued > 0
 		}
 	}
 	r.lastSave = time.Now()
@@ -175,11 +216,13 @@ func (r *Runner) Run(soft, hard context.Context) error {
 func (r *Runner) loop(soft, hard context.Context) error {
 	backoff := time.Second
 	synced := false
-	probe := r.has("reassign") // ask for a reassign pass at start, on a wake, and when one falls due
 	for soft.Err() == nil {
 		if r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter {
 			r.log.Info("stopping: the item limit was reached", "items", r.claimed)
 			return nil
+		}
+		if r.pauseForGame(soft) {
+			continue
 		}
 		if r.mir != nil && !synced {
 			if err := r.syncMirror(hard); err != nil {
@@ -189,48 +232,43 @@ func (r *Runner) loop(soft, hard context.Context) error {
 				continue
 			}
 			synced = true
+			r.warnForeign()
+			r.logPeople()
 		}
-		// A wake that came while busy is answered by this round's Claims.
+		// A wake that came while busy is answered by this round's Claim.
 		select {
 		case <-r.cloud.Wake():
-			probe = r.has("reassign")
 		default:
 		}
-		if !r.reassignDue.IsZero() && !time.Now().Before(r.reassignDue) {
-			probe = true
-		}
-		if probe && !r.mir.Reindexing() {
-			probe = false
-			if err := r.claimReassign(soft, hard); err != nil {
-				if !r.retryAfter(soft, &backoff, "claiming a reassign pass", err) {
-					return nil
-				}
-				probe = true
-				continue
-			}
-		}
-		var work []string
+		// reassign comes first, so that the pass is not starved by a long queue. Including it in every
+		// Claim is what makes next_at say when its quiet period ends, and costs no call of its own.
+		var kinds []string
 		for _, k := range r.cfg.Kinds {
-			if k != "reassign" {
-				work = append(work, k)
+			if k == "reassign" {
+				kinds = append([]string{k}, kinds...)
+			} else {
+				kinds = append(kinds, k)
 			}
+		}
+		limit := r.cfg.Batch
+		if r.cfg.StopAfter > 0 {
+			limit = min(limit, r.cfg.StopAfter-r.claimed)
 		}
 		var res claimResult
-		if len(work) > 0 {
-			limit := r.cfg.Batch
-			if r.cfg.StopAfter > 0 {
-				limit = min(limit, r.cfg.StopAfter-r.claimed)
+		args := map[string]any{"kinds": kinds, "limit": limit, "lease_s": r.cfg.LeaseSeconds}
+		if err := r.cloud.Call(hard, "Claim", args, &res); err != nil {
+			if !r.retryAfter(soft, &backoff, "claiming", err) {
+				return nil
 			}
-			args := map[string]any{"kinds": work, "limit": limit, "lease_s": r.cfg.LeaseSeconds}
-			if err := r.cloud.Call(hard, "Claim", args, &res); err != nil {
-				if !r.retryAfter(soft, &backoff, "claiming", err) {
-					return nil
-				}
-				continue
-			}
+			continue
 		}
 		backoff = time.Second
+		r.setHints(res.ReassignReady, res.AutoMerge)
 		if len(res.Items) > 0 {
+			r.drained = false
+			r.hintMu.Lock()
+			r.readyTries = 0
+			r.hintMu.Unlock()
 			r.claimed += len(res.Items)
 			r.runBatch(soft, hard, res.Items)
 			if err := r.afterBatch(soft, hard); err != nil {
@@ -239,9 +277,13 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			}
 			continue
 		}
+		r.drained = res.NextAt == nil
 		if err := r.idle(soft, hard, res.NextAt); err != nil {
 			r.log.Warn("while idle", "err", err)
 			synced = false
+		}
+		if r.reassignReady() {
+			continue // the Worker says a pass can be had now (a Report said so while idle)
 		}
 		r.waitFor(soft, res.NextAt)
 	}
@@ -249,8 +291,39 @@ func (r *Runner) loop(soft, hard context.Context) error {
 }
 
 type claimResult struct {
-	Items  []item `json:"items"`
-	NextAt *int64 `json:"next_at"`
+	Items         []item `json:"items"`
+	NextAt        *int64 `json:"next_at"`
+	ReassignReady bool   `json:"reassign_ready"`
+	AutoMerge     bool   `json:"auto_merge"`
+}
+
+func (r *Runner) setHints(ready, autoMerge bool) {
+	r.hintMu.Lock()
+	defer r.hintMu.Unlock()
+	r.reassignOK, r.autoMerge = ready, autoMerge
+}
+
+// reassignReady reports whether the Worker said (on a Report, since the Claim that came
+// back empty said otherwise) that a reassign pass can be claimed now. It gives up after
+// two tries in a row, so that a Worker that keeps saying so cannot make the loop spin.
+func (r *Runner) reassignReady() bool {
+	r.hintMu.Lock()
+	defer r.hintMu.Unlock()
+	if !r.has("reassign") || !r.reassignOK {
+		r.readyTries = 0
+		return false
+	}
+	r.readyTries++
+	return r.readyTries <= 2
+}
+
+// warnForeign says what a runner started with another model sees: the Worker's faces are
+// of the old model, none can be compared, and nothing happens until they are made again.
+func (r *Runner) warnForeign() {
+	if r.mir == nil || r.mir.Foreign() == 0 || r.cfg.ReindexFaces {
+		return
+	}
+	r.log.Warn("the Worker holds faces made by another face model; they are not compared with this model's. Run once with -reindex-faces to have them made again", "other", r.mir.Foreign(), "model", r.mir.Model())
 }
 
 // retryAfter sleeps out a failure, doubling the wait up to a minute; false means stop.
@@ -281,12 +354,6 @@ func (r *Runner) waitFor(soft context.Context, nextAt *int64) {
 		t = time.NewTimer(max(time.Until(time.UnixMilli(*nextAt)), r.cfg.MinWait))
 		timer = t.C
 	}
-	var dueTimer <-chan time.Time
-	if !r.reassignDue.IsZero() {
-		dt := time.NewTimer(max(time.Until(r.reassignDue), r.cfg.MinWait))
-		defer dt.Stop()
-		dueTimer = dt.C
-	}
 	var repTimer <-chan time.Time
 	if d, ok := r.rep.due(); ok {
 		rt := time.NewTimer(max(d, 0))
@@ -304,7 +371,7 @@ func (r *Runner) waitFor(soft context.Context, nextAt *int64) {
 			return
 		case <-timer:
 			return
-		case <-dueTimer:
+		case <-r.resume:
 			return
 		case <-repTimer:
 			r.sendReport(soft)
@@ -317,24 +384,22 @@ func (r *Runner) waitFor(soft context.Context, nextAt *int64) {
 // and the library-wide passes that wait for it.
 func (r *Runner) idle(soft, hard context.Context, nextAt *int64) error {
 	r.sendReport(hard)
-	if r.mir == nil || !r.has("faces") {
+	if r.mir == nil || !r.has("faces") || r.playing.Load() {
 		return nil
 	}
-	if r.mir.Reindexing() {
-		if nextAt != nil {
-			return nil // the queue has not drained
-		}
-		r.log.Info("the faces queue has drained after -reindex-faces: assigning everything again")
-		r.mir.SetReindexing(false)
-		return r.reassignAll(hard)
+	if r.pendingReassign && (r.mir.Foreign() == 0 || r.drained) {
+		r.log.Info("the faces made by the other model are replaced: assigning everything again")
+		r.pendingReassign = false
+		hctx, stop := r.heavyCtx(hard)
+		defer stop()
+		return r.yielded(causeOf(hctx, r.reassignAll(hctx)))
 	}
 	if r.newSinceCluster > 0 && (r.newSinceCluster >= r.cfg.ClusterAfter || nextAt == nil) {
-		r.setPhase(hard, "clustering")
 		defer r.setPhase(hard, "idle")
 		if err := r.syncMirror(hard); err != nil {
 			return err
 		}
-		return r.clusterUnassigned(hard)
+		return r.yielded(r.clusterAndCompare(hard, "clustering"))
 	}
 	r.saveMirror(false)
 	return nil
@@ -355,6 +420,25 @@ func (r *Runner) saveMirror(force bool) {
 	r.lastSave = time.Now()
 }
 
+// syncPeople is PullPeople (who is named, who is hidden), if the Worker has it: RUNNER.md does not yet, and
+// then the runner makes do with the faces a user placed.
+func (r *Runner) syncPeople(ctx context.Context) error {
+	if r.noPeople {
+		return nil
+	}
+	err := r.mir.SyncPeople(ctx, func(ctx context.Context, since string, limit int) (mirror.PeoplePage, error) {
+		var p mirror.PeoplePage
+		err := r.cloud.Call(ctx, "PullPeople", map[string]any{"since": since, "limit": limit}, &p)
+		return p, err
+	})
+	if cloud.IsCode(err, "invalid") {
+		r.noPeople = true
+		r.log.Warn("the Worker has no PullPeople: names and hidden people are unknown, so a person counts as placed only if a user placed a face in them (see the README)", "err", err)
+		return nil
+	}
+	return err
+}
+
 // syncMirror is PullFaces from the watermark until there is no more.
 func (r *Runner) syncMirror(ctx context.Context) error {
 	before := r.mir.Len()
@@ -367,8 +451,25 @@ func (r *Runner) syncMirror(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := r.syncPeople(ctx); err != nil {
+		return err
+	}
 	if n := r.mir.Len(); n != before || time.Since(t0) > 2*time.Second {
 		r.log.Info("face mirror synced", "faces", n, "was", before, "ms", time.Since(t0).Milliseconds())
 	}
 	return nil
+}
+
+// logPeople says what the mirror holds, once at start: how many people, and how many of them have a face a
+// user placed (the anchors, see cluster.Assigned).
+func (r *Runner) logPeople() {
+	assigned, movable := r.mir.Snapshot()
+	people, anchored := peopleOf(assigned)
+	user := 0
+	for _, a := range assigned {
+		if a.Anchor {
+			user++
+		}
+	}
+	r.log.Info("people held", "people", len(people), "with_a_user_placed_face", len(anchored), "faces_of_those", user, "movable_faces", len(movable), "models_other", r.mir.Foreign())
 }

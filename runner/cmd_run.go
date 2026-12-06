@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/frioux/photos/runner/internal/cloud"
@@ -16,13 +17,39 @@ import (
 	"github.com/frioux/photos/runner/internal/runloop"
 )
 
-// detector adapts a face engine to the run loop.
-type detector struct{ e *faces.Engine }
+// detector adapts a face engine to the run loop. The engine is loaded when first used and can be
+// unloaded (with -yield-to-games, so that a game has the GPU) and loaded again when work resumes.
+type detector struct {
+	model string
+	load  func() (*faces.Engine, error)
 
-func (d detector) Model() string { return d.e.Model + "@" + d.e.Version }
+	mu sync.Mutex
+	e  *faces.Engine
+}
 
-func (d detector) Detect(img *image.RGBA) ([]faces.Face, faces.Timings, error) {
+func (d *detector) Model() string { return d.model }
+
+func (d *detector) Detect(img *image.RGBA) ([]faces.Face, faces.Timings, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.e == nil {
+		e, err := d.load()
+		if err != nil {
+			return nil, faces.Timings{}, err
+		}
+		d.e = e
+	}
 	return d.e.Detect(img)
+}
+
+// Unload lets go of the models (and the GPU memory); the next Detect loads them again.
+func (d *detector) Unload() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.e != nil {
+		d.e.Close()
+		d.e = nil
+	}
 }
 
 func cmdRun(ctx context.Context, args []string) error {
@@ -36,6 +63,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	workers := fs.Int("workers", 3, "items in flight at once (detection itself is one at a time)")
 	stopAfter := fs.Int("stop-after", 0, "stop once this many items have been claimed and settled (0: never)")
 	clusterAfter := fs.Int("cluster-after", 100, "new unassigned faces that start a clustering pass when idle")
+	similarityAfter := fs.Int("similarity-after", 500, "new faces that make comparing people worthwhile in the middle of a long backfill (a big library waits for a tenth of its size)")
+	mergeAt := fs.Float64("merge-threshold", float64(runloop.DefaultMergeThreshold), "similarity score (0..1) at which two people are proposed for an automatic merge; above 1 never merges")
+	yield := fs.Bool("yield-to-games", false, "claim nothing and give back what is held while a Steam game runs (Linux), like podpipes")
 	reindex := fs.Bool("reindex-faces", false, "ask the Worker to redo the faces made by any other model (RequeueFaces), once, at start")
 	maxMB := fs.Int("max-original-mb", 256, "largest original to download, in MiB")
 	grace := fs.Duration("grace", time.Minute, "after SIGINT or SIGTERM, how long items in flight may finish")
@@ -63,6 +93,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	cfg := runloop.Config{
 		Kinds: splitList(*kinds), Batch: *batch, LeaseSeconds: *lease, Workers: *workers, DataDir: c.dataDir,
 		StopAfter: *stopAfter, ClusterAfter: *clusterAfter, ReindexFaces: *reindex,
+		SimilarityAfter: *similarityAfter, MergeThreshold: float32(*mergeAt), YieldToGames: *yield,
 		MaxOriginal: int64(*maxMB) << 20, Log: log,
 	}
 	var det runloop.Detector
@@ -75,9 +106,14 @@ func cmdRun(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			defer eng.Close()
 			log.Info("face model loaded", "model", eng.Model, "recognition", eng.Provider, "detection", eng.DetProv)
-			det = detector{eng}
+			d := &detector{model: eng.Model + "@" + eng.Version, e: eng}
+			d.load = func() (*faces.Engine, error) {
+				log.Info("loading the face model again")
+				return faces.Load(c.store(), *faceModel, faces.Options{})
+			}
+			defer d.Unload()
+			det = d
 			break
 		}
 	}

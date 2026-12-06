@@ -1,7 +1,10 @@
 // Package mirror keeps every face's embedding in memory, in step with the
 // Worker's through PullFaces, and in a local cache file so that a restart pulls
-// only what changed. The cache is disposable: if it is missing, damaged or made
-// for another face model, the mirror starts empty and pulls everything.
+// only what changed. Every face carries the model that made it, and only faces
+// of the mirror's own model are ever handed out for matching: embeddings of
+// different models are never compared. The mirror also keeps the "different
+// people" decisions (PullDifferent) beside the faces. The cache is disposable: if
+// it is missing or damaged, the mirror starts empty and pulls everything.
 package mirror
 
 import (
@@ -27,6 +30,8 @@ const Dim = 512
 // Face is what the runner knows of one face.
 type Face struct {
 	ID, Photo int64
+	// Model is the face model (name@version) that made the embedding; "" is not known.
+	Model string
 	// Person is 0 when the face has none (people ids start at 1).
 	Person int64
 	// By is "auto", "user" or "": a user's decision is never overridden. A face
@@ -47,6 +52,7 @@ type Entry struct {
 	ID        int64   `json:"id"`
 	Gone      bool    `json:"gone"`
 	Photo     int64   `json:"photo_id"`
+	Model     *string `json:"model"`
 	Person    *int64  `json:"person_id"`
 	By        *string `json:"assigned_by"`
 	Rejected  []int64 `json:"rejected"`
@@ -63,6 +69,38 @@ type Page struct {
 // PullFunc is PullFaces.
 type PullFunc func(ctx context.Context, since string, limit int, embeddings bool) (Page, error)
 
+// DifferentPage is a PullDifferent result.
+type DifferentPage struct {
+	Pairs []struct {
+		A int64 `json:"person_a"`
+		B int64 `json:"person_b"`
+	} `json:"pairs"`
+	Next string `json:"next"`
+	More bool   `json:"more"`
+}
+
+// PeoplePage is a PullPeople result. The Worker's RUNNER.md does not have this call yet: the shape is the
+// one the runner asks for (see its README, "Protocol gaps").
+type PeoplePage struct {
+	People []struct {
+		ID     int64 `json:"id"`
+		Named  bool  `json:"named"`
+		Hidden bool  `json:"hidden"`
+		Gone   bool  `json:"gone"`
+	} `json:"people"`
+	Next string `json:"next"`
+	More bool   `json:"more"`
+}
+
+// PullPeopleFunc is PullPeople.
+type PullPeopleFunc func(ctx context.Context, since string, limit int) (PeoplePage, error)
+
+// PersonInfo is what the Worker says about a person, apart from their faces.
+type PersonInfo struct{ Named, Hidden bool }
+
+// PullDifferentFunc is PullDifferent.
+type PullDifferentFunc func(ctx context.Context, since string, limit int) (DifferentPage, error)
+
 // Mirror is the in-memory index. It is safe for concurrent use.
 type Mirror struct {
 	path  string
@@ -71,17 +109,22 @@ type Mirror struct {
 	mu         sync.Mutex
 	faces      map[int64]*Face
 	watermark  string
-	reindexing bool
+	different  map[[2]int64]bool // people a user said are not the same, low id first
+	diffMark   string
+	people     map[int64]PersonInfo
+	peopleMark string
 	dirty      bool
 	loaded     bool // the first Sync after Open still pulls vectors for what changed while away
 	assigned   []cluster.Assigned
 	assignedOK bool
 }
 
-// Open loads the cache at path if it was written for model; otherwise the mirror
-// is empty. The returned note says why a cache was not used, or "".
+// Open loads the cache at path. model is the face model the runner uses: only
+// faces made by it are handed out for matching (the cache may hold the faces of
+// others while a model change drains). The returned note says why a cache was not
+// used, or "".
 func Open(path, model string) (m *Mirror, note string) {
-	m = &Mirror{path: path, model: model, faces: map[int64]*Face{}}
+	m = &Mirror{path: path, model: model, faces: map[int64]*Face{}, different: map[[2]int64]bool{}, people: map[int64]PersonInfo{}}
 	f, err := os.Open(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -90,14 +133,12 @@ func Open(path, model string) (m *Mirror, note string) {
 		return m, note
 	}
 	defer f.Close()
-	gotModel, watermark, reindexing, faces, err := read(bufio.NewReaderSize(f, 1<<20))
-	switch {
-	case err != nil:
+	c, err := read(bufio.NewReaderSize(f, 1<<20))
+	if err != nil {
 		return m, "face cache damaged, rebuilding: " + err.Error()
-	case gotModel != model:
-		return m, fmt.Sprintf("face cache was made by %q, not %q: rebuilding", gotModel, model)
 	}
-	m.faces, m.watermark, m.reindexing, m.loaded = faces, watermark, reindexing, true
+	m.faces, m.watermark, m.different, m.diffMark, m.loaded = c.faces, c.watermark, c.different, c.diffMark, true
+	m.people, m.peopleMark = c.people, c.peopleMark
 	return m, ""
 }
 
@@ -115,21 +156,22 @@ func (m *Mirror) Watermark() string {
 	return m.watermark
 }
 
-// Reindexing says that faces of another model may still be held: the model was
-// changed deliberately and the queue is not yet drained.
-func (m *Mirror) Reindexing() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.reindexing
-}
+// Model is the face model whose faces are handed out.
+func (m *Mirror) Model() string { return m.model }
 
-// SetReindexing records it.
-func (m *Mirror) SetReindexing(v bool) {
+// Foreign is the number of faces held that another model (or none) made. They are
+// kept, since the Worker still has them, but never compared: they go away as the
+// photos are done again.
+func (m *Mirror) Foreign() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.reindexing != v {
-		m.reindexing, m.dirty = v, true
+	n := 0
+	for _, f := range m.faces {
+		if f.Model != m.model {
+			n++
+		}
 	}
+	return n
 }
 
 // Get returns a copy of the face's record (the vector is shared, never written).
@@ -143,11 +185,25 @@ func (m *Mirror) Get(id int64) (Face, bool) {
 	return *f, true
 }
 
-// Put adds or replaces a face the runner has just stored.
+// Put adds or replaces a face the runner has just stored (made by the mirror's model).
 func (m *Mirror) Put(f Face) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	f.Model = m.model
 	m.faces[f.ID] = &f
+	m.touch()
+}
+
+// MergePerson records a merge the Worker applied: the faces of from are now in
+// into (who decided about each stays as it was).
+func (m *Mirror) MergePerson(from, into int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.faces {
+		if f.Person == from {
+			f.Person = into
+		}
+	}
 	m.touch()
 }
 
@@ -155,7 +211,7 @@ func (m *Mirror) Put(f Face) {
 func (m *Mirror) SetAuto(faceID, person int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if f, ok := m.faces[faceID]; ok && !f.Decided() {
+	if f, ok := m.faces[faceID]; ok && !f.Decided() && f.Model == m.model {
 		f.Person, f.By = person, "auto"
 		m.touch()
 	}
@@ -163,18 +219,31 @@ func (m *Mirror) SetAuto(faceID, person int64) {
 
 func (m *Mirror) touch() { m.dirty, m.assignedOK = true, false }
 
-// Snapshot returns the assigned faces (those with a person, auto or user) as the
-// neighbour corpus, and every face that is not decided by a user (unassigned or
-// auto-assigned), in id order. The slices are copies of references; the vectors
-// are shared and never written.
+// Snapshot returns the assigned faces of the mirror's model (those with a person,
+// auto or user) as the neighbour corpus, each marked as an anchor or not (see
+// cluster.Assigned), and every such face that is not decided by a user
+// (unassigned or auto-assigned), in id order. The slices are copies of
+// references; the vectors are shared and never written. Faces of other models
+// are in neither.
 func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.assignedOK {
+		anchored := map[int64]bool{}
+		for _, f := range m.faces {
+			if f.Person != 0 && f.Decided() && f.Model == m.model {
+				anchored[f.Person] = true
+			}
+		}
+		for id, p := range m.people {
+			if p.Named {
+				anchored[id] = true
+			}
+		}
 		m.assigned = m.assigned[:0]
 		for _, f := range m.faces {
-			if f.Person != 0 {
-				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person})
+			if f.Person != 0 && f.Model == m.model {
+				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person]})
 			}
 		}
 		sort.Slice(m.assigned, func(i, j int) bool { return m.assigned[i].ID < m.assigned[j].ID })
@@ -182,7 +251,7 @@ func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 	}
 	assigned = append([]cluster.Assigned(nil), m.assigned...)
 	for _, f := range m.faces {
-		if !f.Decided() {
+		if !f.Decided() && f.Model == m.model {
 			movable = append(movable, *f)
 		}
 	}
@@ -190,18 +259,92 @@ func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 	return assigned, movable
 }
 
-// Unassigned returns the faces nobody has placed, in id order.
+// Unassigned returns the faces of the mirror's model that nobody has placed, in id order.
 func (m *Mirror) Unassigned() []Face {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Face
 	for _, f := range m.faces {
-		if f.Unassigned() {
+		if f.Unassigned() && f.Model == m.model {
 			out = append(out, *f)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// Hidden says whether the Worker said the person is hidden (false when it has not said).
+func (m *Mirror) Hidden(person int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.people[person].Hidden
+}
+
+// SyncPeople pulls who is named and who is hidden. The error is the call's: a Worker that does not
+// have PullPeople answers invalid, and the caller falls back to what faces say.
+func (m *Mirror) SyncPeople(ctx context.Context, pull PullPeopleFunc) error {
+	m.mu.Lock()
+	since := m.peopleMark
+	m.mu.Unlock()
+	for {
+		page, err := pull(ctx, since, 1000)
+		if err != nil {
+			return err
+		}
+		m.mu.Lock()
+		for _, p := range page.People {
+			if p.Gone {
+				delete(m.people, p.ID)
+			} else {
+				m.people[p.ID] = PersonInfo{Named: p.Named, Hidden: p.Hidden}
+			}
+		}
+		m.peopleMark, m.dirty = page.Next, true
+		m.touch()
+		m.mu.Unlock()
+		since = page.Next
+		if !page.More {
+			return nil
+		}
+	}
+}
+
+// IsDifferent says whether a user decided that two people are not the same.
+func (m *Mirror) IsDifferent(a, b int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.different[pairKey(a, b)]
+}
+
+func pairKey(a, b int64) [2]int64 {
+	if a > b {
+		a, b = b, a
+	}
+	return [2]int64{a, b}
+}
+
+// SyncDifferent pulls the "different people" decisions after the watermark. Entries
+// naming people who no longer exist are harmless: nothing is ever scored for them.
+func (m *Mirror) SyncDifferent(ctx context.Context, pull PullDifferentFunc) error {
+	m.mu.Lock()
+	since := m.diffMark
+	m.mu.Unlock()
+	for {
+		page, err := pull(ctx, since, 1000)
+		if err != nil {
+			return err
+		}
+		m.mu.Lock()
+		for _, p := range page.Pairs {
+			m.different[pairKey(p.A, p.B)] = true
+		}
+		m.diffMark, m.dirty = page.Next, true
+		m.mu.Unlock()
+		since = page.Next
+		if !page.More {
+			return nil
+		}
+	}
 }
 
 const pageSize = 500
@@ -263,6 +406,9 @@ func (m *Mirror) apply(page Page, withVecs bool) error {
 			continue
 		}
 		f := &Face{ID: e.ID, Photo: e.Photo, Rejected: e.Rejected}
+		if e.Model != nil {
+			f.Model = *e.Model
+		}
 		if e.Person != nil {
 			f.Person = *e.Person
 		}
@@ -301,7 +447,7 @@ func (m *Mirror) Save() error {
 		return err
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
-	err = write(w, m.model, m.watermark, m.reindexing, m.faces)
+	err = write(w, m.watermark, m.diffMark, m.different, m.peopleMark, m.people, m.faces)
 	if err == nil {
 		err = w.Flush()
 	}
@@ -343,10 +489,11 @@ func decodeVec(s string) ([]float32, error) {
 	return v, nil
 }
 
-// ---- cache file: "PFM1", model, watermark, flags, count, then per face
-// id, photo, person (int64), by (byte), rejected count and ids, vector. ----
+// ---- cache file: "PFM2", watermark, "different people" watermark, count and
+// pairs, then the face count and per face id, photo, person (int64), by (byte),
+// model, rejected count and ids, vector. ----
 
-const magic = "PFM1"
+const magic = "PFM2"
 
 func writeString(w io.Writer, s string) error {
 	if err := binary.Write(w, binary.LittleEndian, uint32(len(s))); err != nil {
@@ -371,22 +518,44 @@ func readString(r io.Reader) (string, error) {
 
 var byCodes = map[string]byte{"": 0, "auto": 1, "user": 2}
 
-func write(w io.Writer, model, watermark string, reindexing bool, faces map[int64]*Face) error {
+func write(w io.Writer, watermark, diffMark string, different map[[2]int64]bool, peopleMark string, people map[int64]PersonInfo, faces map[int64]*Face) error {
 	if _, err := io.WriteString(w, magic); err != nil {
-		return err
-	}
-	if err := writeString(w, model); err != nil {
 		return err
 	}
 	if err := writeString(w, watermark); err != nil {
 		return err
 	}
-	var flags byte
-	if reindexing {
-		flags = 1
-	}
-	if _, err := w.Write([]byte{flags}); err != nil {
+	if err := writeString(w, diffMark); err != nil {
 		return err
+	}
+	if err := binary.Write(w, binary.LittleEndian, uint64(len(different))); err != nil {
+		return err
+	}
+	for p := range different {
+		if err := binary.Write(w, binary.LittleEndian, p[:]); err != nil {
+			return err
+		}
+	}
+	if err := writeString(w, peopleMark); err != nil {
+		return err
+	}
+	if err := binary.Write(w, binary.LittleEndian, uint64(len(people))); err != nil {
+		return err
+	}
+	for id, p := range people {
+		var flags byte
+		if p.Named {
+			flags |= 1
+		}
+		if p.Hidden {
+			flags |= 2
+		}
+		if err := binary.Write(w, binary.LittleEndian, id); err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte{flags}); err != nil {
+			return err
+		}
 	}
 	if err := binary.Write(w, binary.LittleEndian, uint64(len(faces))); err != nil {
 		return err
@@ -407,6 +576,9 @@ func write(w io.Writer, model, watermark string, reindexing bool, faces map[int6
 		if _, err := w.Write([]byte{byCodes[f.By]}); err != nil {
 			return err
 		}
+		if err := writeString(w, f.Model); err != nil {
+			return err
+		}
 		if err := binary.Write(w, binary.LittleEndian, uint32(len(f.Rejected))); err != nil {
 			return err
 		}
@@ -420,20 +592,63 @@ func write(w io.Writer, model, watermark string, reindexing bool, faces map[int6
 	return nil
 }
 
-func read(r io.Reader) (model, watermark string, reindexing bool, faces map[int64]*Face, err error) {
+type cache struct {
+	peopleMark          string
+	people              map[int64]PersonInfo
+	watermark, diffMark string
+	different           map[[2]int64]bool
+	faces               map[int64]*Face
+}
+
+func read(r io.Reader) (c cache, err error) {
 	head := make([]byte, len(magic))
 	if _, err = io.ReadFull(r, head); err != nil || string(head) != magic {
-		return "", "", false, nil, errors.New("not a face cache")
+		return c, errors.New("not a face cache")
 	}
-	if model, err = readString(r); err != nil {
+	if c.watermark, err = readString(r); err != nil {
 		return
 	}
-	if watermark, err = readString(r); err != nil {
+	if c.diffMark, err = readString(r); err != nil {
 		return
 	}
-	var flags [1]byte
-	if _, err = io.ReadFull(r, flags[:]); err != nil {
+	var nd uint64
+	if err = binary.Read(r, binary.LittleEndian, &nd); err != nil {
 		return
+	}
+	if nd > 1<<26 {
+		err = errors.New("implausible decision count")
+		return
+	}
+	c.different = make(map[[2]int64]bool, nd)
+	for i := uint64(0); i < nd; i++ {
+		var p [2]int64
+		if err = binary.Read(r, binary.LittleEndian, &p); err != nil {
+			return
+		}
+		c.different[p] = true
+	}
+	if c.peopleMark, err = readString(r); err != nil {
+		return
+	}
+	var np uint64
+	if err = binary.Read(r, binary.LittleEndian, &np); err != nil {
+		return
+	}
+	if np > 1<<26 {
+		err = errors.New("implausible people count")
+		return
+	}
+	c.people = make(map[int64]PersonInfo, np)
+	for i := uint64(0); i < np; i++ {
+		var id int64
+		var fl [1]byte
+		if err = binary.Read(r, binary.LittleEndian, &id); err != nil {
+			return
+		}
+		if _, err = io.ReadFull(r, fl[:]); err != nil {
+			return
+		}
+		c.people[id] = PersonInfo{Named: fl[0]&1 != 0, Hidden: fl[0]&2 != 0}
 	}
 	var n uint64
 	if err = binary.Read(r, binary.LittleEndian, &n); err != nil {
@@ -443,7 +658,7 @@ func read(r io.Reader) (model, watermark string, reindexing bool, faces map[int6
 		err = errors.New("implausible face count")
 		return
 	}
-	faces = make(map[int64]*Face, n)
+	c.faces = make(map[int64]*Face, n)
 	names := []string{"", "auto", "user"}
 	for i := uint64(0); i < n; i++ {
 		var head [3]int64
@@ -456,11 +671,15 @@ func read(r io.Reader) (model, watermark string, reindexing bool, faces map[int6
 			err = errors.New("bad face record")
 			return
 		}
+		var model string
+		if model, err = readString(r); err != nil {
+			return
+		}
 		if err = binary.Read(r, binary.LittleEndian, &nrej); err != nil || nrej > 1<<16 {
 			err = errors.New("bad face record")
 			return
 		}
-		f := &Face{ID: head[0], Photo: head[1], Person: head[2], By: names[by[0]], Vec: make([]float32, Dim)}
+		f := &Face{ID: head[0], Photo: head[1], Person: head[2], By: names[by[0]], Model: model, Vec: make([]float32, Dim)}
 		if nrej > 0 {
 			f.Rejected = make([]int64, nrej)
 			if err = binary.Read(r, binary.LittleEndian, f.Rejected); err != nil {
@@ -470,7 +689,7 @@ func read(r io.Reader) (model, watermark string, reindexing bool, faces map[int6
 		if err = binary.Read(r, binary.LittleEndian, f.Vec); err != nil {
 			return
 		}
-		faces[f.ID] = f
+		c.faces[f.ID] = f
 	}
-	return model, watermark, flags[0]&1 != 0, faces, nil
+	return c, nil
 }

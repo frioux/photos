@@ -18,12 +18,12 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `faces` | SCRFD detection, 5-point alignment, embedding, 160 px crops, swappable recognition models |
 | `siglip` | SigLIP 2 image/text embeddings and the sentencepiece tokenizer |
 | `caption` | supervised `llama-server` child, caption + tags parsing |
-| `cluster` | brute-force cosine search, nearest-neighbour assignment, clustering of unassigned faces |
+| `cluster` | brute-force cosine search, nearest-neighbour assignment (two tiers), clustering of unassigned faces, person-to-person similarity |
 | `faceeval` | same/different distributions, top-1, cluster purity and fragmentation |
 | `pipeline` | per-file stages with timings |
 | `cloud` | the Worker protocol: RPC over the hibernating WebSocket (reconnect with backoff, HTTP fallback), byte routes, capped downloads |
-| `mirror` | every face embedding in memory, kept current with `PullFaces`, with a disposable cache file |
-| `runloop` | the work loop: claim, render, faces, assignment, clusters, reassign, `Report` |
+| `mirror` | every face embedding (and the model that made it) in memory, kept current with `PullFaces`, plus the "different people" decisions, with a disposable cache file |
+| `runloop` | the work loop: claim, render, faces, assignment, clusters, reassign, similarity and merges, leases, yielding to games, `Report` |
 
 No camera RAW (the HEIC and image libraries have none). No Python at runtime.
 
@@ -134,6 +134,41 @@ those of at least 5 faces. Mutual links stop one common face from chaining two p
 Brute force, deterministic (ties go to the lower index). The 0.5 and 0.6 are starting points to tune
 with `faces-eval` on real photos.
 
+**Two tiers, so a fragment can be absorbed.** An unnamed group made by clustering is provisional, but
+if all groups voted, a face in a fragment of a known person would have its own group-mates for nearest
+neighbours and stay put. So `cluster.Matcher` votes in two tiers. An *anchor* is a face of a person a
+user has placed (a face a user put in them or, when the Worker says so, a named person: see "Protocol
+gaps"). Tier 1: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
+to that person, from an unnamed group or from nowhere. Tier 2, only for a face that is in no anchored person
+(unassigned, or in a provisional group): the plain rule over every assigned face, which is how an
+unnamed group keeps gaining faces by its own rule. A face in an anchored person moves only by tier 1 and
+only to another anchored person, so provisional groups never pull a face out of someone a user cares
+about. Unit tests with synthetic vectors (`cluster/matcher_test.go`, and a reassign pass against the fake
+Worker): a fragment of eight faces of a named person is absorbed; a group of a different person is not.
+
+### Similar people (`cluster.Similarities`)
+
+For two people, S the one with fewer faces and T the other: for each face of S, the mean of its 3 highest
+cosine similarities to faces of T; the score is the mean of that over the faces of S, clipped to 0..1. No
+centroid: for someone who spans years (a child) a centroid is the middle of faces that only look alike
+neighbour by neighbour, and a stretch of their early years scores 0.44 against it in the synthetic ageing
+test while this score is 0.74 (against 0.00 to 0.15 for strangers). Each face of S is matched with the
+faces of T that look most like it (those of about its age); averaging the best three keeps one wrong face
+from deciding; averaging over S makes a fragment of a person score as high as the whole of them. People with
+fewer than 3 faces are left out. Representative faces: the 8 faces of S whose best match in T is highest and
+the 8 faces of T that best match S, best first.
+
+Cost for about 120,000 faces and 1,000 people: each person is cut to a deterministic spread of 48 faces
+(by a hash of the face id, not the first photos). A cheap pass scores all 500,000 pairs on 8 faces a side; only each
+person's best 24 pairs, and more of those within reach of the floor up to 96, get the full score; all of it
+spread over the cores. Measured on this M2 Pro (12 cores) on synthetic ageing faces
+(`RUNNER_SIM_SCALE=1 go test -run SimilarityAtScale -v ./internal/cluster`): 1,100 people and 122,000 faces
+in 1.4 s; the worst case, 1,000 people who all look alike so that every candidate slot is used, in 4.2 s. The
+pairs sent are those of at least 0.30 that are among the 15 best of at least one of their two people.
+Choice of 0.30: on the 12-photo `faces-eval` set the different-person cosines peak at 0.14 (`buffalo_l`) and
+the same-person median is 0.77 (p5 0.38); a best-3 mean over 48 faces of a stranger sits near 0.15 to 0.2,
+and relatives higher, so 0.30 keeps the list to people with a real resemblance.
+
 ## Running against the Worker (`run`)
 
 ```sh
@@ -153,6 +188,9 @@ the token is never logged or printed). Flags:
 | `-workers 3` | items in flight. Decode and network overlap; detection and embedding are one at a time (one GPU/CoreML session) and decoding or rendering at most two at a time |
 | `-stop-after N` | stop after N items are claimed and settled (the smoke-test limit) |
 | `-cluster-after 100` | new unassigned faces that make an idle clustering pass worthwhile (it also runs when the faces queue has drained) |
+| `-similarity-after 500` | new faces that make comparing people worthwhile in the middle of a long backfill: at least this many, and a tenth of the library once that is bigger; and never sooner than ten times the last comparison took (at least 2 minutes) |
+| `-merge-threshold 0.62` | similarity score at which two people are proposed for an automatic merge (above 1: never) |
+| `-yield-to-games` | like podpipes: while a Steam game runs, claim nothing, give back what is held, and unload the face model (Linux; on macOS it logs that it does nothing) |
 | `-reindex-faces` | call `RequeueFaces` for this model once, at start; never automatic |
 | `-max-original-mb 256` | largest original downloaded for `render` |
 | `-grace 1m` | after SIGINT or SIGTERM, how long items in flight may finish |
@@ -160,7 +198,9 @@ the token is never logged or printed). Flags:
 
 **Loop.** The socket (`GET /runner/ws`) carries the calls and a ping every 15 s; it reconnects with a
 1 s to 1 minute backoff, and while it is down calls go by `POST /runner/rpc`. Every connect and every
-`{"wake":true}` triggers a `Claim`; after an empty one the runner sleeps until a wake or `next_at`
+`{"wake":true}` triggers a `Claim` (its kinds are `reassign` first, then the others, so that a pass is not
+starved and `next_at` also says when the quiet period of a wanted pass ends: there is no probing claim of
+`reassign`; the `reassign_ready` and `auto_merge` of every `Claim` and `Report` are kept); after an empty one the runner sleeps until a wake or `next_at`
 (never polls; at least 1 s past `next_at`, so a skewed clock cannot spin). Every call has a 60 s
 deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max-original-mb`.
 
@@ -171,10 +211,23 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
 - Failures: a file that does not decode, is over the cap, or is gone from Dropbox is `permanent`;
   network errors, 5xx, `unavailable`, `internal` and everything else are temporary (the Worker's
   1/5/25/125 minute waits). A `conflict` (or `not_found` on a faces item) is stale: dropped, not
-  retried and not failed. An item whose lease runs out is dropped, not failed.
-- Shutdown (SIGINT/SIGTERM): stops claiming, finishes the items already started (up to `-grace`),
-  saves the cache. Items claimed but not started are left alone, so they come back when their lease
-  runs out (see "Protocol gaps").
+  retried and not failed. An item whose lease runs out while it is worked on is dropped, not failed.
+- Leases: while a batch (or a reassign pass) is open, `Extend` moves the lease of every item not yet
+  settled to a full `-lease` from now, each time half of it has gone, so that a batch that takes longer
+  than a lease (a slow GPU, a long pass) loses nothing. An item `Extend` lists as `stale` is stopped and
+  forgotten.
+- `Release`: whatever was claimed and is not done goes back with `Release`, which does not count as a try:
+  items not yet started at shutdown (SIGINT/SIGTERM stops claiming, lets the items already started finish
+  for up to `-grace`, then releases the rest and saves the cache), items cut short by `-grace` running out,
+  items whose lease ended before they were started, and everything held when a game starts. A `stale`
+  entry is ignored: someone else has it or it is done.
+- `-yield-to-games` (as in podpipes): a game is a process whose command line has `SteamLaunch AppId=` (Steam
+  starts every game under a `reaper` with it), looked for in `/proc` every 3 s. When one appears the runner
+  stops what it is doing (items in flight are cancelled, a reassign pass or clustering is abandoned),
+  `Release`s what it holds, unloads the face model so the game has the GPU memory, and claims nothing,
+  reporting "waiting for a game to finish"; when the game ends it loads the model again and claims. On macOS
+  there is no `/proc` and no equivalent was looked for: the flag logs one warning and does nothing. Unlike
+  podpipes it does not hold a sleep inhibitor.
 - `Report` goes only when kinds, models, what is being worked on or the status line changed, and a
   change of the latter two not more than every 30 s.
 
@@ -182,25 +235,57 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
 `PullFaces` watermark. At start the runner pulls from the watermark (with vectors, for what changed
 while away), after each batch it pulls again (without vectors; it produced them), applying `gone`
 markers, user moves and rejections. A face it has no vector for (another runner made it) makes it pull
-everything again. A missing, damaged or other-model cache is rebuilt from the Worker. The cache is
-written at most once a minute and at exit.
+everything again. A missing or damaged cache is rebuilt from the Worker. The cache is written at most
+once a minute and at exit. Each face carries the `model` `PullFaces` reports, and only faces of the
+runner's own model are ever handed to assignment, clustering and similarity. The mirror also keeps the
+"different people" decisions (`PullDifferent`, with its watermark in the cache).
 
-**Assignment and clustering** follow the sketch: for each new face the 5 nearest assigned faces (auto or
-user; not a centroid), leaving out people the face was rejected from, must all be one person and the
-nearest at least 0.5 similar; faces a user decided about (a person, or "not this person") are never
-proposed. Proposals go in `Assign` (at most 1000 a call), and what the Worker applied goes into the
-mirror. The `reassign` item is claimed on start, on a wake, and when its `next_at` falls due, with a one
-hour lease of its own: it pulls, re-runs the rule for every unassigned and auto-assigned face (in
-parallel over the cores), sends the changes, clusters what is left unassigned (`Clusters`, at most 200
-groups of 5000 per call) and `Finish`es. When the faces queue is empty and `-cluster-after` new faces
-are waiting (or the queue has drained), the same clustering runs alone.
+**Assignment and clustering** follow the sketch, in the two tiers above: for each new face the 5 nearest
+assigned faces (not a centroid), leaving out people the face was rejected from, must all be one person and
+the nearest at least 0.5 similar; faces a user decided about (a person, or "not this person") are never
+proposed. Proposals go in `Assign` (at most 1000 a call; scores are clamped to -1..1, since a float32 dot
+product of two copies of a unit vector can come out a hair over 1 and the Worker refuses that), and what
+the Worker applied goes into the mirror. The `reassign` item comes with the other kinds of a `Claim`
+(see above). It is done before the rest of its batch, with its lease kept up by `Extend`: it pulls, re-runs the rule for
+every unassigned and auto-assigned face (in parallel over the cores), sends the changes, clusters what is
+left unassigned (`Clusters`, at most 200 groups of 5000 per call), compares people (below) and
+`Finish`es. When the faces queue is empty and `-cluster-after` new faces are waiting (or the queue has
+drained), the same clustering and comparison run alone.
 
-**Model changes.** Embeddings of different models are not comparable. `-reindex-faces` sends
-`RequeueFaces` for the loaded model and puts the cache in a "reindexing" state, which survives restarts:
-no assignment, clustering or reassign happens until a `faces` claim finds the queue drained, because
-the mirror may hold faces of both models (`PullFaces` does not say which model made a face). When it
-drains, everything is reassigned once. Starting with another model and a cache for the first one only
-rebuilds the cache and warns.
+**Similar people and automatic merges.** After a reassign pass, after a clustering pass, and in the middle
+of a backfill (see `-similarity-after`), the runner pulls the "different people" decisions, scores
+every pair of people (above) and replaces the Worker's list with `SimilarityReplace`: a new generation (the
+millisecond clock, never lower than the last), 500 pairs a call, `final` on the last. Pairs a user decided are
+different are never sent. A person known to be hidden (see "Protocol gaps") is left out.
+
+When the Worker's `auto_merge` is on, the same pass proposes merges with `ProposeMerges`, a pair at a time
+where all of these hold: the score is at least `-merge-threshold`; both people have at least 5 faces; not
+both have a user-placed face or a name (the Worker never merges two named people; a person is taken as named
+if the Worker says so, else if a user placed a face in them); no other person scores within 0.05 of the pair
+for the side that is not placed (lookalikes make a merge a coin toss: the pair is counted as ambiguous and
+left to the owner's suggestion list); not a pair the Worker refused before; at most 25 a pass and each person
+in at most one of them. Refusals are counted by reason (`hidden`, `both_named`, `different`, `rejected`, ...), logged,
+kept for the life of the process and never proposed again; applied merges move the faces in the mirror
+(`from` into `into`, who decided about each unchanged) and the people are compared again before the list is
+sent, so it holds no stale pair. Merges wait while faces of two models are in the library, until the
+queue drains.
+
+**Default threshold 0.62.** The score is a mean of each face's best three matches, so it rises above the
+plain face-to-face cosine for the same person and for strangers alike. On the 12-photo `faces-eval` set
+(`buffalo_l`) the same-person cosines have median 0.77 and p5 0.38, the different-person ones a maximum of 0.14
+and a mean of 0.03 (`antelopev2`: 0.34 / 0.47 / 0.77 for same, maximum 0.18 for different). A merge is
+undone by hand, so the threshold is set where two different people essentially cannot reach it: more than four times the
+different-people maximum, and above the same-person p5, so the pairs of one person at very different ages
+that score under it are left to the owner's list. It is a starting point to tune on a real library; the log line
+`people compared` ends with how many pairs reach 0.80, 0.70, 0.62, 0.50, 0.40 and 0.30.
+
+**Model changes.** Embeddings of different models are never compared: every face carries its model and
+only the runner's own are matched. `-reindex-faces` sends `RequeueFaces` for the loaded model; the faces
+of the old model stay in the mirror (they are counted and logged), are replaced as their photos are
+done again, and take no part meanwhile. Assignment goes on with the new faces, which have only each
+other to match until the old faces are replaced; automatic merging is held back until they are, or the
+queue has drained, and then everything is reassigned once. Starting with another model and no
+`-reindex-faces` warns, once, that the Worker's faces are of another model and nothing will happen to them.
 
 ## Service
 
@@ -221,15 +306,27 @@ leaves it stopped and disabled. On the machine: `systemctl --user enable --now p
 Stopping sends SIGTERM to the runner itself (`exec`), which finishes what is in flight within `-grace`;
 `TimeoutStopSec=90` is above that. Models download on first use into `~/photos-runner/data`.
 
-## Protocol gaps found while building `run`
+## Protocol gaps
 
-1. No way to extend or give back a lease. Items claimed but not started at shutdown, or whose lease
-   ran out while working, cost an attempt (five and the photo is `failed`) and wait out the lease. A
-   `Release` call (or a lease extension) would fix it. Mitigation: small batches, a lease that covers them.
-2. `PullFaces` entries do not say which model made a face, so after a model change the runner must
-   stop assigning until the queue drains (above). A `model` field per face would remove that.
-3. `Claim` for `reassign` has no cheap "is it wanted" answer except claiming it; the runner probes on
-   start, on wakes, and at `next_at`.
+Closed by the Worker's `Release`, `Extend`, the per-face `model` of `PullFaces`, and the `reassign_ready` and
+`auto_merge` of `Claim` and `Report`: the runner now uses all of them (above), and the workarounds they
+replaced (a pause until the queue drains, a probing `reassign` claim, abandoning unstarted items to their
+lease) are gone.
+
+Open:
+
+1. **The runner cannot see who is named or hidden.** Nothing in RUNNER.md carries it (`PullFaces` has no
+   person data; naming a person does not mark their faces `user`). The runner therefore takes a person
+   as placed only if a user put a face in them, and sends and proposes about hidden people (the Worker
+   refuses `hidden` and does not show them). On the live library this left tier 1 of the voting with no
+   anchors at all (78 people, none with a user-placed face), so a fragment of a named person is not absorbed
+   there. The runner already asks for it: `PullPeople` with `{"since": "", "limit": 1000}` answering
+   `{"people": [{"id": 7, "named": true, "hidden": false}, {"id": 9, "gone": true}], "next": "...", "more": false}`,
+   oldest change first, a person sent again when named, renamed to nothing, hidden, shown or merged away. It
+   uses the answer when there is one (named people anchor the voting; hidden ones are left out of the list and
+   the merges) and, on `invalid`, says so once and carries on with the heuristic.
+2. `Extend` of a `reassign` the Worker does not extend (corrections since its claim) gives the quiet
+   period's end as `lease_until`, earlier than the lease. The runner keeps the longer of the two.
 
 ## Tests
 
@@ -301,6 +398,10 @@ bake-off.
 - AdaFace channel order (see above) follows its code, not a measurement.
 - CoreML MLProgram is not used: it fails on the SigLIP vision model, and the NeuralNetwork format
   is used for the face models.
-- `run` against the live Worker: only `-kinds faces` was tried (40 photos, an empty people table, so no `Assign` or `Clusters` call ever left the machine live; they are covered by the fake Worker tests). `render` against the live Worker, `reassign`, `-reindex-faces`, socket reconnects and SIGTERM handling were exercised only against the fake Worker.
+- `run -kinds faces,reassign` has been run against the live Worker (`Assign`, `Clusters`, a reassign pass, `SimilarityReplace`, `PullDifferent`, `ProposeMerges`). `render` against the live Worker, `-reindex-faces`, socket reconnects and SIGTERM handling were exercised only against the fake Worker.
 - `render` does not convert an embedded ICC colour profile to sRGB (RUNNER.md asks for it); pixels are rendered as decoded.
-- Reassign and clustering are brute force: a pass over 120,000 faces is about 7e12 multiply-adds, untried at that size.
+- Reassign and clustering are brute force: a pass over 120,000 faces is about 7e12 multiply-adds, untried at that size. The similarity score was timed on synthetic faces, not a real library of that size.
+- The merge threshold 0.62 and the similarity floor 0.30 are reasoned from the 12-photo set and a few live runs, not tuned on a labelled library.
+- `-yield-to-games` was tested against a fake `/proc` only; it has not run on Linux beside a real game, and unloading the face model frees GPU memory only as far as ONNX Runtime releases it.
+- `PullPeople` does not exist on the Worker (see "Protocol gaps"); the code for it runs only against the fake Worker.
+- `Release` and `Extend` against the live Worker: see the live-run note in the report; shutdown with items in flight was only exercised against the fake Worker.

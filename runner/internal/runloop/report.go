@@ -119,9 +119,15 @@ func (r *Runner) sendReport(ctx context.Context) {
 	if !ok {
 		return
 	}
-	err := r.cloud.Call(ctx, "Report", args, nil)
+	var res struct {
+		ReassignReady bool `json:"reassign_ready"`
+		AutoMerge     bool `json:"auto_merge"`
+	}
+	err := r.cloud.Call(ctx, "Report", args, &res)
 	if err != nil {
 		r.log.Warn("report", "err", err)
+	} else {
+		r.setHints(res.ReassignReady, res.AutoMerge)
 	}
 	r.rep.sent(st, now, err == nil)
 }

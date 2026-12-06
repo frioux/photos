@@ -22,6 +22,7 @@ type fakeDet struct {
 
 	mu      sync.Mutex
 	made    int
+	delay   time.Duration // each Detect takes this long
 	gate    chan struct{} // when set, Detect waits for it to be closed
 	entered chan struct{} // gets a value when Detect starts
 }
@@ -40,6 +41,7 @@ func (d *fakeDet) Detect(*image.RGBA) ([]faces.Face, faces.Timings, error) {
 	if d.gate != nil {
 		<-d.gate
 	}
+	time.Sleep(d.delay)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []faces.Face

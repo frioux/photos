@@ -56,6 +56,11 @@ type Assigned struct {
 	ID     int64 // the face; see AssignOptions.Self
 	Vec    []float32
 	Person int64
+	// Anchor marks a face that may vote for a move to an existing person: a face
+	// a user placed, or any face of a person a user has placed a face in (such a
+	// person is certainly one the user cares about, whether or not it has a name).
+	// Faces of groups nobody has touched are provisional and are not anchors.
+	Anchor bool
 }
 
 // AssignOptions are the assignment rule's parameters.
@@ -115,6 +120,53 @@ func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32,
 		}
 	}
 	return person, nn[0].Sim, true
+}
+
+// Matcher decides moves for faces that may already sit in a group. Voting is in
+// two tiers so that a fragment of a known person can be absorbed: a face's own
+// group-mates would otherwise be its nearest neighbours and keep it where it is.
+//
+//  1. The 5 nearest anchors (see Assigned.Anchor) must agree on one person and
+//     the nearest must reach the threshold: the face goes to that person.
+//  2. Only for a face that sits in no anchored person (unassigned, or in a
+//     provisional group), the plain rule over every assigned face, which is how an
+//     unnamed group gains faces.
+//
+// A face that sits in an anchored person moves only by tier 1, and only to a
+// different anchored person: provisional groups never pull a face out of a person
+// a user cares about.
+type Matcher struct {
+	all, anchors *Index
+	anchored     map[int64]bool
+}
+
+// NewMatcher prepares assigned for Match queries.
+func NewMatcher(assigned []Assigned) *Matcher {
+	m := &Matcher{all: NewIndex(assigned), anchored: map[int64]bool{}}
+	var anchors []Assigned
+	for _, a := range assigned {
+		if a.Anchor {
+			anchors = append(anchors, a)
+			m.anchored[a.Person] = true
+		}
+	}
+	m.anchors = NewIndex(anchors)
+	return m
+}
+
+// Anchored says whether people has a user-placed face (see Assigned.Anchor).
+func (m *Matcher) Anchored(person int64) bool { return m.anchored[person] }
+
+// Match proposes a person for a face currently in `current` (0 for none). It is
+// safe for concurrent use.
+func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int64, sim float32, ok bool) {
+	if p, s, ok := m.anchors.Assign(q, o); ok {
+		return p, s, true
+	}
+	if current != 0 && m.anchored[current] {
+		return 0, 0, false
+	}
+	return m.all.Assign(q, o)
 }
 
 // Options are the clustering parameters.

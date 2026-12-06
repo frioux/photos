@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/mirror"
 )
 
@@ -138,7 +139,7 @@ func TestStaleResultsAreDropped(t *testing.T) {
 	}
 }
 
-func TestLeaseRunsOutThenIsHandedOutAgain(t *testing.T) {
+func TestLeaseThatRanOutBeforeTheStartIsGivenBackNotBurned(t *testing.T) {
 	fw := newFake(t)
 	p := fw.addFacesPhoto(1)
 	fw.mutate(func() { p.lease = 1 }) // the lease is over when the item arrives
@@ -149,13 +150,19 @@ func TestLeaseRunsOutThenIsHandedOutAgain(t *testing.T) {
 	if len(fw.callsOf("StoreFaces")) != 0 || len(fw.callsOf("Fail")) != 0 {
 		t.Fatal("an item whose lease ran out was worked on or failed")
 	}
-	fw.mutate(func() { p.lease, p.after["faces"] = 0, 0 })
+	if n := len(fw.callsOf("Release")); n != 1 {
+		t.Fatalf("%d Release calls", n)
+	}
+	if tries := fw.photo(1).tries["faces"]; tries != 0 {
+		t.Fatalf("the claim was counted as a try: %d", tries)
+	}
+	fw.mutate(func() { p.lease = 0 })
 	g = newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces"}, StopAfter: 1})
 	if err := g.run(); err != nil {
 		t.Fatal(err)
 	}
-	if fin := fw.callsOf("Finish"); len(fin) != 1 || fin[0].args["attempt"] != 2.0 {
-		t.Fatalf("the second claim is attempt 2: %v", fin)
+	if fin := fw.callsOf("Finish"); len(fin) != 1 || fin[0].args["attempt"] != 1.0 {
+		t.Fatalf("after a Release the next claim has the same attempt: %v", fin)
 	}
 	if fw.photo(1).state["faces"] != "done" {
 		t.Fatal("not done")
@@ -475,7 +482,7 @@ func TestFallsBackToHTTPWithoutASocket(t *testing.T) {
 	}
 }
 
-func TestShutdownFinishesWhatIsInFlightAndLeavesTheRest(t *testing.T) {
+func TestShutdownFinishesWhatIsInFlightAndGivesBackTheRest(t *testing.T) {
 	fw := newFake(t)
 	for id := int64(1); id <= 4; id++ {
 		fw.addFacesPhoto(id)
@@ -504,7 +511,20 @@ func TestShutdownFinishesWhatIsInFlightAndLeavesTheRest(t *testing.T) {
 		t.Errorf("%d photos finished, want the 2 in flight", done)
 	}
 	if n := len(fw.callsOf("Fail")); n != 0 {
-		t.Errorf("%d Fail calls: abandoned items are left to their lease", n)
+		t.Errorf("%d Fail calls: abandoned items are given back, not failed", n)
+	}
+	rel := fw.callsOf("Release")
+	if len(rel) != 1 || len(rel[0].args["items"].([]any)) != 2 {
+		t.Fatalf("Release calls: %v", rel)
+	}
+	for id := int64(1); id <= 4; id++ {
+		want := 1
+		if fw.photo(id).state["faces"] != "done" {
+			want = 0
+		}
+		if tries := fw.photo(id).tries["faces"]; tries != want {
+			t.Errorf("photo %d: %d tries, want %d (an item given back is not a try)", id, tries, want)
+		}
 	}
 }
 
@@ -521,17 +541,55 @@ func TestReindexIsDeliberate(t *testing.T) {
 		if !flag && len(calls) != 0 {
 			t.Fatal("RequeueFaces was called without the flag")
 		}
-		if flag {
-			if len(calls) != 1 || calls[0].args["model"] != "buffalo_l@test" {
-				t.Fatalf("%v", calls)
+		if flag && (len(calls) != 1 || calls[0].args["model"] != "buffalo_l@test") {
+			t.Fatalf("%v", calls)
+		}
+	}
+}
+
+// Faces made by another model stay in the mirror but are never compared with the runner's: a new
+// face looks exactly like a user's person of the old model and is still not assigned to it.
+func TestFacesOfAnotherModelAreNeverCompared(t *testing.T) {
+	fw := newFake(t)
+	fw.addPerson(1)
+	for i := 0; i < 6; i++ {
+		f := fw.addFace(100, 1, "user", vec(0, i))
+		fw.mutate(func() { f.model = "old@1" })
+	}
+	fw.addFacesPhoto(1)
+	g := newRig(t, fw, &fakeDet{per: 1, dir: func(int) int { return 0 }}, Config{Kinds: []string{"faces"}, StopAfter: 1, ClusterAfter: 1000})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(fw.callsOf("Assign")); n != 0 {
+		t.Fatalf("%d Assign calls: a face was matched against another model's", n)
+	}
+	if g.r.mir.Foreign() != 6 || g.r.mir.Len() != 7 {
+		t.Fatalf("the mirror holds %d faces, %d of another model", g.r.mir.Len(), g.r.mir.Foreign())
+	}
+	for _, f := range fw.liveFaces() {
+		if f.photo == 1 && f.person != 0 {
+			t.Fatalf("assigned: %+v", f)
+		}
+	}
+	// With the old faces gone (their photos done again) the same face has something to match.
+	fw.mutate(func() {
+		fw.rev++
+		for _, f := range fw.faces {
+			if f.model == "old@1" {
+				f.model = "buffalo_l@test"
+				f.rev = fw.rev
 			}
-			m, _ := mirror.Open(filepath.Join(g.r.cfg.DataDir, "faces-mirror.bin"), "buffalo_l@test")
-			if !m.Reindexing() {
-				t.Error("the cache does not remember that the queue has not drained")
-			}
-			if n := len(fw.callsOf("Assign")); n != 0 {
-				t.Error("assigned against faces of mixed models")
-			}
+		}
+	})
+	g2 := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"reassign"}, StopAfter: 1, DataDir: g.r.cfg.DataDir})
+	fw.mutate(func() { fw.reassignSeq = 1 })
+	if err := g2.run(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fw.liveFaces() {
+		if f.photo == 1 && f.person != 1 {
+			t.Fatalf("not assigned once the models agree: %+v", f)
 		}
 	}
 }
@@ -547,5 +605,33 @@ func TestStopAfterClaimsNoMoreThanItsLimit(t *testing.T) {
 	}
 	if n := len(fw.liveFaces()); n != 5 {
 		t.Fatalf("%d photos processed", n)
+	}
+}
+
+// The Worker refuses a score outside -1..1, and the dot product of two copies of one unit vector can come
+// out a hair over 1 in float32.
+func TestAScoreIsClampedToWhatTheWorkerAccepts(t *testing.T) {
+	var v []float32
+	for seed := 0; seed < 300 && v == nil; seed++ {
+		if c := vec(0, seed); cluster.Dot(c, c) > 1 {
+			v = c
+		}
+	}
+	if v == nil {
+		t.Skip("no unit vector here has a self dot product over 1")
+	}
+	fw := newFake(t)
+	fw.addPerson(1)
+	for i := 0; i < 6; i++ {
+		fw.addFace(100, 1, "user", v)
+	}
+	fw.addFace(1, 0, "", v)
+	fw.mutate(func() { fw.reassignSeq = 1 })
+	g := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"reassign"}, StopAfter: 1, MergeThreshold: 2})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	if fw.reassignDone != 1 || len(fw.callsOf("Fail")) != 0 {
+		t.Fatalf("the pass failed: done %d, %d Fail calls", fw.reassignDone, len(fw.callsOf("Fail")))
 	}
 }
