@@ -241,6 +241,12 @@ export function StatusScreen({ user }: { user: User }) {
                   <span>State</span>
                   <b class={status.runner.online ? "" : "muted"}>{status.runner.online ? "online" : status.runner.seenAt === null ? "never seen" : `offline, last seen ${relativeTime(status.runner.seenAt)}`}</b>
                 </li>
+                <li>
+                  <span>Waker</span>
+                  <b class={status.waker.connected ? "" : "muted"}>
+                    {status.waker.connected ? (status.waker.wanted ? `connected, waking the machine: ${status.waker.reason}` : "connected, no wake wanted") : "not connected"}
+                  </b>
+                </li>
                 {status.runner.report && status.runner.report.kinds.length > 0 && (
                   <li>
                     <span>Does</span>

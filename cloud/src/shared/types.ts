@@ -80,6 +80,14 @@ export interface RunnerStatus {
   report: RunnerReport | null;
 }
 
+// The Pi on the runner's LAN that wakes its machine: whether it holds a socket to the Worker, and whether a wake is
+// wanted now (the runner is absent and there is work it could claim).
+export interface WakerStatus {
+  connected: boolean;
+  wanted: boolean;
+  reason: string;
+}
+
 // The caption stage (Claude Haiku through the Batches API, run by the Worker), its spend and its daily cap.
 export interface CaptionStatus {
   // The ANTHROPIC_API_KEY secret is set; when it is not, the stage is off.
@@ -132,6 +140,7 @@ export interface Status {
   // At most the first 50 failures; the counts above hold the totals.
   failed: FailedItem[];
   runner: RunnerStatus;
+  waker: WakerStatus;
   queues: Record<WorkKind, QueueDepth>;
   people: { named: number; suggested: number; hidden: number; faces: number; unassigned: number };
   captions: CaptionStatus;

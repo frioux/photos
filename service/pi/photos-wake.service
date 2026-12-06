@@ -1,0 +1,16 @@
+[Unit]
+Description=Wake the photos runner's machine when it is wanted
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The same script as podpipes-wake, a second instance against the photos Worker. The unprivileged user the first
+# instance runs as is enough: the magic packet is a UDP broadcast, which needs no privilege.
+User=podpipes-wake
+EnvironmentFile=/etc/photos-wake.env
+ExecStart=/usr/bin/python3 /opt/podpipes-wake/podpipes-wake.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
-  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WorkState,
+  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
@@ -60,6 +60,9 @@ const MAX_FOLDERS = 1000;
 // while it has given a sign of life (a ping, or the socket's opening) within LIVE ms.
 const FRESH = 30;
 const LIVE = 45_000;
+// While work waits for a runner that is not there, and a waker is connected, the want is looked at (and pushed again)
+// this often: a wake packet can be lost, and a suspended machine leaves its socket open.
+const WAKE_RECHECK = 60_000;
 const PEOPLE_UNNAMED = 300;
 const FACES_PAGE = 100;
 const invalidArg = (name: string): never => {
@@ -346,6 +349,15 @@ export class Library extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     let delay = 0;
+    // An alarm armed only to look at the wake (see `wakeCheckAt`) comes while a Dropbox wait is still on: leave the
+    // Dropbox work alone.
+    const lookOnly = this.getState("look_at") !== null;
+    this.setState("look_at", null);
+    if (lookOnly && Number(this.getState("wait_until")) > Date.now()) {
+      this.pushWake();
+      await this.arm(0);
+      return;
+    }
     this.setState("wait_until", null); // whatever was waited for is over
     try {
       const dropbox = await this.dropbox();
@@ -407,13 +419,24 @@ export class Library extends DurableObject<Env> {
       delay = Math.max(delay, 60_000);
     }
     this.flushWake();
+    this.pushWake();
     // An alarm handler that throws is retried a few times and then dropped: always finish by arming it.
+    await this.arm(delay);
+  }
+
+  // Arms the alarm for the earlier of the next work and the next look at the wake. A wait that failures asked for
+  // (Retry-After, back-off) is remembered so `wake` leaves it alone, and holds back the work but not the look.
+  private async arm(delay: number): Promise<void> {
+    const times: number[] = [];
     const wanted = [this.nextWorkAt(), this.captions.nextAt()].filter((x): x is number => x !== null);
     if (wanted.length) {
-      // A wait that failures asked for (Retry-After, back-off) is remembered so `wake` leaves it alone.
       if (delay > 0) this.setState("wait_until", Date.now() + delay);
-      await this.ctx.storage.setAlarm(Math.max(Math.min(...wanted), Date.now() + delay));
+      times.push(Math.max(Math.min(...wanted), Date.now() + delay, Number(this.getState("wait_until")) || 0));
     }
+    const look = this.wakeCheckAt();
+    this.setState("look_at", look !== null && (times.length === 0 || look < times[0]) ? look : null);
+    if (look !== null) times.push(look);
+    if (times.length) await this.ctx.storage.setAlarm(Math.min(...times));
   }
 
   // When the alarm should next run: now while a sync, clean-up, thumbnail or metadata unit is waiting, later when
@@ -942,21 +965,28 @@ export class Library extends DurableObject<Env> {
     return this.hints();
   }
 
-  // The runner's socket: GET /runner/ws, authenticated by the Worker, which says so in X-Socket.
+  // The runner's socket (GET /runner/ws) or the Pi's (GET /wake), authenticated by the Worker, which says which in
+  // X-Socket. The tag tells them apart for good: the Pi's socket is never a runner and never answers a call.
   async fetch(request: Request): Promise<Response> {
-    if (request.headers.get("X-Socket") !== "runner" || request.headers.get("Upgrade") !== "websocket") {
+    const kind = request.headers.get("X-Socket");
+    if ((kind !== "runner" && kind !== "waker") || request.headers.get("Upgrade") !== "websocket") {
       return new Response("expected a WebSocket", { status: 426 });
     }
     const { 0: client, 1: server } = new WebSocketPair();
-    // A runner back from suspension leaves a dead socket behind.
-    for (const old of this.ctx.getWebSockets("runner")) old.close(1000, "replaced");
-    this.ctx.acceptWebSocket(server, ["runner"]);
+    // A runner back from suspension leaves a dead socket behind; so does a Pi that lost power.
+    for (const old of this.ctx.getWebSockets(kind)) old.close(1000, "replaced");
+    this.ctx.acceptWebSocket(server, [kind]);
     server.serializeAttachment({ at: Date.now() });
+    if (kind === "waker") {
+      this.pushWake(); // the current answer, when it is a yes
+      this.scheduleWakeCheck();
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
   // `{id, method, args}` from the runner, answered `{id, result}` or `{id, error}`.
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.ctx.getTags(ws).includes("waker")) return; // the Pi says nothing but `ping`, which is answered without us
     let id: unknown;
     let reply: RpcResponse;
     try {
@@ -976,10 +1006,16 @@ export class Library extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
+    const runner = this.ctx.getTags(ws).includes("runner");
     try {
       ws.close(1000, "closing");
     } catch {
       // Already closed.
+    }
+    if (runner) {
+      // The runner is gone, and the Pi may need to bring its machine back.
+      this.pushWake();
+      this.scheduleWakeCheck();
     }
   }
 
@@ -987,24 +1023,35 @@ export class Library extends DurableObject<Env> {
     await this.webSocketClose(ws);
   }
 
+  // When a socket last gave a sign of life: its opening or its latest ping. A suspended machine does not close its
+  // socket, so how long ago this was, not whether the socket exists, says whether the other end is there.
+  private heardAt(ws: WebSocket): number {
+    return Math.max(ws.deserializeAttachment()?.at ?? 0, this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0);
+  }
+
   private lastSocket(): number | null {
     let best: number | null = null;
     for (const ws of this.ctx.getWebSockets("runner")) {
       if (ws.readyState !== 1) continue;
-      const at = Math.max(ws.deserializeAttachment()?.at ?? 0, this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0);
+      const at = this.heardAt(ws);
       if (best === null || at > best) best = at;
     }
     return best;
   }
 
+  // Whether the runner is there: a socket heard from within LIVE (three of its 15 s pings), a held /runner/wait, or a
+  // report within FRESH seconds.
+  private online(reportedAt: number): boolean {
+    const socket = this.lastSocket();
+    return this.waiters.size > 0 || (socket !== null && Date.now() - socket <= LIVE) || (reportedAt > 0 && Date.now() - reportedAt <= FRESH * 1000);
+  }
+
   private runnerStatus(): RunnerStatus {
     const r = this.rows("SELECT report, reported_at FROM runner_report")[0];
-    const socket = this.lastSocket();
     const reportedAt = r ? (r.reported_at as number) : 0;
-    const live = socket !== null && Date.now() - socket <= LIVE;
-    const seen = Math.max(socket ?? 0, reportedAt);
+    const seen = Math.max(this.lastSocket() ?? 0, reportedAt);
     return {
-      online: live || (reportedAt > 0 && Date.now() - reportedAt <= FRESH * 1000),
+      online: this.online(reportedAt),
       seenAt: seen || null,
       report: r ? (JSON.parse(r.report as string) as RunnerReport) : null,
     };
@@ -1015,6 +1062,65 @@ export class Library extends DurableObject<Env> {
   private nudgeRunner(): void {
     this.runnerWork = true;
     this.flushWake();
+    this.pushWake();
+    this.scheduleWakeCheck();
+  }
+
+  // Whether the Pi should wake the runner's machine: the runner is not there and there is work it could claim now
+  // (what `Work.claim` would hand out; work that is only due later does not count until it is).
+  private wakeWanted(): { wake: boolean; reason: string } {
+    const reported = this.rows("SELECT reported_at FROM runner_report")[0];
+    if (this.online(reported ? (reported.reported_at as number) : 0)) return { wake: false, reason: "the runner is online" };
+    const work = this.work.readyWork();
+    return work ? { wake: true, reason: work } : { wake: false, reason: "nothing for the runner to do" };
+  }
+
+  // The Pi's sockets that are really there (heard from within LIVE; its own pings are every 15 s).
+  private wakers(): WebSocket[] {
+    return this.ctx.getWebSockets("waker").filter((ws) => ws.readyState === 1 && Date.now() - this.heardAt(ws) <= LIVE);
+  }
+
+  // Tells the Pi's socket to wake the machine when `wakeWanted` says yes. It may say it again: the Pi sends a packet at
+  // most once a minute. Nothing is read when no Pi is connected.
+  private pushWake(): void {
+    const wakers = this.wakers();
+    if (wakers.length === 0) return;
+    try {
+      const w = this.wakeWanted();
+      if (!w.wake) return;
+      for (const ws of wakers) ws.send(JSON.stringify(w));
+    } catch (e) {
+      console.error("push wake", e);
+    }
+  }
+
+  // When the alarm must look at the wake again: while a Pi is connected and work could be claimed, in a minute (the
+  // runner may have vanished without closing its socket, or the packet been lost); while work is only due later, then.
+  // Null when no Pi is connected or nothing is waiting, so an idle library has no alarm of this kind.
+  private wakeCheckAt(): number | null {
+    if (this.wakers().length === 0) return null;
+    return this.work.readyWork() ? Date.now() + WAKE_RECHECK : this.work.nextDueAt();
+  }
+
+  // Outside the alarm: makes sure an alarm is armed for the look, never later than one that is.
+  private scheduleWakeCheck(): void {
+    const at = this.wakeCheckAt();
+    if (at === null) return;
+    void this.ctx.storage.getAlarm().then(async (armed) => {
+      if (armed !== null && armed <= at) return;
+      this.setState("look_at", at);
+      await this.ctx.storage.setAlarm(at);
+    }).catch((e) => console.error("arm wake check", e));
+  }
+
+  private wakerStatus(): WakerStatus {
+    const w = this.wakeWanted();
+    return { connected: this.wakers().length > 0, wanted: w.wake, reason: w.reason };
+  }
+
+  // GET /wake without an upgrade: the answer once.
+  wakeAnswer(): { wake: boolean; reason: string } {
+    return this.wakeWanted();
   }
 
   // The wake stays pending until someone hears it: a socket, a held wait, or (by Claim) the runner asking.
@@ -1164,6 +1270,7 @@ export class Library extends DurableObject<Env> {
       lastSyncAt: last === null ? null : Number(last),
       lastError: this.getState("last_error"),
       runner: this.runnerStatus(),
+      waker: this.wakerStatus(),
       queues: this.work.depths({ render: renderFailed, faces: counts.faces.failed ?? 0 }),
       people: this.faces.stats(),
       captions: this.captions.status(),

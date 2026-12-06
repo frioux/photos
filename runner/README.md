@@ -192,6 +192,7 @@ the token is never logged or printed). Flags:
 | `-similarity-after 500` | new faces that make comparing people worthwhile in the middle of a long backfill: at least this many, and a tenth of the library once that is bigger; and never sooner than ten times the last comparison took (at least 2 minutes) |
 | `-merge-threshold 0.62` | similarity score at which two people are proposed for an automatic merge (above 1: never) |
 | `-yield-to-games` | like podpipes: while a Steam game runs, claim nothing, give back what is held, and unload the face model (Linux; on macOS it logs that it does nothing) |
+| `-keep-awake` | on: hold a systemd sleep inhibitor while working and for a minute after; `-keep-awake=false` to leave the machine's sleep alone |
 | `-reindex-faces` | call `RequeueFaces` for this model once, at start; never automatic |
 | `-max-original-mb 256` | largest original downloaded for `render` |
 | `-grace 1m` | after SIGINT or SIGTERM, how long items in flight may finish |
@@ -227,8 +228,21 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
   stops what it is doing (items in flight are cancelled, a reassign pass or clustering is abandoned),
   `Release`s what it holds, unloads the face model so the game has the GPU memory, and claims nothing,
   reporting "waiting for a game to finish"; when the game ends it loads the model again and claims. On macOS
-  there is no `/proc` and no equivalent was looked for: the flag logs one warning and does nothing. Unlike
-  podpipes it does not hold a sleep inhibitor.
+  there is no `/proc` and no equivalent was looked for: the flag logs one warning and does nothing. While a game
+  runs the runner holds no sleep inhibitor (see below).
+- `-keep-awake` (default on; `-keep-awake=false` turns it off), as in podpipes but not tied to `-yield-to-games`:
+  while the runner works it holds a systemd sleep inhibitor, a `systemd-inhibit --what=sleep` child process, so
+  that a machine that suspends itself when idle does not do so in the middle of a batch or a clustering pass, and
+  it lets go a minute after the work ends. Working is everything between a wake and the wait for the next one:
+  claimed items, a batch, a reassign, clustering, similarity, a mirror sync. It is not held while the runner
+  waits for a wake with nothing due, while the Worker is unreachable, or while a game runs. When the wait is for
+  a `next_at` less than 5 minutes away (the quiet period of a reassign, say) it is held through the wait, since
+  a sleeping machine would not wake for a time the Worker has already given out. The child ends with the runner
+  (it is killed at exit and also stops by itself if the runner is killed outright) and is started again, after
+  5 s, if it dies while wanted. Without `systemd-inhibit` on the PATH (macOS, a Linux without systemd) the runner
+  logs that once and does nothing. After a resume from suspend the socket that was open across it is found dead
+  by the 45 s silence limit (the clock that counts it does not run while suspended, so at most 45 s of awake
+  time), or at once by a failed ping write, and the runner dials again and claims.
 - `Report` goes only when kinds, models, what is being worked on or the status line changed, and a
   change of the latter two not more than every 30 s.
 

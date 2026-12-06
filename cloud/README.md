@@ -29,6 +29,7 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 | `DROPBOX_APP_KEY` | The app key from the Dropbox app console. |
 | `DROPBOX_APP_SECRET` | The app secret. Also verifies webhook signatures. |
 | `RUNNER_TOKEN` | Any long random string. The home runner's bearer token for `/runner/*`; unset, those routes refuse everything. See `RUNNER.md`. |
+| `WAKE_TOKEN` | Any long random string, not the runner's. The Raspberry Pi's bearer token for `GET /wake`; unset, `/wake` refuses everything. See "Waking the runner's machine". |
 | `ANTHROPIC_API_KEY` | An Anthropic API key. Turns on captions (below); unset, the caption stage is off, the status screen says so, and nothing is ever sent to Anthropic. |
 
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
@@ -114,6 +115,28 @@ Upgrading a live Library adds only tables, indexes and one `faces.model` column;
 HEAD's schema with data.
 The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (three thumbnail
 lanes and three metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.
+
+## Waking the runner's machine
+
+The runner's machine suspends when idle, and nothing outside the LAN can reach it. An always-on Raspberry Pi on the LAN
+(`../service/pi/`, the same script podpipes uses) holds one WebSocket to `GET /wake` and sends a Wake-on-LAN packet
+for each `{"wake": true, "reason": "..."}` the Library pushes. The header is `Authorization: Bearer <WAKE_TOKEN>`
+(constant-time compare, unset refuses all, no session or Origin check, in `run_worker_first`); it opens nothing else.
+Without an upgrade `/wake` answers `{wake, reason}` once as JSON, which is a handy check.
+
+`Library.wakeWanted` says yes only when the runner is not there and `Work.readyWork` finds something a `Claim` would
+hand out now (a render, a faces photo, a due reassign pass; work with `next_at` still ahead does not count). The runner
+is there while its socket has been heard from within 45 s (its opening or a ping: three of its 15 s pings, since a
+suspended machine does not close its socket), a `/runner/wait` is held, or a report is under 30 s old.
+The Pi's socket is tagged `waker`, replaces an older one (1000, `replaced`), answers `ping` without waking the object and
+is never read as a runner (nor the runner's as a Pi). `pushWake` sends only a yes, and only to a waker heard from within
+45 s, so nothing is read when none is connected: when the socket opens, when work for the runner appears
+(`nudgeRunner`), when a runner socket closes, and at the end of every alarm. While a waker is connected and work could be
+claimed, the one alarm also comes in a minute (`wakeCheckAt`): it pushes again until the runner shows up, and notices a
+runner that vanished without closing its socket. With work only due later it is armed for when it falls due; with no
+waker or nothing waiting it is not armed at all. Such an early look (`look_at`) leaves a Dropbox wait (`wait_until`) alone.
+`/api/status` has `waker: {connected, wanted, reason}`, shown under Runner on the status screen. Tests are in
+test/wake.test.ts.
 
 ## Captions and text search
 

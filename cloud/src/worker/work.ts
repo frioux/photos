@@ -106,10 +106,34 @@ export class Work {
           items.push(kind === "render" ? { ...base, path: r.path_display, size: r.size } : { ...base, width: r.width ?? null, height: r.height ?? null });
         }
       }
-      const later = this.db.rows(`SELECT MIN(${k.after}) AS at FROM photos WHERE ${queued(k)} AND ${k.after} > ?`, t)[0].at;
-      soonest((later as number | null) ?? null);
+      soonest(this.laterAt(k, t));
     }
     return { items, next_at: next };
+  }
+
+  // The earliest time after `t` at which a queued photo of this kind becomes claimable; null if none waits for time.
+  private laterAt(k: Kind, t: number): number | null {
+    return (this.db.rows(`SELECT MIN(${k.after}) AS at FROM photos WHERE ${queued(k)} AND ${k.after} > ?`, t)[0].at as number | null) ?? null;
+  }
+
+  // What a `claim` of every kind would get right now, in a few words; null when it would get nothing.
+  readyWork(): string | null {
+    const t = this.now();
+    for (const [name, k] of Object.entries(KINDS)) {
+      if (this.db.rows(`SELECT 1 FROM photos WHERE ${queued(k)} AND ${k.after} <= ? LIMIT 1`, t).length) return name === "render" ? "photos wait to be rendered" : "photos wait for their faces";
+    }
+    return this.reassignReady() ? "a face reassign pass is due" : null;
+  }
+
+  // When, with nobody doing anything, something more becomes claimable (what `claim` calls next_at); null for never.
+  nextDueAt(): number | null {
+    const t = this.now();
+    let next = this.reassignAt(t);
+    for (const k of Object.values(KINDS)) {
+      const at = this.laterAt(k, t);
+      if (at !== null && (next === null || at < next)) next = at;
+    }
+    return next;
   }
 
   private claimReassign(t: number, lease: number): unknown | null {

@@ -15,11 +15,24 @@ export async function tokenMatches(given: string, secret: string): Promise<boole
   return (crypto.subtle as SubtleCrypto & { timingSafeEqual(a: ArrayBuffer, b: ArrayBuffer): boolean }).timingSafeEqual(a, b);
 }
 
-// Every /runner route needs the bearer token; with no RUNNER_TOKEN set none is served. Cookies are not looked at.
-export async function runnerAuthorized(request: Request, env: Env): Promise<boolean> {
+// The request's bearer token is the secret; an unset secret matches nothing. Cookies are not looked at.
+async function bearerIs(request: Request, secret: string | undefined): Promise<boolean> {
   const header = request.headers.get("Authorization") ?? "";
   const given = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
-  return !!env.RUNNER_TOKEN && !!given && (await tokenMatches(given, env.RUNNER_TOKEN));
+  return !!secret && !!given && (await tokenMatches(given, secret));
+}
+
+// Every /runner route needs the bearer token; with no RUNNER_TOKEN set none is served.
+export const runnerAuthorized = (request: Request, env: Env): Promise<boolean> => bearerIs(request, env.RUNNER_TOKEN);
+
+// GET /wake, for the Pi that sends Wake-on-LAN (see service/pi). WAKE_TOKEN is its own secret and opens nothing else.
+// Without an upgrade the answer {wake, reason} is given once as JSON; with one the Library holds the socket and pushes it.
+export async function wakeRoute(request: Request, env: Env): Promise<Response> {
+  if (!(await bearerIs(request, env.WAKE_TOKEN))) return Response.json({ error: "unauthorized" }, { status: 401 });
+  if (request.headers.get("Upgrade") !== "websocket") return Response.json(await library(env).wakeAnswer());
+  const forward = new Request(request);
+  forward.headers.set("X-Socket", "waker");
+  return library(env).fetch(forward);
 }
 
 // POST /runner/rpc: {method, args}. Past the token every outcome is HTTP 200: {result} or {error: {code, message}}.

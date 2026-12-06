@@ -10,6 +10,7 @@ import (
 	"image"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -59,7 +60,12 @@ type Config struct {
 	LeaseMargin  time.Duration // kept back from a lease (default 3 s)
 	MinWait      time.Duration // shortest sleep after an empty Claim (default 1 s)
 	ReportEvery  time.Duration // fewest seconds between Reports that only differ in what is going on (default 30 s)
-	Log          *slog.Logger
+	// Inhibit makes the command that holds a sleep inhibitor for as long as it runs (see SystemdInhibit);
+	// nil holds none. The machine is kept awake while the runner works and AwakeLinger after.
+	Inhibit     func() *exec.Cmd
+	AwakeLinger time.Duration // default 1 minute
+	AwakeRetry  time.Duration // before the inhibitor is started again if it ended or would not start (default 5 s)
+	Log         *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -87,6 +93,12 @@ func (c *Config) defaults() {
 	}
 	if c.MinWait == 0 {
 		c.MinWait = time.Second
+	}
+	if c.AwakeLinger == 0 {
+		c.AwakeLinger = defaultAwakeLinger
+	}
+	if c.AwakeRetry == 0 {
+		c.AwakeRetry = defaultAwakeRetry
 	}
 	if c.ReportEvery == 0 {
 		c.ReportEvery = 30 * time.Second
@@ -132,6 +144,7 @@ type Runner struct {
 		refused           map[string]int
 	}
 
+	awake          *awake
 	playing        atomic.Bool
 	resume         chan struct{} // a game started or ended
 	games          games
@@ -162,6 +175,7 @@ func New(cfg Config, c *cloud.Client, det Detector) (*Runner, error) {
 		return nil, errors.New("no kinds to do")
 	}
 	r := &Runner{cfg: cfg, cloud: c, det: det, log: cfg.Log, cpu: make(chan struct{}, min(2, cfg.Workers)), resume: make(chan struct{}, 1)}
+	r.awake = newAwake(cfg.Inhibit, cfg.AwakeLinger, cfg.AwakeRetry, cfg.Log)
 	r.phase.Store("idle")
 	return r, nil
 }
@@ -185,6 +199,8 @@ func (r *Runner) Run(soft, hard context.Context) error {
 	var served sync.WaitGroup
 	served.Add(1)
 	go func() { defer served.Done(); r.cloud.Serve(serveCtx) }()
+	served.Add(1)
+	go func() { defer served.Done(); r.awake.run(serveCtx) }()
 	defer func() { stopServe(); served.Wait() }()
 
 	r.startGames(serveCtx)
@@ -226,6 +242,11 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		if r.pauseForGame(soft) {
 			continue
 		}
+		// Everything from here to the wait is work, or the attempt to find some: the machine stays awake.
+		// Not while the Worker keeps failing, though: retries a minute apart would hold it awake for good.
+		if backoff == time.Second {
+			r.awake.set(true)
+		}
 		if r.mir != nil && !synced {
 			if err := r.syncMirror(hard); err != nil {
 				if !r.retryAfter(soft, &backoff, "syncing faces", err) {
@@ -265,6 +286,7 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			continue
 		}
 		backoff = time.Second
+		r.awake.set(true)
 		r.setHints(res.ReassignReady, res.AutoMerge)
 		if len(res.Items) > 0 {
 			r.drained = false
@@ -285,6 +307,11 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		}
 		if r.reassignReady() {
 			continue // the Worker says a pass can be had now (a Report said so while idle)
+		}
+		// A next_at that is near (the quiet period of a reassign, a lease) is worked until, awake: the
+		// Worker wakes the machine for new work, not for a time it already told us.
+		if res.NextAt == nil || time.Until(time.UnixMilli(*res.NextAt)) > shortWait {
+			r.awake.set(false)
 		}
 		r.waitFor(soft, res.NextAt)
 	}
@@ -337,6 +364,7 @@ func (r *Runner) retryAfter(soft context.Context, backoff *time.Duration, what s
 		level = slog.LevelError
 	}
 	r.log.Log(soft, level, "failed; will retry", "while", what, "err", err, "in", *backoff)
+	r.awake.set(false) // nothing can be done until the Worker answers
 	select {
 	case <-soft.Done():
 		return false

@@ -137,6 +137,7 @@ func (r *Runner) pauseForGame(soft context.Context) bool {
 	if u, ok := r.det.(Unloader); ok {
 		u.Unload()
 	}
+	r.awake.set(false)
 	r.setPhase(soft, "waiting for a game to finish")
 	for r.playing.Load() {
 		select {

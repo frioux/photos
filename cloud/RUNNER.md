@@ -56,6 +56,10 @@ of any other shape is answered `{"error": {"code": "invalid", ...}}`, with the `
   Answer it with `Claim`. Wakes are cheap and may be spurious. They are not repeated for work already there.
 - A new runner socket closes the old one (close code 1000, reason `replaced`): a machine back from suspension leaves a
   dead socket behind. Reconnect with backoff (1 s doubling to a minute), and `Claim` once after every connect.
+- A machine that suspends is woken by a Raspberry Pi on its LAN, not by the runner: the Worker tells the Pi (`GET /wake`,
+  its own `WAKE_TOKEN`; see `README.md`, "Waking the runner's machine") when the runner is not online (no ping, wait or
+  report within 45 s) and a `Claim` would get something now. Keep pinging every 15 s while awake: three missed pings and
+  the Worker takes the runner for gone, and wakes the machine again if work is waiting.
 - Never poll `Claim` on a timer. After an empty `Claim`, sleep until a wake or `next_at`.
 
 ## Work: `Claim`, `Finish`, `Fail`

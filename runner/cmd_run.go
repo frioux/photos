@@ -78,6 +78,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	similarityAfter := fs.Int("similarity-after", 500, "new faces that make comparing people worthwhile in the middle of a long backfill (a big library waits for a tenth of its size)")
 	mergeAt := fs.Float64("merge-threshold", float64(runloop.DefaultMergeThreshold), "similarity score (0..1) at which two people are proposed for an automatic merge; above 1 never merges")
 	yield := fs.Bool("yield-to-games", false, "claim nothing and give back what is held while a Steam game runs (Linux), like podpipes")
+	keepAwake := fs.Bool("keep-awake", true, "hold a systemd sleep inhibitor (systemd-inhibit) while working and a minute after; does nothing where there is none")
 	reindex := fs.Bool("reindex-faces", false, "ask the Worker to redo the faces made by any other model (RequeueFaces), once, at start")
 	maxMB := fs.Int("max-original-mb", 256, "largest original to download, in MiB")
 	grace := fs.Duration("grace", time.Minute, "after SIGINT or SIGTERM, how long items in flight may finish")
@@ -110,6 +111,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		StopAfter: *stopAfter, ClusterAfter: *clusterAfter, ReindexFaces: *reindex,
 		SimilarityAfter: *similarityAfter, MergeThreshold: float32(*mergeAt), YieldToGames: *yield,
 		MaxOriginal: int64(*maxMB) << 20, Log: log,
+	}
+	if *keepAwake {
+		if cfg.Inhibit = runloop.SystemdInhibit(); cfg.Inhibit == nil {
+			log.Info("no systemd-inhibit on the PATH: the machine is not kept from sleeping while the runner works")
+		}
 	}
 	var det runloop.Detector
 	for _, k := range cfg.Kinds {

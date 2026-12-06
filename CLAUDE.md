@@ -29,6 +29,9 @@ and Cloudflare container.
     `gen2brain/heic`, and captions through a `llama-server` child process as podpipes does. On the Mac the
     face models are fastest on CoreML (NeuralNetwork format) and SigLIP on CPU. Linux with CUDA is not yet tried.
   - Gemma 4 thinks by default: caption requests need `"chat_template_kwargs":{"enable_thinking":false}`.
+- A Raspberry Pi on the LAN wakes the runner's machine (`service/pi/`, podpipes' script unchanged): it holds a WebSocket
+  to the Worker's `GET /wake` (own `WAKE_TOKEN`), and the `Library` pushes `{"wake":true,"reason"}` when the runner is
+  absent and has work it could claim; the Pi sends Wake-on-LAN.
 - Text search: a caption and tags per photo are written at index time and searched as text in the Worker,
   so search works while the runner is asleep. Image-embedding search runs on the runner and a query wakes it.
 
