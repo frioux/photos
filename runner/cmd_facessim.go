@@ -43,6 +43,7 @@ func cmdFacesSim(ctx context.Context, args []string) error {
 	cohesion := fs.String("cohesion", "0", "merge score must be this share of the higher cohesion, 0 for off (list)")
 	margin := fs.Float64("margin", cluster.DefaultMergeMargin, "an unplaced person's next best merge must score this much less")
 	rounds := fs.Int("rounds", 4, "most rounds of assign, cluster and merge")
+	seeds := fs.Bool("seeds", false, "the run loop's seed rule: each dissolved named person keeps one face, and clustering gives it the unassigned faces of its cluster")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,7 +110,7 @@ func cmdFacesSim(ctx context.Context, args []string) error {
 														p := sim.Params{SamePhoto: sp, DupSim: float32(dup), Window: time.Duration(win * float64(24*time.Hour)), NoUndated: nu,
 															K: int(kk), MinSim: float32(ms), Either: !mu, MinSize: *minSize, AssignK: int(ak), AssignMinSim: float32(am),
 															Merge: float32(mg), MaxShared: int(xs), MaxSharedFrac: float32(xf), MinFaces: *minFaces, Cohesion: float32(co),
-															Margin: float32(*margin), Rounds: *rounds}
+															Margin: float32(*margin), Rounds: *rounds, Seeds: *seeds}
 														if !sp {
 															p.DupSim = float32(lists.dupSim[0])
 														}

@@ -765,3 +765,71 @@ func PickMerges(pairs []MergeScore, l MergeLimits) []MergeScore {
 	}
 	return out
 }
+
+// ---- seed people ----
+
+// The seed rule, shared by the run loop and faces-sim. A person the owner made certain of (named, or with a face a
+// user placed) who holds fewer than SeedMaxFaces faces is a seed: after a rebuild it is one face or a few, and the
+// faces of it that are unassigned again are found by clustering them together with the seed faces. A cluster needs
+// SeedMinCluster faces in all (seeds and unassigned together) to be trusted with that.
+const (
+	SeedMaxFaces   = 20
+	SeedMinCluster = 5
+)
+
+// SeedPlacement is a cluster whose seed faces are all of one person: its unassigned members go to that person.
+type SeedPlacement struct {
+	Person  int64
+	Seeds   []int // indexes of its seed faces
+	Members []int // indexes of its unassigned faces
+}
+
+// SplitBySeeds sorts the clusters of ClusterConstrained over a pool of unassigned faces and seed faces. seedOf gives
+// the person of a seed face and 0 for an unassigned one. A cluster with seed faces of exactly one person (and at
+// least SeedMinCluster faces) is a placement; one with no seed faces, or with seeds of several people, who disagree
+// and are not guessed between, gives its unassigned faces back in rest, in the order of clusters, where the caller
+// makes a new group of them (if enough). disagree counts the clusters with disagreeing seeds.
+func SplitBySeeds(clusters [][]int, seedOf func(i int) int64) (placed []SeedPlacement, rest [][]int, disagree int) {
+	for _, g := range clusters {
+		var members, seeds []int
+		owners := map[int64]bool{}
+		for _, ix := range g {
+			if p := seedOf(ix); p != 0 {
+				seeds = append(seeds, ix)
+				owners[p] = true
+			} else {
+				members = append(members, ix)
+			}
+		}
+		switch {
+		case len(owners) == 1:
+			if len(g) >= SeedMinCluster && len(members) > 0 {
+				placed = append(placed, SeedPlacement{Person: seedOf(seeds[0]), Seeds: seeds, Members: members})
+			}
+		case len(owners) > 1:
+			disagree++
+			fallthrough
+		default:
+			rest = append(rest, members)
+		}
+	}
+	return placed, rest, disagree
+}
+
+// SeedProposals are the proposals of a placement: each unassigned member to the person, scored by its best cosine
+// to a seed face of the cluster, which is what ties it to the person. Members the person was rejected from (as
+// rejected says) are left out. vecs and meta are those of the pool the cluster indexes.
+func SeedProposals(pl SeedPlacement, ids []int64, vecs [][]float32, meta []Meta, rejected func(i int, person int64) bool) []Proposal {
+	var out []Proposal
+	for _, ix := range pl.Members {
+		if rejected(ix, pl.Person) {
+			continue
+		}
+		best := float32(-1)
+		for _, sx := range pl.Seeds {
+			best = max(best, dot(vecs[ix], vecs[sx]))
+		}
+		out = append(out, Proposal{ID: ids[ix], Meta: meta[ix], Vec: vecs[ix], Person: pl.Person, Sim: best})
+	}
+	return out
+}

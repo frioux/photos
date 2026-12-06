@@ -318,6 +318,37 @@ func (m *Mirror) Unassigned() []Face {
 	return out
 }
 
+// SeedFaces returns the faces of the mirror's model that belong to seed people, in id order: people the owner
+// has made certain of (named, or with a face a user placed) who hold fewer than max faces in all. After a rebuild
+// such a person is a seed (one face, or a few) that the rest of its faces can be found again from.
+func (m *Mirror) SeedFaces(max int) []Face {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	held := map[int64]int{}
+	sure := map[int64]bool{}
+	for id, p := range m.people {
+		if p.Named {
+			sure[id] = true
+		}
+	}
+	for _, f := range m.faces {
+		if f.Person != 0 && f.Model == m.model {
+			held[f.Person]++
+			if f.Decided() {
+				sure[f.Person] = true
+			}
+		}
+	}
+	var out []Face
+	for _, f := range m.faces {
+		if f.Person != 0 && f.Model == m.model && sure[f.Person] && held[f.Person] < max {
+			out = append(out, *f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
 // Faces returns a copy of the record of every face of the mirror's model, in id order (the vectors are shared,
 // never written). Faces of other models are left out.
 func (m *Mirror) Faces() []Face {

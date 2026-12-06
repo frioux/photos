@@ -147,7 +147,7 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
   reads the mirror exactly as `faces-audit` does (same `-data`, so the same cache; `-offline` on either command uses the cache with
   no call to the Worker and no credentials; otherwise only the three Pulls). It writes nothing anywhere; its defaults are `run`'s
   (`cluster.Default*`, defined once). Steps: (1) `-dissolve all|twice>=N|id,id` (default `twice>=3`) makes every automatically assigned face of those people
-  unassigned; faces a user placed stay, people stay (possibly empty). (2) `-holdout` (default 0.5) of the photos with two or more faces,
+  unassigned; faces a user placed stay, people stay (possibly empty). With `-seeds` a named person also keeps one face, as the Worker's rebuild does, and the seed rule above applies. (2) `-holdout` (default 0.5) of the photos with two or more faces,
   by a hash of the photo id, are hidden from the same-photo rules (also from the shared-photo count of merges) and used only to score.
   (3) Rounds (`-rounds`, default 4) of: constrained assignment of unassigned faces to people, best proposal first with a re-check
   per photo; constrained clustering of what is left into new groups; constrained merging of people and groups; until nothing changes.
@@ -234,6 +234,20 @@ What `run` does with them:
 - Clustering: `ClusterConstrained` with `-cluster-k`, `-cluster-minsim`, the window and `DupSim`. One pass takes up to 40,000
   unassigned faces (a rebuilt person of 27,000 in one window, about 5 s and a few hundred MB on the real mirror); more are swept in
   windows by id as before.
+- Seed people: a person who is named, or has a face a user placed, and holds fewer than `cluster.SeedMaxFaces` (20) faces is a
+  seed. This is what a rebuild of a named person leaves: its cover face, or the faces a user placed, and tens of thousands of
+  unassigned faces. The seed faces join the pool that `clusterUnassigned` clusters (in every window of a sweep), under the same
+  rules. A cluster whose seed faces are all one person (and with at least `cluster.SeedMinCluster`, 5, faces in all) gives its
+  unassigned faces to that person through `Assign`, scored by each face's best cosine to a seed face of the cluster, after
+  leaving out faces rejected from the person and checking the person's faces in each photo (`Occupancy`, as for assignment); it
+  makes no new group. A cluster with seed faces of two or more people does not guess: its unassigned faces make a new unnamed group
+  as usual. A cluster without a seed face is as before. Faces a user decided about never move. The log line `seed people` says how
+  many seeds, clusters given to a person, faces and clusters with disagreeing seeds. Once the person holds 20 faces or more it is an
+  ordinary anchored person and the three tiers of assignment take over: in a reassign pass the order is assignment first (the seed
+  cannot yet outvote anything), then clustering (the person grows), then comparison and merges (an unnamed group of the same person
+  that clustering split off now meets a person with enough faces to merge into), and the next pass assigns stragglers by the tiers.
+  `faces-sim -seeds` replays it: each dissolved named person keeps its first face as a seed (the shared logic is
+  `cluster.SplitBySeeds` and `SeedProposals`).
 - Merging: the pairs `Similarities` finds are what the Worker's suggestion list gets (the Worker hides people who are together).
   Pairs within 0.12 of the threshold are scored again by `MergeScores` (on the same candidates, not a second search) and `PickMerges`
   takes at most 25 with: score at least `-merge-threshold`; at least 5 faces taking part a side; at most 2 shared (non-duplicate)
@@ -367,7 +381,7 @@ product of two copies of a unit vector can come out a hair over 1 and the Worker
 the Worker applied goes into the mirror. The `reassign` item comes with the other kinds of a `Claim`
 (see above). It is done before the rest of its batch, with its lease kept up by `Extend`: it pulls, re-runs the rule for
 every unassigned and auto-assigned face (in parallel over the cores), sends the changes, clusters what is
-left unassigned (`Clusters`, at most 200 groups of 5000 per call), compares people (below) and
+left unassigned (`Clusters`, at most 200 groups of 5000 per call; faces that cluster with a seed person's faces go to her through `Assign` instead), compares people (below) and
 `Finish`es. When the faces queue is empty and `-cluster-after` new faces are waiting (or the queue has
 drained), the same clustering and comparison run alone.
 

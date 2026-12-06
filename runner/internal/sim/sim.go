@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ type World struct {
 	decided   []bool          // a user placed the face
 	blocked   []bool          // a user said the face is nobody (it is not assigned, clustered or compared)
 	dissolved []bool
+	cover     map[int]bool // the face each dissolved named person keeps as a seed when Params.Seeds is on
 	anchored  map[int64]bool
 	holdout   map[int64]bool
 	maxPerson int64
@@ -108,6 +110,15 @@ func NewWorld(in Input, dissolve string, holdout float64) (*World, error) {
 		w.DissolvedPeople = append(w.DissolvedPeople, p)
 	}
 	sort.Slice(w.DissolvedPeople, func(a, b int) bool { return w.DissolvedPeople[a] < w.DissolvedPeople[b] })
+	// The Worker keeps the cover face of a named person a rebuild empties (here the first of its dissolved faces).
+	w.cover = map[int]bool{}
+	seen := map[int64]bool{}
+	for i, f := range w.faces {
+		if w.dissolved[i] && in.People[f.Person].Named && !seen[f.Person] {
+			seen[f.Person] = true
+			w.cover[i] = true
+		}
+	}
 	w.baselineTwice = w.twice(orig)
 	return w, nil
 }
@@ -270,6 +281,10 @@ type Params struct {
 	Margin        float32 `json:"margin"`          // default 0.05
 
 	Rounds int `json:"rounds"` // default 4
+
+	// Seeds turns on the seed rule of the run loop (cluster.SplitBySeeds) and makes each dissolved named person keep
+	// one face as its seed, as the Worker's rebuild does.
+	Seeds bool `json:"seeds"`
 }
 
 func (p *Params) defaults() {
@@ -414,6 +429,11 @@ func (w *World) Run(p Params, cache *Cache, stop func() bool) Result {
 	for k, v := range w.anchored {
 		st.anchored[k] = v
 	}
+	if p.Seeds {
+		for i := range w.cover {
+			st.cur[i] = w.faces[i].Person
+		}
+	}
 	if cache != nil && cache.knn == nil {
 		cache.knn = map[knnKey][][]cluster.Neighbor{}
 	}
@@ -520,6 +540,10 @@ func (s *runState) cluster() bool {
 	if len(pool) < s.p.MinSize {
 		return false
 	}
+	unassigned := len(pool)
+	if s.p.Seeds {
+		pool = append(pool, s.seedFaces()...)
+	}
 	vecs := make([][]float32, len(pool))
 	metas := make([]cluster.Meta, len(pool))
 	h := fnv.New64a()
@@ -549,15 +573,66 @@ func (s *runState) cluster() bool {
 			s.cache.mu.Unlock()
 		}
 	}
-	groups := cluster.ClusterLinks(vecs, metas, knn, cluster.ConstrainedOptions{K: s.p.K, MinSim: s.p.MinSim, Either: s.p.Either, MinSize: s.p.MinSize, Constraints: s.c})
-	for _, g := range groups {
+	clusters := cluster.ClusterLinks(vecs, metas, knn, cluster.ConstrainedOptions{K: s.p.K, MinSim: s.p.MinSim, Either: s.p.Either, MinSize: s.p.MinSize, Constraints: s.c})
+	placed, rest, _ := cluster.SplitBySeeds(clusters, func(k int) int64 {
+		if k < unassigned {
+			return 0
+		}
+		return s.cur[pool[k]]
+	})
+	changed := false
+	if len(placed) > 0 {
+		ids := make([]int64, len(pool))
+		for k, i := range pool {
+			ids[k] = s.w.faces[i].ID
+		}
+		var found []cluster.Proposal
+		for _, pl := range placed {
+			found = append(found, cluster.SeedProposals(pl, ids, vecs, metas, func(k int, person int64) bool {
+				return slices.Contains(s.w.faces[pool[k]].Rejected, person)
+			})...)
+		}
+		var assigned []cluster.Assigned
+		for i, f := range s.w.faces {
+			if s.cur[i] != 0 {
+				assigned = append(assigned, cluster.Assigned{ID: f.ID, Person: s.cur[i], Meta: s.meta[i], Vec: f.Vec})
+			}
+		}
+		for _, a := range cluster.NewOccupancy(assigned).Accept(found, s.c.DupSim) {
+			s.cur[s.w.byID[a.ID]] = a.Person
+			changed = true
+		}
+	}
+	for _, g := range rest {
+		if len(g) < s.p.MinSize {
+			continue
+		}
 		id := s.next
 		s.next++
 		for _, k := range g {
 			s.cur[pool[k]] = id
 		}
+		changed = true
 	}
-	return len(groups) > 0
+	return changed
+}
+
+// seedFaces are the faces of seed people (see cluster.SeedMaxFaces) as the run stands: those of anchored people who
+// hold few faces.
+func (s *runState) seedFaces() []int {
+	held := map[int64]int{}
+	for _, p := range s.cur {
+		if p != 0 {
+			held[p]++
+		}
+	}
+	var out []int
+	for i, p := range s.cur {
+		if p != 0 && s.anchored[p] && held[p] < cluster.SeedMaxFaces && !s.w.blocked[i] {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // merge scores the people (and groups) and folds the picked pairs together, the smaller into the larger, or into the

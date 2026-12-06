@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -344,29 +345,63 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	un = un[start:end]
 	r.clusterMore = true // until this window is sent: a failed pass leaves the sweep to be tried again
 	t0 := time.Now()
-	vecs := make([][]float32, len(un))
-	meta := make([]cluster.Meta, len(un))
-	for i, f := range un {
+	// The faces of seed people go in every window, after the unassigned ones.
+	seeds := r.mir.SeedFaces(cluster.SeedMaxFaces)
+	pool := append(append([]mirror.Face(nil), un...), seeds...)
+	vecs := make([][]float32, len(pool))
+	meta := make([]cluster.Meta, len(pool))
+	for i, f := range pool {
 		vecs[i], meta[i] = f.Vec, f.Meta()
 	}
-	var groups [][]int64
 	clusters := cluster.ClusterConstrained(vecs, meta, cluster.ConstrainedOptions{
 		K: r.cfg.ClusterK, MinSim: r.cfg.ClusterMinSim, Constraints: r.constraints(), Stop: func() bool { return ctx.Err() != nil }})
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, g := range clusters {
-		for len(g) > 0 {
-			n := min(len(g), maxGroupSize)
-			ids := make([]int64, n)
-			for i, ix := range g[:n] {
-				ids[i] = un[ix].ID
+	seedOf := func(ix int) int64 {
+		if ix < len(un) {
+			return 0
+		}
+		return pool[ix].Person
+	}
+	placed, rest, disagree := cluster.SplitBySeeds(clusters, seedOf)
+	ids := make([]int64, len(pool))
+	for i, f := range pool {
+		ids[i] = f.ID
+	}
+	var found []cluster.Proposal
+	for _, pl := range placed {
+		found = append(found, cluster.SeedProposals(pl, ids, vecs, meta, func(ix int, person int64) bool {
+			return slices.Contains(pool[ix].Rejected, person)
+		})...)
+	}
+	var groups [][]int64
+	for _, members := range rest {
+		for len(members) >= 5 {
+			n := min(len(members), maxGroupSize)
+			g := make([]int64, n)
+			for i, ix := range members[:n] {
+				g[i] = ids[ix]
 			}
-			groups = append(groups, ids)
-			g = g[n:]
+			groups = append(groups, g)
+			members = members[n:]
 		}
 	}
-	r.log.Info("clustered", "unassigned", len(un), "groups", len(groups), "ms", time.Since(t0).Milliseconds())
+	seedPeople := map[int64]bool{}
+	for _, f := range seeds {
+		seedPeople[f.Person] = true
+	}
+	if len(seedPeople) > 0 || len(found) > 0 {
+		assigned, _ := r.mir.Snapshot()
+		props := r.accept(cluster.NewOccupancy(assigned), found)
+		r.log.Info("seed people", "people", len(seedPeople), "clusters_to_a_person", len(placed), "faces", len(props), "clusters_with_disagreeing_seeds", disagree)
+		if len(props) > 0 {
+			if err := r.sendAssignments(ctx, props); err != nil {
+				return err
+			}
+		}
+	}
+	r.log.Info("clustered", "unassigned", len(un), "seed_faces", len(seeds), "groups", len(groups), "ms", time.Since(t0).Milliseconds())
 	created, skipped := 0, 0
 	for len(groups) > 0 {
 		n := min(len(groups), maxGroups)
