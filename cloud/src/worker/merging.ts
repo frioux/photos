@@ -1,4 +1,4 @@
-import type { AutoMerge, FaceRef, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
+import type { Change, FaceRef, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
 import type { FaceStore, Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, type Args } from "./rpc";
 
@@ -15,9 +15,8 @@ const SIMILAR_MAX = 100;
 const SUGGESTIONS_DEFAULT = 20;
 const SUGGESTIONS_MAX = 50;
 const SHOWN_FACES = 3;
-// Automatic merges stay in the log (and can be undone) this long; the People screen lists the latest few.
-const MERGE_LOG_KEEP = 30 * 86_400_000;
-const MERGE_LOG_SHOWN = 10;
+// The People screen lists the latest changes that can be undone.
+const CHANGES_SHOWN = 20;
 const MOVED_SHOWN = 5;
 // Two people are together when they share at least this many photos and at least this share of the photos of the one
 // with fewer. Honest duplicates of one person in a photo (mirrors, photos of photos) are about 1% of photos;
@@ -259,37 +258,62 @@ export class Merging {
         this.faces.merge(d.into, [d.from], now, { score: p.score });
         applied.push({ from: d.from, into: d.into, faces });
       });
-      if (applied.length) this.db.rows("DELETE FROM auto_merges WHERE at < ?", now - MERGE_LOG_KEEP);
     });
     return { enabled, applied, refused };
   }
 
   // ---- the log and Undo ----
 
-  recentAutoMerges(): AutoMerge[] {
+  // The latest changes not yet undone, newest first. A merge into a person who is gone cannot be undone and is left out.
+  recentChanges(): Change[] {
     return this.db
-      .rows("SELECT id, at, into_id, score, faces, face_ids FROM auto_merges WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?", MERGE_LOG_SHOWN)
+      .rows("SELECT id, kind, at, person_id, score, faces, face_ids, name FROM change_log WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?", CHANGES_SHOWN)
       .flatMap((r) => {
-        const into = this.faces.person(r.into_id as number);
-        if (!into) return [];
-        return [{ id: r.id as number, at: r.at as number, score: r.score as number, faces: r.faces as number, into, moved: this.shown(r.face_ids as string, into, MOVED_SHOWN, false) }];
+        const person = this.faces.person(r.person_id as number);
+        const rebuild = r.kind === "rebuild";
+        if (!person && !rebuild) return [];
+        const moved = rebuild
+          ? this.db
+              .rows(`SELECT id, photo_id FROM faces WHERE gone = 0 AND id ${IN_LIST} ORDER BY det_score DESC LIMIT ?`, r.face_ids as string, MOVED_SHOWN)
+              .map((f) => ({ id: f.id as number, photoId: f.photo_id as number }))
+          : this.shown(r.face_ids as string, person!, MOVED_SHOWN, false);
+        return [{
+          id: r.id as number, kind: r.kind as Change["kind"], at: r.at as number, faces: r.faces as number, score: (r.score as number | null) ?? null,
+          person, name: (r.name as string | null) ?? null, moved,
+        }];
       });
   }
 
-  // Moves exactly the faces of an automatic merge that are still in the person they went into back into a new
-  // unnamed group, and records that the two are different people. The moved faces are also "not" that person, so the
-  // runner does not put them back one by one.
+  // Takes a change back, once, and returns the person it concerns.
+  // A merge: the faces that are still in the person they went into move back into a person made again for the source,
+  // with its name and hidden flag; a target that took the source's name loses it. The two are recorded as different
+  // people, and the moved faces are also "not" that person, so the runner does not put them back one by one.
+  // What the merge folded into the target is not unpicked: the source's rejections, its "different people" decisions and
+  // its similarity pairs stay with the target.
+  // A rebuild: see FaceStore.restore.
   undo(id: number, userId: string, now: number): PersonSummary {
     return this.db.tx(() => {
-      const m = this.db.rows("SELECT into_id, face_ids, undone_at FROM auto_merges WHERE id = ?", id)[0];
-      if (!m) throw new Error("not found: merge");
-      if (m.undone_at !== null) throw new Error("invalid: that merge was already undone");
-      const into = m.into_id as number;
-      const group = this.faces.splitOff(JSON.parse(m.face_ids as string) as number[], into, now);
-      if (group === null) throw new Error("invalid: none of those faces are in that person any more");
-      this.db.rows("UPDATE auto_merges SET undone_at = ? WHERE id = ?", now, id);
-      this.markDifferent(group, into, userId, now);
-      return this.faces.person(group)!;
+      const e = this.db.rows("SELECT * FROM change_log WHERE id = ?", id)[0];
+      if (!e) throw new Error("not found: change");
+      if (e.undone_at !== null) throw new Error("invalid: that change was already undone");
+      const faceIds = JSON.parse(e.face_ids as string) as number[];
+      const target = e.person_id as number;
+      let result: number;
+      if (e.kind === "rebuild") {
+        result = this.faces.restore(target, e.name as string | null, e.hidden === 1, faceIds, now);
+      } else {
+        const t = this.db.rows("SELECT name FROM people WHERE id = ?", target)[0];
+        if (!t) throw new Error("invalid: the person these faces joined is gone");
+        // Before the faces leave, so that a target left with none and no name is deleted.
+        if (e.took_name === 1 && t.name === e.name) this.db.rows("UPDATE people SET name = NULL, hidden = ? WHERE id = ?", e.target_hidden ?? 0, target);
+        const group = this.faces.splitOff(faceIds, target, now);
+        if (group === null) throw new Error("invalid: none of those faces are in that person any more");
+        this.db.rows("UPDATE people SET name = ?, hidden = ? WHERE id = ?", e.name, e.hidden, group);
+        if (this.db.rows("SELECT 1 FROM people WHERE id = ?", target).length) this.markDifferent(group, target, userId, now);
+        result = group;
+      }
+      this.db.rows("UPDATE change_log SET undone_at = ? WHERE id = ?", now, id);
+      return this.faces.person(result)!;
     });
   }
 }

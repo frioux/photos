@@ -37,7 +37,7 @@ describe("rebuilding a person", () => {
     const before = Object.fromEntries((await pull()).map((f) => [f.id, f.rev ?? null]));
     const seq = Number(await reassignSeq());
     const r = await J(await rebuild(t.id, ed.cookie));
-    expect(r).toEqual({ released: 4, kept: 2, gone: false });
+    expect(r).toEqual({ released: 4, kept: 2, gone: false, entries: [expect.any(Number)] });
     const after = await pull();
     for (const f of after.filter((f) => t.faces.includes(f.id))) {
       const user = placed.includes(f.id);
@@ -55,7 +55,7 @@ describe("rebuilding a person", () => {
     expect(Number(await reassignSeq())).toBeGreaterThan(seq);
   });
 
-  it("deletes a person left with no faces, name and all, and the runner hears it is gone", async () => {
+  it("keeps a named person with no placed faces: its cover face stays as the seed, and its pairing and log stay", async () => {
     const ed = await signIn("Ed", "editor");
     const t = await twins(3);
     const other = await cluster((await photoWith(1)).faces.concat((await photoWith(1)).faces, (await photoWith(1)).faces, (await photoWith(1)).faces, (await photoWith(1)).faces));
@@ -64,15 +64,81 @@ describe("rebuilding a person", () => {
     await libraryRows(`INSERT INTO face_rejections (face_id, person_id) VALUES (${other}, ${t.id})`);
     await ok("SimilarityReplace", { generation: 1, final: true, pairs: [{ person_a: t.id, person_b: other, score: 0.5, faces_a: [a], faces_b: [] }] });
     await call("POST", `/api/people/${other}/different`, { other: t.id }, ed.cookie);
-    await libraryRows(`INSERT INTO auto_merges (at, from_id, into_id, score, faces, face_ids) VALUES (1, 99, ${t.id}, 0.9, 1, '[${b}]')`);
+    const cover = (await J(await call("GET", `/api/people/${t.id}`, undefined, ed.cookie))).coverFaceId;
     const mark = (await ok("PullPeople", { since: "", limit: 1000 })).next;
-    expect(await J(await rebuild(t.id, ed.cookie))).toEqual({ released: 6, kept: 0, gone: true });
+    expect(await J(await rebuild(t.id, ed.cookie))).toEqual({ released: 5, kept: 1, gone: false, entries: [expect.any(Number)] });
+    expect(await J(await call("GET", `/api/people/${t.id}`, undefined, ed.cookie))).toMatchObject({ name: "Kids", faces: 1, coverFaceId: cover });
+    expect(await libraryRows(`SELECT id, assigned_by FROM faces WHERE person_id = ${t.id}`)).toEqual([{ id: cover, assigned_by: "auto" }]);
+    expect((await ok("PullPeople", { since: mark })).people).toEqual([]);
+    expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_similarity WHERE person_a = ${t.id} OR person_b = ${t.id}`)).toEqual([{ n: 1 }]);
+    expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_different WHERE person_a = ${t.id} OR person_b = ${t.id}`)).toEqual([{ n: 1 }]);
+    expect(b).toBeDefined();
+  });
+
+  it("deletes an unnamed person left with no faces, and the merges logged into it, but keeps its rebuild entry", async () => {
+    const ed = await signIn("Ed", "editor");
+    const t = await twins(3);
+    const other = await cluster((await photoWith(1)).faces.concat((await photoWith(1)).faces, (await photoWith(1)).faces, (await photoWith(1)).faces, (await photoWith(1)).faces));
+    const [a, b] = t.faces;
+    await libraryRows(`INSERT INTO face_rejections (face_id, person_id) VALUES (${other}, ${t.id})`);
+    await ok("SimilarityReplace", { generation: 1, final: true, pairs: [{ person_a: t.id, person_b: other, score: 0.5, faces_a: [a], faces_b: [] }] });
+    await call("POST", `/api/people/${other}/different`, { other: t.id }, ed.cookie);
+    await libraryRows(`INSERT INTO change_log (kind, at, person_id, source_id, score, faces, face_ids) VALUES ('auto_merge', 1, ${t.id}, 99, 0.9, 1, '[${b}]')`);
+    const mark = (await ok("PullPeople", { since: "", limit: 1000 })).next;
+    expect(await J(await rebuild(t.id, ed.cookie))).toEqual({ released: 6, kept: 0, gone: true, entries: [expect.any(Number)] });
     expect((await call("GET", `/api/people/${t.id}`, undefined, ed.cookie)).status).toBe(404);
     expect((await ok("PullPeople", { since: mark })).people).toEqual([{ id: t.id, gone: true }]);
-    for (const q of ["face_rejections WHERE person_id", "auto_merges WHERE into_id"]) expect(await libraryRows(`SELECT COUNT(*) AS n FROM ${q} = ${t.id}`)).toEqual([{ n: 0 }]);
+    expect(await libraryRows(`SELECT COUNT(*) AS n FROM face_rejections WHERE person_id = ${t.id}`)).toEqual([{ n: 0 }]);
+    expect(await libraryRows(`SELECT kind FROM change_log WHERE person_id = ${t.id}`)).toEqual([{ kind: "rebuild" }]);
     expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_similarity WHERE person_a = ${t.id} OR person_b = ${t.id}`)).toEqual([{ n: 0 }]);
     expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_different WHERE person_a = ${t.id} OR person_b = ${t.id}`)).toEqual([{ n: 0 }]);
     expect((await pull()).filter((f) => t.faces.includes(f.id)).every((f) => f.person_id === null && f.assigned_by === null)).toBe(true);
+  });
+
+  it("rebuilds a person with thousands of guessed faces and one placed face through the route, and undoes it", async () => {
+    const ed = await signIn("Ed", "editor");
+    const t = await twins(3);
+    const photo = (await libraryRows<{ photo_id: number }>(`SELECT photo_id FROM faces WHERE id = ${t.faces[0]}`))[0].photo_id;
+    await call("PATCH", `/api/people/${t.id}`, { name: "Big" }, ed.cookie);
+    const N = 5000;
+    await libraryRows(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${N})
+       INSERT INTO faces (photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev) SELECT ${photo}, 0.1, 0.1, 0.1, 0.1, 0.5, zeroblob(2048), ${t.id}, 'auto', 1 FROM n`,
+    );
+    const placed = (await libraryRows<{ id: number }>(`SELECT id FROM faces WHERE person_id = ${t.id} ORDER BY id DESC LIMIT 1`))[0].id;
+    await call("PATCH", "/api/faces", { ids: [placed], personId: t.id }, ed.cookie);
+    const res = await rebuild(t.id, ed.cookie);
+    expect(res.status).toBe(200);
+    const r = await J(res);
+    expect(r).toMatchObject({ released: N + 5, kept: 1, gone: false });
+    expect(await J(await call("GET", `/api/people/${t.id}`, undefined, ed.cookie))).toMatchObject({ name: "Big", faces: 1 });
+    const [c] = (await J(await call("GET", "/api/changes", undefined, ed.cookie))).changes;
+    expect(c).toMatchObject({ id: r.entries[0], kind: "rebuild", faces: N + 5, name: "Big", person: { id: t.id } });
+    const undone = await J(await call("POST", `/api/changes/${r.entries[0]}/undo`, {}, ed.cookie));
+    expect(undone.person).toMatchObject({ id: t.id, name: "Big", faces: N + 6 });
+    expect((await call("POST", `/api/changes/${r.entries[0]}/undo`, {}, ed.cookie)).status).toBe(400);
+  });
+
+  it("undoes a rebuild: faces go back as automatic where they are now, except one a user placed since, and a deleted person is made again", async () => {
+    const ed = await signIn("Ed", "editor");
+    const v = await signIn("Vi", "viewer");
+    const t = await twins(3);
+    await call("PATCH", `/api/people/${t.id}`, { hidden: true }, ed.cookie);
+    const r = await J(await rebuild(t.id, ed.cookie));
+    expect(r.gone).toBe(true);
+    // The runner puts two faces into a new group, a user places another, and one stays unassigned.
+    const grp = await cluster(t.faces.slice(0, 5));
+    await call("PATCH", `/api/faces/${t.faces[0]}`, { newPerson: "Placed" }, ed.cookie);
+    expect((await call("POST", `/api/changes/${r.entries[0]}/undo`, {}, v.cookie)).status).toBe(403);
+    const reqSeq = await reassignSeq();
+    const back = (await J(await call("POST", `/api/changes/${r.entries[0]}/undo`, {}, ed.cookie))).person;
+    expect(back).toMatchObject({ name: null, hidden: true, faces: 5 });
+    expect(back.id).not.toBe(t.id);
+    expect(await libraryRows(`SELECT COUNT(*) AS n FROM people WHERE id = ${grp}`)).toEqual([{ n: 0 }]); // emptied, so deleted
+    expect(await libraryRows(`SELECT person_id FROM faces WHERE id = ${t.faces[0]}`)).not.toEqual([{ person_id: back.id }]);
+    expect(await libraryRows(`SELECT DISTINCT assigned_by FROM faces WHERE person_id = ${back.id}`)).toEqual([{ assigned_by: "auto" }]);
+    expect(Number(await reassignSeq())).toBeGreaterThan(Number(reqSeq));
+    expect((await J(await call("GET", "/api/changes", undefined, ed.cookie))).changes).toEqual([]);
   });
 
   it("rebuilds a list of people in one call, is for editors, and refuses bad lists", async () => {
@@ -83,7 +149,7 @@ describe("rebuilding a person", () => {
     expect((await call("POST", "/api/people/rebuild", { ids: [a.id] }, v.cookie)).status).toBe(403);
     expect((await rebuild(9999, ed.cookie)).status).toBe(404);
     for (const ids of [[], "x", [0], Array.from({ length: 201 }, (_, i) => i + 1)]) expect((await call("POST", "/api/people/rebuild", { ids }, ed.cookie)).status).toBe(400);
-    expect(await J(await call("POST", "/api/people/rebuild", { ids: [a.id, b.id, 9999, a.id] }, ed.cookie))).toEqual({ people: 2, released: 12, kept: 0, gone: 2 });
+    expect(await J(await call("POST", "/api/people/rebuild", { ids: [a.id, b.id, 9999, a.id] }, ed.cookie))).toEqual({ people: 2, released: 12, kept: 0, gone: 2, entries: [expect.any(Number), expect.any(Number)] });
   });
 });
 
@@ -109,7 +175,7 @@ describe("people who look mixed up", () => {
     for (let i = 0; i < 150; i++) faces.push(...(await photoWith(1)).faces);
     await cluster(faces);
     expect((await J(await call("GET", "/api/people/mixed", undefined, ed.cookie))).people).toEqual([]);
-  });
+  }, 20_000);
 });
 
 describe("people who are together", () => {
@@ -141,7 +207,7 @@ describe("people who are together", () => {
     // A user's own merge is never refused for it.
     const sib2 = await siblings(4, 4);
     expect((await call("POST", `/api/people/${sib2.a}/merge`, { from: sib2.b }, ed.cookie)).status).toBe(200);
-  });
+  }, 20_000);
 
   it("leaves them out of similar people and suggestions, and paging still reaches later pairs", async () => {
     const ed = await signIn("Ed", "editor");

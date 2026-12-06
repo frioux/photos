@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { AutoMerge, MergeSuggestion, PersonSummary, SimilarPerson } from "../src/shared/types";
+import type { Change, MergeSuggestion, PersonSummary, SimilarPerson } from "../src/shared/types";
 import { call, libraryRows, reset, signIn } from "./helpers";
 import { err, face, findFaces, ok, seed } from "./runner-helpers";
 
@@ -120,8 +120,8 @@ describe("reading similar people and merge suggestions", () => {
     const ed = await signIn("Ed", "editor");
     const a = await group(), b = await group();
     for (const [method, path, body] of [
-      ["GET", `/api/people/${a.id}/similar`], ["GET", "/api/merge-suggestions"], ["GET", "/api/auto-merges"],
-      ["POST", `/api/people/${a.id}/different`, { other: b.id }], ["POST", "/api/auto-merges/1/undo", {}], ["PUT", "/api/auto-merge", { enabled: false }],
+      ["GET", `/api/people/${a.id}/similar`], ["GET", "/api/merge-suggestions"], ["GET", "/api/changes"],
+      ["POST", `/api/people/${a.id}/different`, { other: b.id }], ["POST", "/api/changes/1/undo", {}], ["PUT", "/api/auto-merge", { enabled: false }],
     ] as [string, string, unknown?][]) {
       expect((await call(method, path, body, vi.cookie)).status, `${method} ${path} viewer`).toBe(403);
       expect((await call(method, path, body)).status, `${method} ${path} signed out`).toBe(401);
@@ -205,8 +205,8 @@ describe("ProposeMerges", () => {
     // The runner hears of the moved faces; no reassign pass is asked for by a merge it proposed.
     expect((await ok("PullFaces", { since: "", embeddings: false })).faces.filter((f: any) => g.faces.includes(f.id)).map((f: any) => [f.person_id, f.assigned_by])).toEqual(g.faces.map(() => [mum.id, "auto"]));
     expect(await seq()).toEqual(wanted);
-    const log = await libraryRows("SELECT from_id, into_id, score, faces, face_ids FROM auto_merges");
-    expect(log).toEqual([{ from_id: g.id, into_id: mum.id, score: 0.8, faces: 5, face_ids: JSON.stringify(g.faces) }]);
+    const log = await libraryRows("SELECT kind, source_id, person_id, score, faces, face_ids, by_user FROM change_log");
+    expect(log).toEqual([{ kind: "auto_merge", source_id: g.id, person_id: mum.id, score: 0.8, faces: 5, face_ids: JSON.stringify(g.faces), by_user: null }]);
   });
 
   it("merges two unnamed groups with the larger surviving, the lower id on a tie", async () => {
@@ -238,7 +238,7 @@ describe("ProposeMerges", () => {
     const own = await owner();
     const a = await group(), b = await group();
     expect((await ok("Claim", { kinds: ["faces"] })).auto_merge).toBe(true);
-    expect(await J(await call("GET", "/api/auto-merges", undefined, own.cookie))).toEqual({ enabled: true, merges: [] });
+    expect(await J(await call("GET", "/api/changes", undefined, own.cookie))).toEqual({ enabled: true, changes: [] });
     expect(await J(await call("PUT", "/api/auto-merge", { enabled: false }, own.cookie))).toEqual({ enabled: false });
     expect((await call("PUT", "/api/auto-merge", { enabled: "no" }, own.cookie)).status).toBe(400);
     expect((await ok("Claim", { kinds: ["faces"] })).auto_merge).toBe(false);
@@ -259,15 +259,15 @@ describe("ProposeMerges", () => {
     const other = await named("Other", ed.cookie);
     await call("PATCH", `/api/faces/${g.faces[0]}`, { personId: other.id }, ed.cookie);
     await call("PATCH", `/api/faces/${g.faces[1]}`, { personId: mum.id }, ed.cookie);
-    const { merges, enabled } = await J(await call("GET", "/api/auto-merges", undefined, ed.cookie));
+    const { changes: merges, enabled } = await J(await call("GET", "/api/changes", undefined, ed.cookie));
     expect(enabled).toBe(true);
-    expect(merges as AutoMerge[]).toMatchObject([{ faces: 5, score: 0.8, into: { id: mum.id, name: "Mum" } }]);
+    expect(merges as Change[]).toMatchObject([{ faces: 5, score: 0.8, person: { id: mum.id, name: "Mum" } }]);
     // The faces that moved and are still there, to judge the merge by: not the one that went elsewhere.
-    expect((merges as AutoMerge[])[0].moved.map((f) => f.id).sort((x, y) => x - y)).toEqual(g.faces.slice(1));
-    expect((merges as AutoMerge[])[0].moved[0].photoId).toEqual(expect.any(Number));
-    expect((await call("POST", "/api/auto-merges/9999/undo", {}, ed.cookie)).status).toBe(404);
+    expect((merges as Change[])[0].moved.map((f) => f.id).sort((x, y) => x - y)).toEqual(g.faces.slice(1));
+    expect((merges as Change[])[0].moved[0].photoId).toEqual(expect.any(Number));
+    expect((await call("POST", "/api/changes/9999/undo", {}, ed.cookie)).status).toBe(404);
 
-    const undone = await J(await call("POST", `/api/auto-merges/${merges[0].id}/undo`, {}, ed.cookie));
+    const undone = await J(await call("POST", `/api/changes/${merges[0].id}/undo`, {}, ed.cookie));
     const fresh: PersonSummary = undone.person;
     expect(fresh).toMatchObject({ name: null, faces: 4 });
     expect(fresh.id).not.toBe(g.id);
@@ -279,8 +279,8 @@ describe("ProposeMerges", () => {
     // Different people, so it does not happen again; the runner may not put the faces back either.
     expect((await propose([fresh.id, mum.id, 0.95])).refused).toEqual([{ index: 0, reason: "different" }]);
     expect((await ok("Assign", { assignments: [{ face_id: g.faces[2], person_id: mum.id, score: 0.9 }] })).skipped).toEqual([{ face_id: g.faces[2], reason: "rejected" }]);
-    expect(await J(await call("GET", "/api/auto-merges", undefined, ed.cookie))).toMatchObject({ merges: [] });
-    expect((await call("POST", `/api/auto-merges/${merges[0].id}/undo`, {}, ed.cookie)).status).toBe(400); // once
+    expect(await J(await call("GET", "/api/changes", undefined, ed.cookie))).toMatchObject({ changes: [] });
+    expect((await call("POST", `/api/changes/${merges[0].id}/undo`, {}, ed.cookie)).status).toBe(400); // once
     expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: expect.any(String) }]);
   });
 
@@ -291,17 +291,17 @@ describe("ProposeMerges", () => {
     const g = await group();
     await propose([g.id, mum.id, 0.8]);
     await call("POST", `/api/people/${mama.id}/merge`, { from: mum.id }, ed.cookie);
-    const [m] = (await J(await call("GET", "/api/auto-merges", undefined, ed.cookie))).merges as AutoMerge[];
-    expect(m.into.id).toBe(mama.id);
+    const m = ((await J(await call("GET", "/api/changes", undefined, ed.cookie))).changes as Change[]).find((c) => c.kind === "auto_merge")!;
+    expect(m.person!.id).toBe(mama.id);
     await call("PATCH", "/api/faces", { ids: g.faces, personId: mama.id }, ed.cookie); // all confirmed, still in Mama: undo moves them
-    const fresh = (await J(await call("POST", `/api/auto-merges/${m.id}/undo`, {}, ed.cookie))).person;
+    const fresh = (await J(await call("POST", `/api/changes/${m.id}/undo`, {}, ed.cookie))).person;
     expect(fresh.faces).toBe(5);
     // A second group merged, then every face moved away: nothing to undo.
     const g2 = await group();
     await propose([g2.id, mama.id, 0.8]);
-    const [m2] = (await J(await call("GET", "/api/auto-merges", undefined, ed.cookie))).merges as AutoMerge[];
+    const [m2] = (await J(await call("GET", "/api/changes", undefined, ed.cookie))).changes as Change[];
     await call("PATCH", "/api/faces", { ids: g2.faces, personId: fresh.id }, ed.cookie);
-    expect((await call("POST", `/api/auto-merges/${m2.id}/undo`, {}, ed.cookie)).status).toBe(400);
+    expect((await call("POST", `/api/changes/${m2.id}/undo`, {}, ed.cookie)).status).toBe(400);
   });
 });
 
@@ -426,5 +426,60 @@ describe("what the runner can learn cheaply", () => {
     const pulled = (await ok("PullFaces", { embeddings: false })).faces;
     expect(pulled.filter((x: any) => !x.gone).map((x: any) => x.model)).toEqual(["buffalo_l@2"]);
     expect(pulled.find((x: any) => x.id === f)).toEqual({ id: f, gone: true });
+  });
+});
+
+describe("a user's merge and Undo", () => {
+  const changes = async (cookie: string) => (await J(await call("GET", "/api/changes", undefined, cookie))).changes as Change[];
+  const undo = (id: number, cookie: string) => call("POST", `/api/changes/${id}/undo`, {}, cookie);
+
+  it("logs one entry per source and takes each back: the name, the hidden flag, the faces and 'different people'", async () => {
+    const ed = await signIn("Ed", "editor");
+    const vi = await signIn("Vi", "viewer");
+    const bob = await named("Bob", ed.cookie, 2);
+    await call("PATCH", `/api/people/${bob.id}`, { hidden: true }, ed.cookie);
+    const g = await group();
+    const alice = await group(6); // unnamed: takes the name of the first named source
+    const r = await J(await call("POST", `/api/people/${alice.id}/merge`, { from: [bob.id, g.id] }, ed.cookie));
+    expect(r.person).toMatchObject({ id: alice.id, name: "Bob", hidden: true, faces: 13 });
+    expect(r.entries).toHaveLength(2);
+    expect((await changes(ed.cookie)).map((c) => [c.kind, c.name, c.faces])).toEqual([["merge", null, 5], ["merge", "Bob", 2]]);
+    expect((await call("GET", "/api/changes", undefined, vi.cookie)).status).toBe(403);
+    expect((await undo(r.entries[1], vi.cookie)).status).toBe(403);
+
+    // The source that gave its name: it comes back named and hidden, and the target is nameless and shown again.
+    const back = (await J(await undo(r.entries[0], ed.cookie))).person as PersonSummary;
+    expect(back).toMatchObject({ name: "Bob", hidden: true, faces: 2 });
+    expect(await J(await call("GET", `/api/people/${alice.id}`, undefined, ed.cookie))).toMatchObject({ name: null, hidden: false, faces: 11 });
+    expect(await libraryRows(`SELECT assigned_by FROM faces WHERE person_id = ${back.id}`)).toEqual([{ assigned_by: "user" }, { assigned_by: "user" }]);
+    expect(await libraryRows("SELECT person_a, person_b FROM person_different")).toEqual([{ person_a: alice.id, person_b: back.id }]);
+    expect((await undo(r.entries[0], ed.cookie)).status).toBe(400); // once
+    expect((await undo(9999, ed.cookie)).status).toBe(404);
+
+    // The other entry is still there and undoable on its own; automatic faces are "not the target" afterwards.
+    expect((await changes(ed.cookie)).map((c) => c.id)).toEqual([r.entries[1]]);
+    const back2 = (await J(await undo(r.entries[1], ed.cookie))).person as PersonSummary;
+    expect(back2).toMatchObject({ name: null, faces: 5 });
+    expect((await libraryRows(`SELECT face_id FROM face_rejections WHERE person_id = ${alice.id} ORDER BY face_id`)).map((x) => x.face_id)).toEqual(g.faces);
+    expect(await changes(ed.cookie)).toEqual([]);
+  });
+
+  it("follows a merged-into person, fails cleanly when nothing can go back, and drops entries older than 30 days", async () => {
+    const ed = await signIn("Ed", "editor");
+    const [a, b, c] = [await named("A", ed.cookie), await named("B", ed.cookie), await named("C", ed.cookie)];
+    const first = (await J(await call("POST", `/api/people/${b.id}/merge`, { from: a.id }, ed.cookie))).entries[0];
+    await call("POST", `/api/people/${c.id}/merge`, { from: b.id }, ed.cookie); // B, with A's face, goes into C
+    expect((await changes(ed.cookie)).map((x) => x.person?.id)).toEqual([c.id, c.id]);
+    // A's face is in C now, so the first merge can be undone; then it cannot be undone again, and the second one has nothing
+    // left of B but its own face.
+    expect((await undo(first, ed.cookie)).status).toBe(200);
+    await call("PATCH", "/api/faces", { ids: c.faces, reject: true }, ed.cookie);
+    const d = await named("D", ed.cookie);
+    const e1 = (await J(await call("POST", `/api/people/${d.id}/merge`, { from: c.id }, ed.cookie))).entries[0];
+    await call("PATCH", "/api/faces", { ids: [...c.faces, ...b.faces], personId: (await named("Z", ed.cookie)).id }, ed.cookie);
+    expect((await undo(e1, ed.cookie)).status).toBe(400);
+    await libraryRows("UPDATE change_log SET at = 1");
+    await call("POST", `/api/people/${(await named("P", ed.cookie)).id}/merge`, { from: (await named("Q", ed.cookie)).id }, ed.cookie);
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM change_log WHERE at = 1")).toEqual([{ n: 0 }]);
   });
 });

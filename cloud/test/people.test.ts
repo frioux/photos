@@ -110,7 +110,7 @@ describe("corrections", () => {
     expect((await call("POST", `/api/people/${mum.id}/merge`, { from: 9999 }, ed.cookie)).status).toBe(404);
     expect((await call("POST", `/api/people/${mum.id}/merge`, { from: [other.id] }, vi.cookie)).status).toBe(403);
     const merged = await J(await call("POST", `/api/people/${mum.id}/merge`, { from: [other.id] }, ed.cookie));
-    expect(merged).toMatchObject({ id: mum.id, name: "Mummy Dearest", faces: 3 });
+    expect(merged.person).toMatchObject({ id: mum.id, name: "Mummy Dearest", faces: 3 });
     expect(await libraryRows(`SELECT COUNT(*) AS n FROM people WHERE id = ${other.id}`)).toEqual([{ n: 0 }]);
     expect(await libraryRows("SELECT * FROM face_rejections")).toEqual([{ face_id: faces.p4[0], person_id: mum.id }]);
     // Faces keep who decided: a user's stay the user's.
@@ -122,7 +122,7 @@ describe("corrections", () => {
     const { created } = await ok("Clusters", { groups: [ids] });
     const cluster = created[0].person_id;
     const back = await J(await call("POST", `/api/people/${cluster}/merge`, { from: dad.id }, ed.cookie));
-    expect(back).toMatchObject({ id: cluster, name: "Dad", faces: 6 });
+    expect(back.person).toMatchObject({ id: cluster, name: "Dad", faces: 6 });
   });
 
   it("asks the runner for a reassign pass after corrections and after a rename, naming or hiding (who is named is what the runner anchors on)", async () => {

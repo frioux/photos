@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { FaceRef, MergeSuggestion, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { PhotoViewer } from "./Lightbox";
-import { differentPair, mergePair, percent, Side, survivor } from "./merge";
+import { clearNotice, differentPair, mergePair, percent, Side, survivor } from "./merge";
 import { personLabel } from "./people";
 import { go } from "./router";
 
@@ -54,6 +54,7 @@ export function MergeReview({ user }: { user: User }) {
         // Whatever else named the person who is gone is moot, and the survivor's scores are out of date.
         setQueue((q) => q.slice(1).filter((s) => s.a.id !== drop.id && s.b.id !== drop.id));
       } else {
+        clearNotice();
         if (what === "different") await differentPair(pair.a, pair.b);
         else setSkipped((n) => n + 1);
         setQueue((q) => q.slice(1));

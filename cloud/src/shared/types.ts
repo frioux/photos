@@ -229,12 +229,14 @@ export interface MixedPerson {
   photos: number;
 }
 
-// What taking a person apart did (POST /api/people/:id/rebuild): faces sent back to be placed again, faces a user
-// placed that stay, and whether the person is gone because none stayed.
+// What taking a person apart did (POST /api/people/:id/rebuild): faces sent back to be placed again, faces that stay
+// (those a user placed, or the one seed face of a named person), and whether the person is gone (an unnamed one with no
+// face left). `entries` are the log entries to Undo with (none when no face was sent back).
 export interface RebuildResult {
   released: number;
   kept: number;
   gone: boolean;
+  entries: number[];
 }
 
 // The same for many people (POST /api/people/rebuild): the people rebuilt, and how many of them are gone.
@@ -243,6 +245,13 @@ export interface BulkRebuildResult {
   released: number;
   kept: number;
   gone: number;
+  entries: number[];
+}
+
+// POST /api/people/:id/merge: the person everyone went into, and the log entries (one per source) to Undo with.
+export interface MergeResult {
+  person: PersonSummary;
+  entries: number[];
 }
 
 // One face in a list of faces (GET /api/faces).
@@ -292,15 +301,20 @@ export interface MergeSuggestion {
   facesB: FaceRef[];
 }
 
-// A merge the Worker applied for the runner; undoable.
-export interface AutoMerge {
+// A change to people that can be undone (GET /api/changes): a merge the runner made, a merge a user made, or a rebuild.
+export interface Change {
   id: number;
+  kind: "auto_merge" | "merge" | "rebuild";
   at: number;
-  score: number;
-  // How many faces moved, and the person they went into now.
+  // Faces moved (merges) or sent back to be sorted (rebuilds).
   faces: number;
-  into: PersonSummary;
-  // A few of the faces that moved and are still in that person: what Undo would take back out.
+  // The runner's score for an automatic merge.
+  score: number | null;
+  // The person the faces joined (merges) or came out of (rebuilds); null when they no longer exist.
+  person: PersonSummary | null;
+  // The name of the person who was merged away, or of the one rebuilt (null: unnamed).
+  name: string | null;
+  // A few of the faces, for showing: of those moved, the ones still in the person; of those sent back, any that are live.
   moved: FaceRef[];
 }
 

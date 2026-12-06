@@ -21,6 +21,8 @@ export interface Db {
 }
 
 const DAY = 86_400_000;
+// A change stays in the log, and can be undone, this long.
+const CHANGE_LOG_KEEP = 30 * DAY;
 // A face replaced or dropped stays as a marker this long, so a runner that was away still hears of it.
 const GONE_KEEP = 7 * DAY;
 const GONE_PURGE_UNIT = 500;
@@ -111,19 +113,29 @@ export const FACE_SCHEMA = `
     UNIQUE (person_a, person_b)
   );
   CREATE INDEX IF NOT EXISTS person_different_b ON person_different (person_b);
-  -- Merges the runner proposed and the Worker applied, for the People screen's Undo. face_ids are exactly the faces moved.
-  CREATE TABLE IF NOT EXISTS auto_merges (
+  -- Changes to people that Undo can take back, newest last: merges (the runner's and a user's) and rebuilds, one row per
+  -- source or person. person_id is the person the faces went into (merges) or were taken out of (rebuilds); a later
+  -- merge of that person moves it to the survivor. face_ids (JSON) are exactly the faces moved or released. For a merge,
+  -- name and hidden are the source's, took_name says the target had none and took the source's, and target_hidden is
+  -- what the target's flag was before. For a rebuild they are the person's, in case it was deleted.
+  CREATE TABLE IF NOT EXISTS change_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('auto_merge', 'merge', 'rebuild')),
     at INTEGER NOT NULL,
-    from_id INTEGER NOT NULL,
-    into_id INTEGER NOT NULL,
-    score REAL NOT NULL,
+    by_user TEXT,
+    person_id INTEGER NOT NULL,
+    source_id INTEGER,
+    score REAL,
     faces INTEGER NOT NULL,
     face_ids TEXT NOT NULL,
+    name TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    took_name INTEGER NOT NULL DEFAULT 0,
+    target_hidden INTEGER,
     undone_at INTEGER
   );
-  CREATE INDEX IF NOT EXISTS auto_merges_into ON auto_merges (into_id);
-  CREATE INDEX IF NOT EXISTS auto_merges_at ON auto_merges (at);
+  CREATE INDEX IF NOT EXISTS change_log_person ON change_log (person_id);
+  CREATE INDEX IF NOT EXISTS change_log_at ON change_log (at);
   -- What changed about a person (made, named or un-named, hidden or shown, deleted), written by triggers so that no way of
   -- changing a person can miss it. The runner's PullPeople reads the latest row of each person after its watermark (seq).
   -- A person who no longer exists is a "gone" marker; markers and superseded rows go after GONE_KEEP.
@@ -463,9 +475,25 @@ export class FaceStore {
   }
 
   // What is kept about the pairing of a person who is gone: their similarity pairs and "different people" decisions.
+  // The merges into a person who is gone cannot be undone, so they leave the log; a rebuild stays, it can make the person again.
   private forget(id: number): void {
     this.db.rows("DELETE FROM person_similarity WHERE person_a = ? OR person_b = ?", id, id);
     this.db.rows("DELETE FROM person_different WHERE person_a = ? OR person_b = ?", id, id);
+    this.db.rows("DELETE FROM change_log WHERE person_id = ? AND kind != 'rebuild'", id);
+  }
+
+  // Writes an entry of the log (and drops the old ones) and returns its id.
+  private log(e: {
+    kind: "auto_merge" | "merge" | "rebuild"; now: number; userId: string | null; person: number; source: number | null; score: number | null;
+    faceIds: number[]; name: string | null; hidden: boolean; tookName?: boolean; targetHidden?: boolean | null;
+  }): number {
+    this.db.rows("DELETE FROM change_log WHERE at < ?", e.now - CHANGE_LOG_KEEP);
+    return this.db.rows(
+      `INSERT INTO change_log (kind, at, by_user, person_id, source_id, score, faces, face_ids, name, hidden, took_name, target_hidden)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      e.kind, e.now, e.userId, e.person, e.source, e.score, e.faceIds.length, ids(e.faceIds), e.name, e.hidden ? 1 : 0, e.tookName ? 1 : 0,
+      e.targetHidden === undefined || e.targetHidden === null ? null : e.targetHidden ? 1 : 0,
+    )[0].id as number;
   }
 
   private summary(r: Row): PersonSummary {
@@ -537,10 +565,12 @@ export class FaceStore {
   // and an unnamed target takes the first named source's name. The sources are deleted. "Different people"
   // decisions about a source pass to the target, and so do its similarity pairs: the target keeps its own and takes
   // the source's (the higher score where both had one). The scores were taken before the merge, but they still say
-  // who is worth a look until the runner compares people again. A user's merge wants a reassign pass; an automatic one (`auto`, applied for a runner's proposal) does
-  // not, and is logged with exactly the faces it moved so it can be undone.
-  merge(target: number, from: number[], now: number, auto?: { score: number }): PersonSummary {
+  // who is worth a look until the runner compares people again. A user's merge (`by.userId`) wants a reassign pass; an
+  // automatic one (`by.score`, applied for a runner's proposal) does not. Each source is logged, with exactly the
+  // faces it moved, so that it can be undone; the entries' ids are returned (a source with no faces leaves none).
+  merge(target: number, from: number[], now: number, by: { score: number } | { userId: string }): { person: PersonSummary; entries: number[] } {
     return this.db.tx(() => {
+      const entries: number[] = [];
       const t = this.db.rows("SELECT name FROM people WHERE id = ?", target)[0];
       if (!t) throw new Error("not found: person");
       const sources = [...new Set(from)].filter((f) => f !== target);
@@ -549,12 +579,14 @@ export class FaceStore {
       let name = t.name as string | null;
       for (const f of sources) {
         const s = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", f)[0];
-        if (name === null && s.name !== null) {
+        const targetHidden = this.db.rows("SELECT hidden FROM people WHERE id = ?", target)[0].hidden === 1;
+        const tookName = name === null && s.name !== null;
+        if (tookName) {
           name = s.name as string;
           this.db.rows("UPDATE people SET name = ?, hidden = ? WHERE id = ?", name, s.hidden as number, target);
         }
         const rev = this.nextRev();
-        const moved = auto ? this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0", f).map((r) => r.id as number) : [];
+        const moved = this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0", f).map((r) => r.id as number);
         // Faces rejected from the source are now rejected from the target; their embeddings sync again.
         this.db.rows("UPDATE faces SET rev = ? WHERE gone = 0 AND id IN (SELECT face_id FROM face_rejections WHERE person_id = ?)", rev, f);
         this.db.rows("INSERT OR IGNORE INTO face_rejections SELECT face_id, ? FROM face_rejections WHERE person_id = ?", target, f);
@@ -579,20 +611,23 @@ export class FaceStore {
             r.generation, swap ? other : target, swap ? target : other, r.score, swap ? theirs : mine, swap ? mine : theirs,
           );
         }
+        // What was logged about the source now concerns the target. Whether the target took a name is no longer known.
+        this.db.rows("UPDATE change_log SET person_id = ?, took_name = 0 WHERE person_id = ?", target, f);
         this.forget(f);
-        this.db.rows("UPDATE auto_merges SET into_id = ? WHERE into_id = ?", target, f);
         this.db.rows("DELETE FROM people WHERE id = ?", f);
-        if (auto) {
-          this.db.rows(
-            "INSERT INTO auto_merges (at, from_id, into_id, score, faces, face_ids) VALUES (?, ?, ?, ?, ?, ?)",
-            now, f, target, auto.score, moved.length, JSON.stringify(moved),
+        if (moved.length) {
+          entries.push(
+            this.log({
+              kind: "score" in by ? "auto_merge" : "merge", now, userId: "userId" in by ? by.userId : null, person: target, source: f,
+              score: "score" in by ? by.score : null, faceIds: moved, name: s.name as string | null, hidden: s.hidden === 1, tookName, targetHidden,
+            }),
           );
         }
       }
       this.db.rows("DELETE FROM face_rejections WHERE person_id = ? AND face_id IN (SELECT id FROM faces WHERE person_id = ?)", target, target);
       this.touch(new Set([target]));
-      if (!auto) this.markReassign(now);
-      return this.person(target)!;
+      if ("userId" in by) this.markReassign(now);
+      return { person: this.person(target)!, entries };
     });
   }
 
@@ -676,50 +711,83 @@ export class FaceStore {
 
   // Takes a mixed-up person apart: the faces a user did not place become unassigned (as a face nobody has placed
   // is), so the runner places them again; no "not this person" is recorded, because some are really this person.
-  // The faces a user placed stay. A person left with no faces is deleted, name and all.
-  private release(id: number, rev: number): RebuildResult {
-    const released = this.db.rows("SELECT COUNT(*) AS n FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto'", id)[0].n as number;
-    this.db.rows("UPDATE faces SET person_id = NULL, assigned_by = NULL, assign_score = NULL, rev = ? WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto'", rev, id);
-    const kept = this.faceCount(id);
-    if (kept > 0) {
-      this.touch(new Set([id]));
-      return { released, kept, gone: false };
+  // The faces a user placed stay. A named person is never deleted, and never left empty while it has a face: with no
+  // face a user placed it keeps its cover face (else its best) as the seed the runner's group forms around, still
+  // an automatic face. An unnamed person left with no faces is deleted. The released faces are logged, for Undo.
+  private release(id: number, rev: number, now: number, userId: string): { result: RebuildResult; entry: number | null } {
+    const p = this.db.rows("SELECT name, hidden, cover_face_id FROM people WHERE id = ?", id)[0];
+    let seed = -1;
+    if (p.name !== null && !this.db.rows("SELECT 1 FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'user' LIMIT 1", id).length) {
+      const cover = p.cover_face_id === null ? [] : this.db.rows("SELECT id FROM faces WHERE id = ? AND person_id = ? AND gone = 0", p.cover_face_id as number, id);
+      const best = cover.length ? cover : this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id);
+      if (best.length) seed = best[0].id as number;
     }
-    this.db.rows("DELETE FROM people WHERE id = ?", id);
-    this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
-    this.db.rows("DELETE FROM auto_merges WHERE into_id = ?", id);
-    this.forget(id);
-    return { released, kept, gone: true };
+    const released = this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id != ?", id, seed).map((r) => r.id as number);
+    this.db.rows("UPDATE faces SET person_id = NULL, assigned_by = NULL, assign_score = NULL, rev = ? WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id != ?", rev, id, seed);
+    const kept = this.faceCount(id);
+    const gone = kept === 0 && p.name === null;
+    if (gone) {
+      this.db.rows("DELETE FROM people WHERE id = ?", id);
+      this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
+      this.forget(id);
+    } else this.touch(new Set([id]));
+    const entry = released.length
+      ? this.log({ kind: "rebuild", now, userId, person: id, source: null, score: null, faceIds: released, name: p.name as string | null, hidden: p.hidden === 1 })
+      : null;
+    return { result: { released: released.length, kept, gone, entries: entry === null ? [] : [entry] }, entry };
   }
 
   private faceCount(id: number): number {
     return this.db.rows("SELECT COUNT(*) AS n FROM faces WHERE person_id = ? AND gone = 0", id)[0].n as number;
   }
 
-  rebuild(id: number, now: number): RebuildResult {
+  rebuild(id: number, now: number, userId: string): RebuildResult {
     return this.db.tx(() => {
       if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) throw new Error("not found: person");
-      const r = this.release(id, this.nextRev());
+      const { result } = this.release(id, this.nextRev(), now, userId);
       this.markReassign(now);
-      return r;
+      return result;
     });
   }
 
-  // Rebuilds each of `people` in one go; one that is already gone is skipped.
-  rebuildMany(people: number[], now: number): BulkRebuildResult {
+  // Rebuilds each of `people` in one go; one that is already gone is skipped. Each person has an entry of its own.
+  rebuildMany(people: number[], now: number, userId: string): BulkRebuildResult {
     return this.db.tx(() => {
       const rev = this.nextRev();
-      const out = { people: 0, released: 0, kept: 0, gone: 0 };
+      const out: BulkRebuildResult = { people: 0, released: 0, kept: 0, gone: 0, entries: [] };
       for (const id of new Set(people)) {
         if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) continue;
-        const r = this.release(id, rev);
+        const { result, entry } = this.release(id, rev, now, userId);
         out.people++;
-        out.released += r.released;
-        out.kept += r.kept;
-        if (r.gone) out.gone++;
+        out.released += result.released;
+        out.kept += result.kept;
+        if (result.gone) out.gone++;
+        if (entry !== null) out.entries.push(entry);
       }
       this.markReassign(now);
       return out;
+    });
+  }
+
+  // Undoes a rebuild: the logged faces that are live and that no user has placed since go back into the person as
+  // automatic faces, wherever they are now. The person is made again, with its name and hidden flag, if it is gone.
+  // Groups emptied by this are deleted. Returns the person's id.
+  restore(person: number, name: string | null, hidden: boolean, faceIds: number[], now: number): number {
+    return this.db.tx(() => {
+      const back = this.db.rows(
+        `SELECT id, person_id FROM faces WHERE gone = 0 AND (assigned_by IS NULL OR assigned_by = 'auto') AND (person_id IS NULL OR person_id != ?) AND id ${IN_LIST}`,
+        person, ids(faceIds),
+      );
+      if (!back.length) throw new Error("invalid: none of those faces can go back to that person");
+      const target = this.db.rows("SELECT 1 FROM people WHERE id = ?", person).length
+        ? person
+        : (this.db.rows("INSERT INTO people (name, hidden) VALUES (?, ?) RETURNING id", name, hidden ? 1 : 0)[0].id as number);
+      const all = ids(back.map((f) => f.id as number));
+      this.db.rows(`DELETE FROM face_rejections WHERE person_id = ? AND face_id ${IN_LIST}`, target, all);
+      this.db.rows(`UPDATE faces SET person_id = ?, assigned_by = 'auto', assign_score = NULL, rev = ? WHERE id ${IN_LIST}`, target, this.nextRev(), all);
+      this.touch(new Set([target, ...back.flatMap((f) => (f.person_id === null ? [] : [f.person_id as number]))]));
+      this.markReassign(now);
+      return target;
     });
   }
 

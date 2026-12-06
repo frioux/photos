@@ -3,11 +3,13 @@ import { Account } from "./Account";
 import { Browser } from "./Browser";
 import { Login, Register } from "./AuthScreens";
 import { MergeReview } from "./MergeReview";
+import { UndoNotice } from "./merge";
 import { PeopleScreen, PersonScreen } from "./PeopleScreen";
 import { loadSession, needsBootstrap, session } from "./session";
 import { navigate, useLocation } from "./router";
 import { StatusScreen } from "./StatusScreen";
 import { useStore } from "./store";
+import type { User } from "../shared/types";
 
 export function App() {
   const { user, ready, error } = useStore(session);
@@ -40,6 +42,15 @@ export function App() {
   if (path === "/register") return <Register search={search} />;
   if (path === "/login") return <Login />;
   if (!user) return <div class="center">Loading...</div>;
+  return (
+    <>
+      <Screen user={user} path={path} search={search} />
+      <UndoNotice />
+    </>
+  );
+}
+
+function Screen({ user, path, search }: { user: User; path: string; search: string }) {
   if (path === "/account") return <Account user={user} search={search} />;
   if (path === "/people") return <PeopleScreen user={user} />;
   if (path === "/people/review") return <MergeReview user={user} />;

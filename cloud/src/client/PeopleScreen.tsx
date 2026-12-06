@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { AutoMerge, BulkRebuildResult, FaceRef, MixedPerson, PeopleResponse, PersonSummary, RebuildResult, User } from "../shared/types";
+import type { BulkRebuildResult, Change, FaceRef, MergeResult, MixedPerson, PeopleResponse, PersonSummary, RebuildResult, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Browser } from "./Browser";
 import { FilterPanel } from "./FilterPanel";
 import { browseUrl, filterQuery, hasFilters, parseSearch, PEOPLE, PERSON } from "./filters";
 import type { Filters } from "./filters";
 import { PhotoViewer } from "./Lightbox";
-import { differentPair, FaceButton, mergePair, percent, Side } from "./merge";
+import { clearNotice, differentPair, FaceButton, mergePair, offerUndo, percent, RebuildControl, Side, undoChange, useUndone } from "./merge";
 import { Crop, PersonList, SelectedPeople, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
 import { go, navigate, useLocation } from "./router";
@@ -27,69 +27,100 @@ function Card({ p, filters }: { p: PersonSummary; filters: Filters }) {
   );
 }
 
-// What the runner merged by itself lately: the faces that moved (each opens its photo) and who they joined, with an
-// Undo; the owner can turn the merging off.
-function AutoMerges({ user, onUndone, onOpen }: { user: User; onUndone: () => void; onOpen: (f: FaceRef) => void }) {
-  const [state, setState] = useState<{ enabled: boolean; merges: AutoMerge[] } | null>(null);
+const CHANGES_FIRST = 5;
+
+// One line saying what a change did.
+function describe(c: Change): string {
+  const who = c.person ? personLabel(c.person) : personLabel({ name: c.name });
+  const n = `${c.faces.toLocaleString()} ${c.faces === 1 ? "face" : "faces"}`;
+  if (c.kind === "rebuild") return `Rebuilt ${who}: ${n} sent back to be sorted`;
+  const from = personLabel({ name: c.name });
+  if (c.kind === "merge") return `Merged ${from} into ${who}: ${n}`;
+  return `Merged automatically: ${from} into ${who}, ${n}${c.score === null ? "" : `, ${percent(c.score)} alike`}`;
+}
+
+// What changed lately (merges the runner made, yours, and rebuilds), newest first, each with an Undo; the faces that
+// moved open their photos. The owner can turn the automatic merging off.
+function Changes({ user, onOpen }: { user: User; onOpen: (f: FaceRef) => void }) {
+  const [state, setState] = useState<{ enabled: boolean; changes: Change[] } | null>(null);
+  const [all, setAll] = useState(false);
+  const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const load = () =>
-    api<{ enabled: boolean; merges: AutoMerge[] }>("GET", "/api/auto-merges")
+  const undone = useUndone();
+  useEffect(() => {
+    api<{ enabled: boolean; changes: Change[] }>("GET", "/api/changes")
       .then(setState)
       .catch((e) => setError(errorMessage(e)));
-  useEffect(() => void load(), []);
-  const act = async (f: () => Promise<unknown>) => {
+  }, [undone]);
+  const undo = async (id: number) => {
+    setBusy(id);
+    setError("");
+    clearNotice();
+    try {
+      await undoChange(id);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const toggle = async (enabled: boolean) => {
     setError("");
     try {
-      await f();
-      forgetPeople();
-      await load();
-      onUndone();
+      await api("PUT", "/api/auto-merge", { enabled });
+      setState((st) => st && { ...st, enabled });
     } catch (e) {
       setError(errorMessage(e));
     }
   };
-  if (!state || (!state.merges.length && user.role !== "owner" && !error)) return null;
+  if (!state || (!state.changes.length && user.role !== "owner" && !error)) return null;
+  const shown = all ? state.changes : state.changes.slice(0, CHANGES_FIRST);
   return (
-    <section class="stack">
-      <h2>Merged automatically</h2>
+    <section class="stack changes">
+      <h2>Recent changes</h2>
       {error && <p class="error">{error}</p>}
-      {state.merges.length === 0 && <p class="muted">Nothing lately.</p>}
+      {state.changes.length === 0 && <p class="muted">Nothing lately.</p>}
       <ul class="list">
-        {state.merges.map((m) => (
-          <li key={m.id} class="item col automerge">
-            <div class="moved">
-              {m.moved.map((f) => <FaceButton key={f.id} face={f} onOpen={onOpen} />)}
-              {m.moved.length > 0 && <span class="muted" aria-label="joined">&rarr;</span>}
-              <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)} aria-label={personLabel(m.into)}>
-                <Crop id={m.into.coverFaceId} size={44} />
-              </a>
-            </div>
+        {shown.map((c) => (
+          <li key={c.id} class="item col automerge">
+            {c.moved.length > 0 && (
+              <div class="moved">
+                {c.moved.map((f) => <FaceButton key={f.id} face={f} onOpen={onOpen} />)}
+                {c.person && (
+                  <>
+                    <span class="muted" aria-label="joined">&rarr;</span>
+                    <a href={`/people/${c.person.id}`} onClick={go(`/people/${c.person.id}`)} aria-label={personLabel(c.person)}>
+                      <Crop id={c.person.coverFaceId} size={44} />
+                    </a>
+                  </>
+                )}
+              </div>
+            )}
             <div class="row center-y">
               <span class="grow">
-                {m.faces} {m.faces === 1 ? "face" : "faces"} joined <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)}>{personLabel(m.into)}</a>
-                <span class="muted block">
-                  {percent(m.score)} alike, {new Date(m.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
-                </span>
+                {describe(c)}
+                <span class="muted block">{new Date(c.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</span>
               </span>
-              <button class="btn small" onClick={() => void act(() => api("POST", `/api/auto-merges/${m.id}/undo`, {}))}>
-                Undo
+              <button class="btn small" disabled={busy !== null} onClick={() => void undo(c.id)}>
+                {busy === c.id ? "Undoing..." : "Undo"}
               </button>
             </div>
           </li>
         ))}
       </ul>
+      {state.changes.length > CHANGES_FIRST && (
+        <button class="btn small more-btn" onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show ${state.changes.length - CHANGES_FIRST} more`}
+        </button>
+      )}
       {user.role === "owner" && (
         <label class="check">
-          <input type="checkbox" checked={state.enabled} onChange={(e) => void act(() => api("PUT", "/api/auto-merge", { enabled: e.currentTarget.checked }))} /> Merge similar groups automatically
+          <input type="checkbox" checked={state.enabled} onChange={(e) => void toggle(e.currentTarget.checked)} /> Merge similar groups automatically
         </label>
       )}
     </section>
   );
 }
-
-// Asked before every rebuild, in plain words.
-const REBUILD_WARNING =
-  "Faces the program guessed go back to be sorted again. Faces you placed stay. If none were placed, the person and its name go away, and the pieces come back as unnamed groups for you to name.";
 
 // People with two or more faces in many photos are probably more than one person (siblings, say): each can be taken
 // apart, or all at once.
@@ -102,17 +133,9 @@ function MixedUp({ onChanged }: { onChanged: () => void }) {
       .then((r) => setMixed(r.people))
       .catch((e) => setError(errorMessage(e)));
   useEffect(() => void load(), []);
-  const rebuild = async (ids: number[], what: string) => {
-    if (!confirm(`${what}\n\n${REBUILD_WARNING}`)) return;
-    setError("");
-    try {
-      await (ids.length === 1 ? api<RebuildResult>("POST", `/api/people/${ids[0]}/rebuild`, {}) : api<BulkRebuildResult>("POST", "/api/people/rebuild", { ids }));
-      forgetPeople();
-      await load();
-      onChanged();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
+  const done = () => {
+    void load();
+    onChanged();
   };
   if (!mixed.length && !error) return null;
   return (
@@ -128,7 +151,7 @@ function MixedUp({ onChanged }: { onChanged: () => void }) {
           <ul class="list">
             {mixed.map((m) => (
               <li key={m.person.id} class="item col">
-                <div class="row center-y">
+                <div class="row center-y wrap">
                   <a href={`/people/${m.person.id}`} onClick={go(`/people/${m.person.id}`)} aria-label={personLabel(m.person)}>
                     <Crop id={m.person.coverFaceId} size={44} />
                   </a>
@@ -138,16 +161,12 @@ function MixedUp({ onChanged }: { onChanged: () => void }) {
                       {m.person.faces.toLocaleString()} {m.person.faces === 1 ? "face" : "faces"}, twice in {m.twice.toLocaleString()} {m.twice === 1 ? "photo" : "photos"}
                     </span>
                   </span>
-                  <button class="btn small" onClick={() => void rebuild([m.person.id], `Rebuild ${m.person.name ?? "this person"}?`)}>
-                    Rebuild
-                  </button>
+                  <RebuildControl ids={[m.person.id]} subject={personLabel(m.person)} onDone={done} />
                 </div>
               </li>
             ))}
           </ul>
-          <button class="btn primary" onClick={() => void rebuild(mixed.map((m) => m.person.id), `Rebuild these ${mixed.length} people?`)}>
-            Rebuild all
-          </button>
+          <RebuildControl ids={mixed.map((m) => m.person.id)} subject={`these ${mixed.length} people`} label="Rebuild all" primary onDone={done} />
         </>
       )}
     </section>
@@ -171,13 +190,14 @@ export function PeopleScreen({ user }: { user: User }) {
   const [error, setError] = useState("");
   const [viewing, setViewing] = useState<FaceRef | null>(null);
   const [version, setVersion] = useState(0);
+  const undone = useUndone();
   useEffect(() => {
     let live = true;
     api<PeopleResponse>("GET", `/api/people?hidden=1${query ? `&${query}` : ""}`)
       .then((r) => live && (setData(r), setError("")))
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
-  }, [query, version]);
+  }, [query, version, undone]);
   const setFilters = (f: Filters) => navigate(browseUrl("/people", PEOPLE, f, false), true);
   const shown = (data?.people ?? []).filter((p) => (hidden || !p.hidden) && (!word || (p.name ?? "").toLowerCase().includes(word)));
   const named = shown.filter((p) => p.name !== null);
@@ -209,8 +229,8 @@ export function PeopleScreen({ user }: { user: User }) {
                 Review possible matches
               </a>
             )}
-            {edit && <MixedUp key={version} onChanged={() => setVersion((v) => v + 1)} />}
-            {edit && <AutoMerges user={user} onUndone={() => setVersion((v) => v + 1)} onOpen={setViewing} />}
+            {edit && <MixedUp key={`${version}-${undone}`} onChanged={() => setVersion((v) => v + 1)} />}
+            {edit && <Changes user={user} onOpen={setViewing} />}
             {!word && (
               <>
                 <h2>Suggestions</h2>
@@ -242,18 +262,20 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const [version, setVersion] = useState(0);
   const [listed, setListed] = useState(0);
   const [viewing, setViewing] = useState<FaceRef | null>(null);
-  const similar = useSimilar(edit ? id : null, version);
+  const undone = useUndone();
+  const similar = useSimilar(edit ? id : null, version + undone);
 
   useEffect(() => {
     api<PersonSummary>("GET", `/api/people/${id}`)
       .then((p) => (setPerson(p), setError("")))
       .catch((e) => setError(errorMessage(e)));
-  }, [id, version]);
+  }, [id, version, undone]);
   useEffect(() => {
     if (merging) loadPeople(true).then((r) => setPeople(r.people)).catch((e) => setError(errorMessage(e)));
   }, [merging]);
 
   const patch = async (body: Record<string, unknown>) => {
+    clearNotice();
     try {
       setPerson(await api<PersonSummary>("PATCH", `/api/people/${id}`, body));
       forgetPeople();
@@ -262,23 +284,18 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       setError(errorMessage(e));
     }
   };
-  // Takes the person apart; if none of their faces were placed by a user they are gone, so back to People.
-  const rebuild = async () => {
-    if (!person || !confirm(`Rebuild ${person.name ?? "this person"}?\n\n${REBUILD_WARNING}`)) return;
-    try {
-      const r = await api<RebuildResult>("POST", `/api/people/${id}/rebuild`, {});
-      forgetPeople();
-      if (r.gone) navigate("/people", true);
-      else (setVersion((v) => v + 1), setListed((v) => v + 1));
-    } catch (e) {
-      setError(errorMessage(e));
-    }
+  // An unnamed person with no faces left is gone after a rebuild, so back to People.
+  const rebuilt = (r: RebuildResult | BulkRebuildResult) => {
+    if (r.gone === true) navigate("/people", true);
+    else (setVersion((v) => v + 1), setListed((v) => v + 1));
   };
   const merge = async (target: PersonSummary) => {
+    clearNotice();
     try {
-      await api<PersonSummary>("POST", `/api/people/${target.id}/merge`, { from: id });
+      const r = await api<MergeResult>("POST", `/api/people/${target.id}/merge`, { from: id });
       forgetPeople();
       navigate(`/people/${target.id}`, true);
+      offerUndo(`Merged ${personLabel(person ?? { name: null })} into ${personLabel(target)}.`, r.entries);
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -288,6 +305,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const resolve = async (other: PersonSummary, what: "merge" | "different") => {
     if (!person) return;
     setError("");
+    clearNotice();
     try {
       if (what === "different") {
         await differentPair(person, other);
@@ -307,7 +325,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
     <>
       <Browser
         user={user} base={`/people/${id}`} facesDefault person={id} personName={person?.name} title={person ? personLabel(person) : "Person"}
-        version={listed} onChanged={() => setVersion((v) => v + 1)}
+        version={listed + undone} onChanged={() => setVersion((v) => v + 1)}
       >
         {error && <p class="error">{error}</p>}
         {person && (
@@ -328,9 +346,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             <button class="btn small" onClick={() => setMerging(true)}>
               Merge into...
             </button>
-            <button class="btn small" onClick={() => void rebuild()}>
-              Rebuild
-            </button>
+            <RebuildControl ids={[id]} subject={personLabel(person)} onDone={rebuilt} />
           </div>
         )}
         {edit && renaming !== null && (

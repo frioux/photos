@@ -125,16 +125,15 @@ test/upgrade.test.ts runs that path. `GET /api/people` (with any of `prefix`, `f
 Merging (code in `src/worker/merging.ts`; the runner's side is in `RUNNER.md`, "Similar people and merging"). The runner
 computes how alike people are and the Worker stores and serves it: `person_similarity` (pairs of people, a score and
 representative faces, replaced a generation at a time), `person_different` ("these are different people", by a user,
-carried through merges), `auto_merges` (the log behind Undo). Editors and the owner get `GET /api/people/{id}/similar`,
+carried through merges), `change_log` (merges, the runner's and users', and rebuilds: what Undo takes back, kept 30 days, one row per source or person, the faces as JSON text). Editors and the owner get `GET /api/people/{id}/similar`,
 `GET /api/merge-suggestions` (named people first, then by score, paged), `POST /api/people/{id}/different` (`{other}`),
-`GET /api/auto-merges` and `POST /api/auto-merges/{id}/undo`; `GET /api/people/mixed` (people with two or more faces in each of
+`GET /api/changes` (`{enabled, changes}`: the latest 20 not undone, newest first) and `POST /api/changes/{id}/undo` (once; editors; returns `{person}`). `POST /api/people/{id}/merge` returns `{person, entries}` and the rebuild routes return `entries` too: the ids to undo; `GET /api/people/mixed` (people with two or more faces in each of
 at least 3 photos and 2% of theirs, most first) and `POST /api/people/{id}/rebuild` or `POST /api/people/rebuild` (`{ids}`, at most 200):
-a rebuild releases the faces nobody placed so the runner sorts them again, keeps the faces a user placed and deletes a person
-left with none. People who share many photos are "together": never merged automatically or suggested. The owner switches automatic merging with
+a rebuild releases the faces nobody placed so the runner sorts them again, keeps the faces a user placed, and never deletes a named person (with no placed face it keeps its cover face as a seed); an unnamed person left with none is deleted. People who share many photos are "together": never merged automatically or suggested. The owner switches automatic merging with
 `PUT /api/auto-merge` (`{enabled}`, on by default). The client has a "Possibly the same person" strip on a person, a
-review queue at `/people/review`, and the merged-automatically list with Undo on the People screen. Pickers that
+review queue at `/people/review`, a "Recent changes" list with Undo on the People screen, and an Undo notice after a merge or rebuild. Pickers that
 choose a person to merge or move faces to put the most alike first (a face is placed by how alike its current person is).
-Upgrading a live Library adds only tables, indexes and one `faces.model` column; test/upgrade.test.ts runs it over git
+Upgrading a live Library adds tables, indexes and one `faces.model` column, and moves `auto_merges` into `change_log`; test/upgrade.test.ts runs it over git
 HEAD's schema with data.
 The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (three thumbnail
 lanes and three metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.

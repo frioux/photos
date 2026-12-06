@@ -406,9 +406,9 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
     const names = (q: string) => rows(q).map((r) => r.name);
     expect(names("SELECT name FROM pragma_table_info('faces')")).toContain("model");
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "auto_merges", "people_changes"]));
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "change_log", "people_changes"]));
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(
-      expect.arrayContaining(["person_similarity_a", "person_similarity_b", "person_similarity_score", "person_different_b", "auto_merges_into"]),
+      expect.arrayContaining(["person_similarity_a", "person_similarity_b", "person_similarity_score", "person_different_b", "change_log_person"]),
     );
     // Nothing was lost.
     expect(rows("SELECT COUNT(*) AS n FROM faces")).toEqual([{ n: 8 }]);
@@ -441,8 +441,8 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     expect(rows("SELECT person_id, assigned_by, COUNT(*) AS n FROM faces GROUP BY 1, 2 ORDER BY 1, 2")).toEqual([
       { person_id: 1, assigned_by: "auto", n: 5 }, { person_id: 1, assigned_by: "user", n: 2 }, { person_id: 3, assigned_by: "user", n: 1 },
     ]);
-    const [m] = lib.autoMerges().merges;
-    const fresh = lib.undoAutoMerge(m.id, "u1");
+    const [m] = lib.changes().changes;
+    const fresh = lib.undoChange(m.id, "u1");
     expect(fresh).toMatchObject({ name: null, faces: 5 });
     expect(rows("SELECT person_a, person_b FROM person_different")).toEqual([{ person_a: 1, person_b: fresh.id }]);
     expect((await call("PullFaces", { since: "", embeddings: false })).faces.find((f: { id: number }) => f.id === 3)).toMatchObject({ person_id: fresh.id, assigned_by: "auto", rejected: [1, 3] });
@@ -543,5 +543,41 @@ it("keeps what is known of each date source when the sources get their own colum
     new Library(state, workerEnv);
     await new Promise((r) => setTimeout(r, 20));
     expect(rows(dates)).toEqual(expected.map((r) => ({ ...r, meta_state: "done" })));
+  });
+});
+
+it("moves the log of automatic merges into the log of changes, keeping ids, and its Undo still works", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-change-log"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    sql.exec("DROP TABLE IF EXISTS change_log");
+    sql.exec(`CREATE TABLE auto_merges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, from_id INTEGER NOT NULL, into_id INTEGER NOT NULL,
+      score REAL NOT NULL, faces INTEGER NOT NULL, face_ids TEXT NOT NULL, undone_at INTEGER)`);
+    sql.exec("CREATE INDEX auto_merges_into ON auto_merges (into_id)");
+    sql.exec("DELETE FROM faces");
+    sql.exec("DELETE FROM people");
+    sql.exec("INSERT INTO people (id, name) VALUES (1, 'Mum')");
+    for (const id of [1, 2]) {
+      sql.exec("INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind) VALUES (?, ?, ?, 'r', ?, 10, '2020-01-02T03:04:05Z', 'photo')", `id:c${id}`, `/c/${id}.jpg`, `/c/${id}.jpg`, `h-c${id}`);
+      sql.exec("INSERT INTO faces (id, photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev) VALUES (?, (SELECT MAX(id) FROM photos), 0.1, 0.1, 0.2, 0.2, 0.9, zeroblob(2048), 1, 'auto', ?)", id, id);
+    }
+    sql.exec("INSERT INTO auto_merges (id, at, from_id, into_id, score, faces, face_ids, undone_at) VALUES (7, ?, 5, 1, 0.8, 2, '[1,2]', NULL), (8, 1, 6, 1, 0.7, 1, '[3]', 5)", Date.now());
+    const lib = new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    expect(rows("SELECT name FROM sqlite_master WHERE name = 'auto_merges'")).toEqual([]);
+    expect(rows("SELECT id, kind, person_id, source_id, faces, undone_at FROM change_log ORDER BY id")).toEqual([
+      { id: 7, kind: "auto_merge", person_id: 1, source_id: 5, faces: 2, undone_at: null },
+      { id: 8, kind: "auto_merge", person_id: 1, source_id: 6, faces: 1, undone_at: 5 },
+    ]);
+    expect(lib.changes().changes.map((c) => [c.id, c.kind, c.person?.name])).toEqual([[7, "auto_merge", "Mum"]]);
+    expect(lib.undoChange(7, "u1")).toMatchObject({ name: null, faces: 2 });
+    // Starting again changes nothing.
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT COUNT(*) AS n FROM change_log")).toEqual([{ n: 2 }]);
+    await state.storage.deleteAlarm();
   });
 });

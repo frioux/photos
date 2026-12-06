@@ -209,13 +209,14 @@ route("PATCH", "/api/people/(\\d+)", async (request, env, [id]) => {
   return json(await library(env).patchPerson(Number(id), body.name, body.hidden));
 });
 
-// Body: { from: id | [ids] }. Each of `from` is merged into this person and deleted.
+// Body: { from: id | [ids] }. Each of `from` is merged into this person and deleted. Returns { person, entries }: the entries
+// (one per source) are what POST /api/changes/:id/undo takes back.
 route("POST", "/api/people/(\\d+)/merge", async (request, env, [id]) => {
-  await requireUser(request, env, "editor");
+  const user = await requireUser(request, env, "editor");
   const { from } = await readJson(request);
   const sources = Array.isArray(from) ? from : [from];
   if (!sources.length || sources.length > 100 || sources.some((s) => !Number.isInteger(s) || (s as number) < 1)) throw fail(400, "from must be a person id or a list of them");
-  return json(await library(env).mergePeople(Number(id), sources as number[]));
+  return json(await library(env).mergePeople(Number(id), sources as number[], user.id));
 });
 
 // People who look like more than one person (two or more faces in each of many photos).
@@ -226,15 +227,16 @@ route("GET", "/api/people/mixed", async (request, env) => {
 
 // Body: { ids: [personIds] }. Takes each apart: see POST /api/people/:id/rebuild.
 route("POST", "/api/people/rebuild", async (request, env) => {
-  await requireUser(request, env, "editor");
+  const user = await requireUser(request, env, "editor");
   const { ids } = await readJson(request);
-  return json(await library(env).rebuildPeople(ids));
+  return json(await library(env).rebuildPeople(ids, user.id));
 });
 
-// The faces nobody placed go back to be sorted again, the ones a user placed stay; a person left with none is deleted.
+// The faces nobody placed go back to be sorted again, the ones a user placed stay; a named person with none keeps one
+// face as a seed, an unnamed one left with none is deleted.
 route("POST", "/api/people/(\\d+)/rebuild", async (request, env, [id]) => {
-  await requireUser(request, env, "editor");
-  return json(await library(env).rebuildPerson(Number(id)));
+  const user = await requireUser(request, env, "editor");
+  return json(await library(env).rebuildPerson(Number(id), user.id));
 });
 
 // Similar people, merge suggestions, "different people" and the automatic merges: editors and the owner only.
@@ -259,9 +261,10 @@ route("POST", "/api/people/(\\d+)/different", async (request, env, [id]) => {
   return json({ ok: true });
 });
 
-route("GET", "/api/auto-merges", async (request, env) => {
+// The latest changes to people that can be undone (merges, the runner's and users', and rebuilds), and whether automatic merging is on.
+route("GET", "/api/changes", async (request, env) => {
   await requireUser(request, env, "editor");
-  return json(await library(env).autoMerges());
+  return json(await library(env).changes());
 });
 
 // Body: { enabled: boolean }. The owner turns automatic merging on or off (on by default).
@@ -271,9 +274,10 @@ route("PUT", "/api/auto-merge", async (request, env) => {
   return json({ enabled: await library(env).setAutoMerge(enabled) });
 });
 
-route("POST", "/api/auto-merges/(\\d+)/undo", async (request, env, [id]) => {
+// Takes the change back, once; returns the person it concerns.
+route("POST", "/api/changes/(\\d+)/undo", async (request, env, [id]) => {
   const user = await requireUser(request, env, "editor");
-  return json({ person: await library(env).undoAutoMerge(Number(id), user.id) });
+  return json({ person: await library(env).undoChange(Number(id), user.id) });
 });
 
 // Body: { ids: [faceIds], personId | newPerson: "Name" | reject: true }.

@@ -282,8 +282,12 @@ nearest, and assign when they agree on one person and the best similarity is abo
 
 A user can **rebuild** a person who looks like several (POST `/api/people/{id}/rebuild`). Every face of it that a user did
 not place is released: it arrives through `PullFaces` as unassigned (`person_id` null, `assigned_by` null) with a new `rev`,
-and no "not this person" is recorded for it. Faces a user placed stay. A person left with no faces is deleted whatever its
-name, which `PullPeople` reports as `gone`. A rebuild asks for a reassign pass.
+and no "not this person" is recorded for it. Faces a user placed stay. A named person is never deleted: with no face a user
+placed it keeps its cover face (else its best) as one seed face, still `assigned_by` `auto`, so the group that re-forms around
+that face should be given to the named person. An unnamed person left with no faces is deleted, which `PullPeople` reports
+as `gone`. A rebuild asks for a reassign pass. A user can undo a rebuild (or a user's merge) for 30 days: the faces arrive
+through `PullFaces` as assigned again (`person_id` set, `assigned_by` `auto`) with a new `rev`, and a person made again
+has a new id.
 
 **`Clusters`**: args `{"groups": [[501, 502, ...], ...]}` (at most 200 groups of 5000 ids). Each group is faces you think
 are one person. For each, the Worker takes the faces that are still unassigned (no person, not decided by a user) and, if

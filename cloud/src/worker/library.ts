@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  AutoMerge, BulkRebuildResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  BulkRebuildResult, Change, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -296,6 +296,14 @@ export class Library extends DurableObject<Env> {
         ${CAPTION_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
+      // The log of automatic merges became the log of changes to people: its rows move over, with their ids.
+      if (this.rows("SELECT 1 FROM sqlite_master WHERE name = 'auto_merges'").length) {
+        this.sql.exec(`
+          INSERT INTO change_log (id, kind, at, person_id, source_id, score, faces, face_ids, undone_at)
+            SELECT id, 'auto_merge', at, into_id, from_id, score, faces, face_ids, undone_at FROM auto_merges ORDER BY id;
+          DROP TABLE auto_merges;
+        `);
+      }
       // People who existed before their changes were logged all count as changed, so a first pull lists them.
       if (!hadPeopleLog) this.sql.exec("INSERT INTO people_changes (person_id, at) SELECT id, ? FROM people ORDER BY id", Date.now());
       // The text index of a Library made before it existed is filled in by the alarm, a bounded unit at a time.
@@ -1323,8 +1331,8 @@ export class Library extends DurableObject<Env> {
     return person;
   }
 
-  mergePeople(target: number, from: number[]): PersonSummary {
-    const merged = this.faces.merge(target, from, Date.now());
+  mergePeople(target: number, from: number[], userId: string): MergeResult {
+    const merged = this.faces.merge(target, from, Date.now(), { userId });
     this.nudgeRunner();
     return merged;
   }
@@ -1333,15 +1341,15 @@ export class Library extends DurableObject<Env> {
     return this.faces.mixedPeople();
   }
 
-  rebuildPerson(id: number): RebuildResult {
-    const r = this.faces.rebuild(id, Date.now());
+  rebuildPerson(id: number, userId: string): RebuildResult {
+    const r = this.faces.rebuild(id, Date.now(), userId);
     this.nudgeRunner();
     return r;
   }
 
-  rebuildPeople(ids: unknown): BulkRebuildResult {
+  rebuildPeople(ids: unknown, userId: string): BulkRebuildResult {
     if (!Array.isArray(ids) || !ids.length || ids.length > MAX_REBUILD || ids.some((i) => !Number.isInteger(i) || i < 1)) throw new Error(`invalid ids: 1 to ${MAX_REBUILD} person ids`);
-    const r = this.faces.rebuildMany(ids as number[], Date.now());
+    const r = this.faces.rebuildMany(ids as number[], Date.now(), userId);
     this.nudgeRunner();
     return r;
   }
@@ -1360,15 +1368,15 @@ export class Library extends DurableObject<Env> {
     this.merging.markDifferent(id, other as number, userId, Date.now());
   }
 
-  autoMerges(): { enabled: boolean; merges: AutoMerge[] } {
-    return { enabled: this.merging.enabled(), merges: this.merging.recentAutoMerges() };
+  changes(): { enabled: boolean; changes: Change[] } {
+    return { enabled: this.merging.enabled(), changes: this.merging.recentChanges() };
   }
 
   setAutoMerge(enabled: unknown): boolean {
     return this.merging.setEnabled(enabled);
   }
 
-  undoAutoMerge(id: number, userId: string): PersonSummary {
+  undoChange(id: number, userId: string): PersonSummary {
     const person = this.merging.undo(id, userId, Date.now());
     this.nudgeRunner();
     return person;

@@ -1,6 +1,9 @@
-import type { FaceRef, PersonSummary } from "../shared/types";
-import { api } from "./api";
+import { useEffect, useState } from "preact/hooks";
+import type { BulkRebuildResult, FaceRef, MergeResult, PersonSummary, RebuildResult } from "../shared/types";
+import { api, errorMessage } from "./api";
 import { faceUrl, forgetPeople, personLabel } from "./people";
+import { navigate, useLocation } from "./router";
+import { createStore, useStore } from "./store";
 
 export const percent = (score: number) => `${Math.round(score * 100)}%`;
 
@@ -10,11 +13,145 @@ export function survivor(a: PersonSummary, b: PersonSummary): { keep: PersonSumm
   return keepA ? { keep: a, drop: b } : { keep: b, drop: a };
 }
 
+// Merges two people, offers to undo it (see UndoNotice), and says which stayed.
 export async function mergePair(a: PersonSummary, b: PersonSummary): Promise<{ keep: PersonSummary; drop: PersonSummary }> {
   const s = survivor(a, b);
-  await api<PersonSummary>("POST", `/api/people/${s.keep.id}/merge`, { from: s.drop.id });
+  clearNotice();
+  const r = await api<MergeResult>("POST", `/api/people/${s.keep.id}/merge`, { from: s.drop.id });
   forgetPeople();
+  offerUndo(`Merged ${personLabel(s.drop)} into ${personLabel(s.keep)}.`, r.entries);
   return s;
+}
+
+// ---- undo ----
+
+// The one notice on screen: what just happened and the log entries that take it back. It belongs to the page it was made
+// on, and goes with the next action or when the user leaves that page.
+const notice = createStore<{ text: string; entries: number[]; path: string } | null>(null);
+// Counts the undos, so that a screen showing people loads them again.
+const undone = createStore(0);
+
+export const clearNotice = () => {
+  if (notice.get()) notice.set(null);
+};
+
+// Call it after any navigation the action causes: the notice stays on the page the user ends up on.
+export const offerUndo = (text: string, entries: number[]) => notice.set({ text, entries, path: location.pathname });
+
+export const useUndone = () => useStore(undone);
+
+// Takes a change back and returns the person it concerns.
+export async function undoChange(id: number): Promise<PersonSummary> {
+  const r = await api<{ person: PersonSummary }>("POST", `/api/changes/${id}/undo`, {});
+  forgetPeople();
+  undone.set(undone.get() + 1);
+  return r.person;
+}
+
+// Fixed above the bottom edge so that it is in view wherever the page is scrolled. After an Undo it shows the person
+// it brought back, except on the People screens, which are not about one person.
+export function UndoNotice() {
+  const n = useStore(notice);
+  const { path } = useLocation();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (n && n.path !== path) notice.set(null);
+    setError("");
+  }, [n?.text, path]);
+  if (!n || n.path !== path) return null;
+  const undo = async () => {
+    setBusy(true);
+    setError("");
+    let person: PersonSummary | null = null;
+    const left = [...n.entries];
+    try {
+      while (left.length) {
+        person = await undoChange(left[left.length - 1]);
+        left.pop();
+      }
+      notice.set(null);
+      if (person && n.path !== "/people" && n.path !== "/people/review") navigate(`/people/${person.id}`, true);
+    } catch (e) {
+      if (left.length !== n.entries.length) notice.set({ ...n, entries: left });
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="notice" role="status">
+      <div class="grow">
+        {n.text}
+        {error && <span class="error block">{error}</span>}
+      </div>
+      {n.entries.length > 0 && (
+        <button class="btn small primary" disabled={busy} onClick={() => void undo()}>
+          {busy ? "Undoing..." : "Undo"}
+        </button>
+      )}
+      <button class="btn small" disabled={busy} onClick={() => notice.set(null)}>
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+// ---- rebuild ----
+
+const REBUILD_WARNING =
+  "Faces the program guessed are sorted again. Faces you placed stay. The name stays, and the group that forms around its picture gets it back. A person with no name and no faces left goes away. You can undo this from People for 30 days.";
+
+// A Rebuild button that asks in the page (not in a dialog the browser may suppress), shows that it is working, and
+// says what happened; an error shows right here. `onDone` runs before the Undo notice is made, so it can navigate.
+export function RebuildControl({ ids, subject, label = "Rebuild", primary, onDone }: {
+  ids: number[];
+  subject: string;
+  label?: string;
+  primary?: boolean;
+  onDone?: (r: RebuildResult | BulkRebuildResult) => void;
+}) {
+  const [stage, setStage] = useState<"idle" | "asking" | "busy">("idle");
+  const [error, setError] = useState("");
+  const run = async () => {
+    setStage("busy");
+    setError("");
+    try {
+      const r = ids.length === 1 ? await api<RebuildResult>("POST", `/api/people/${ids[0]}/rebuild`, {}) : await api<BulkRebuildResult>("POST", "/api/people/rebuild", { ids });
+      forgetPeople();
+      setStage("idle");
+      onDone?.(r);
+      const sent = r.released === 0 ? "no guessed faces to send back" : `sent ${r.released.toLocaleString()} faces back to be sorted${r.kept ? `, kept ${r.kept.toLocaleString()}` : ""}`;
+      offerUndo(`Rebuilt ${subject}: ${sent}.`, r.entries);
+    } catch (e) {
+      setStage("asking");
+      setError(errorMessage(e));
+    }
+  };
+  if (stage === "idle") {
+    return (
+      <>
+        <button class={`btn small${primary ? " primary" : ""}`} onClick={() => (clearNotice(), setError(""), setStage("asking"))}>
+          {label}
+        </button>
+        {error && <span class="error block">{error}</span>}
+      </>
+    );
+  }
+  return (
+    <div class="card stack rebuild">
+      <p>Rebuild {subject}? {REBUILD_WARNING}</p>
+      {error && <p class="error">{error}</p>}
+      <div class="row">
+        <button class="btn primary" disabled={stage === "busy"} onClick={() => void run()}>
+          {stage === "busy" ? "Rebuilding..." : "Rebuild"}
+        </button>
+        <button class="btn" disabled={stage === "busy"} onClick={() => (setStage("idle"), setError(""))}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export async function differentPair(a: PersonSummary, b: PersonSummary): Promise<void> {

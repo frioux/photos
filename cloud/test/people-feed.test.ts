@@ -91,8 +91,8 @@ describe("PullPeople", () => {
     await ok("ProposeMerges", { merges: [{ person_a: mum.id, person_b: g.id, score: 0.9 }] });
     expect((await ok("PullPeople", { since: mark })).people).toEqual([{ id: g.id, gone: true }]);
     expect(await reassignSeq()).toBe(seq);
-    const m = (await J(await call("GET", "/api/auto-merges", undefined, ed.cookie))).merges[0];
-    const undone = await J(await call("POST", `/api/auto-merges/${m.id}/undo`, {}, ed.cookie));
+    const m = (await J(await call("GET", "/api/changes", undefined, ed.cookie))).changes[0];
+    const undone = await J(await call("POST", `/api/changes/${m.id}/undo`, {}, ed.cookie));
     const after = await ok("PullPeople", { since: mark });
     expect(after.people).toEqual([{ id: g.id, gone: true }, { id: undone.person.id, named: false, hidden: false }]);
 
