@@ -239,6 +239,20 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
 
   const open = (f: PersonFace) => setViewing(f);
 
+  // The next page is asked for as the end of the list comes within a few rows of the screen, as the timeline does.
+  // After a failure it waits for the button instead, so a broken connection is not asked over and over.
+  const more = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = more.current;
+    if (!el || !next || error) return;
+    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && void load(next), {
+      root: el.closest(".scroll"),
+      rootMargin: "0px 0px 800px 0px",
+    });
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, [next, error, faces.length]);
+
   return (
     <div class="screen">
       <header class="bar">
@@ -361,11 +375,12 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
         </div>
         {loading && <p class="muted">Loading...</p>}
         {!loading && faces.length === 0 && !error && <p class="muted">No faces.</p>}
-        {next && !loading && (
+        {next && !loading && error && (
           <button class="btn" onClick={() => void load(next)}>
             More faces
           </button>
         )}
+        <div ref={more} />
       </div>
       {viewing && <PhotoViewer user={user} face={viewing} onClose={() => setViewing(null)} />}
     </div>
