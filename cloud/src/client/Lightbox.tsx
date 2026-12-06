@@ -5,7 +5,7 @@ import { api, errorMessage } from "./api";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
-import { DATE_LABELS, noFilters, timelineUrl } from "./filters";
+import { browseUrl, DATE_LABELS, noFilters, PHOTOS } from "./filters";
 import { go, navigate } from "./router";
 
 const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
@@ -352,7 +352,7 @@ export function PhotoViewer({ user, face, onClose }: { user: User; face: FaceRef
   return (
     <Lightbox
       key={face.id} user={user} id={face.photoId} face={face.id} photos={[]} hasMore={false} loadMore={nothing} onMove={nothing} from={null} onClose={onClose}
-      onSearch={(q) => navigate(timelineUrl({ ...noFilters, q }))}
+      onSearch={(q) => navigate(browseUrl("/", PHOTOS, { ...noFilters, q, in: "tags" }, false))}
     />
   );
 }

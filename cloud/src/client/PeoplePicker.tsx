@@ -119,14 +119,14 @@ export function SelectedPeople({ filters, onChange }: { filters: Filters; onChan
 }
 
 // In the filter panel: pick the people to look for.
-export function PeoplePicker({ filters, onChange }: { filters: Filters; onChange: (f: Filters) => void }) {
+export function PeoplePicker({ filters, onChange, pinned }: { filters: Filters; onChange: (f: Filters) => void; pinned?: number }) {
   const people = usePeople();
   if (people !== null && !people.some((p) => !p.hidden && p.name !== null)) return null;
   return (
     <div class="stack">
       <h3>People</h3>
       {people === null ? <p class="muted">Loading...</p> : (
-        <PersonList people={people} exclude={filters.people} onPick={(p) => onChange({ ...filters, people: [...filters.people, p.id].slice(0, 10) })} />
+        <PersonList people={people} exclude={pinned === undefined ? filters.people : [...filters.people, pinned]} onPick={(p) => onChange({ ...filters, people: [...filters.people, p.id].slice(0, 10) })} />
       )}
     </div>
   );

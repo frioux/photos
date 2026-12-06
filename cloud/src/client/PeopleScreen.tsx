@@ -1,15 +1,22 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import type { AutoMerge, FaceCorrectionResult, FaceRef, PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, User } from "../shared/types";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import type { AutoMerge, FaceRef, PeopleResponse, PersonSummary, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { Browser } from "./Browser";
+import { FilterPanel } from "./FilterPanel";
+import { browseUrl, filterQuery, hasFilters, parseSearch, PEOPLE, PERSON } from "./filters";
+import type { Filters } from "./filters";
 import { PhotoViewer } from "./Lightbox";
 import { differentPair, FaceButton, mergePair, percent, Side } from "./merge";
-import { Crop, PersonList, useSimilar } from "./PeoplePicker";
+import { Crop, PersonList, SelectedPeople, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
-import { go, navigate } from "./router";
+import { go, navigate, useLocation } from "./router";
+import { SearchBox } from "./SearchBox";
 
-function Card({ p }: { p: PersonSummary }) {
+// A card opens the person's page under the screen's filters (a name search is only for finding the card).
+function Card({ p, filters }: { p: PersonSummary; filters: Filters }) {
+  const href = browseUrl(`/people/${p.id}`, PERSON, filters.in === "name" ? { ...filters, q: "", in: "" } : filters, true);
   return (
-    <a class={`person${p.hidden ? " dim" : ""}`} href={`/people/${p.id}`} onClick={go(`/people/${p.id}`)}>
+    <a class={`person${p.hidden ? " dim" : ""}`} href={href} onClick={go(href)}>
       {p.coverFaceId === null ? <span class="crop empty big" /> : <img class="crop big" src={faceUrl(p.coverFaceId)} alt="" loading="lazy" draggable={false} />}
       <span class="name">{personLabel(p)}</span>
       <span class="muted">
@@ -80,20 +87,34 @@ function AutoMerges({ user, onUndone, onOpen }: { user: User; onUndone: () => vo
   );
 }
 
+const NAME_FIELDS: [Filters["in"], string][] = [["name", "Name"], ["", "All text"], ["caption", "Caption"], ["tags", "Tags"], ["path", "Path"]];
+
 export function PeopleScreen({ user }: { user: User }) {
   const edit = user.role !== "viewer";
+  const { search } = useLocation();
+  const { filters } = useMemo(() => parseSearch(search, PEOPLE), [search]);
+  const byName = filters.in === "name";
+  const word = byName ? filters.q.trim().toLowerCase() : "";
+  // A name search is done here, on the people loaded; anything else is asked of the API, which then counts only the faces
+  // on the photos the filters keep.
+  const narrowed = hasFilters(filters) || (!byName && filters.q.trim() !== "");
+  const query = narrowed ? filterQuery(filters) : "";
   const [data, setData] = useState<PeopleResponse | null>(null);
   const [hidden, setHidden] = useState(false);
   const [error, setError] = useState("");
   const [viewing, setViewing] = useState<FaceRef | null>(null);
-  const reload = () =>
-    loadPeople(true)
-      .then(setData)
-      .catch((e) => setError(errorMessage(e)));
-  useEffect(() => void reload(), []);
-  const shown = (data?.people ?? []).filter((p) => hidden || !p.hidden);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let live = true;
+    (query ? api<PeopleResponse>("GET", `/api/people?hidden=1&${query}`) : loadPeople(true))
+      .then((r) => live && (setData(r), setError("")))
+      .catch((e) => live && setError(errorMessage(e)));
+    return () => void (live = false);
+  }, [query, version]);
+  const setFilters = (f: Filters) => navigate(browseUrl("/people", PEOPLE, f, false), true);
+  const shown = (data?.people ?? []).filter((p) => (hidden || !p.hidden) && (!word || (p.name ?? "").toLowerCase().includes(word)));
   const named = shown.filter((p) => p.name !== null);
-  const suggested = shown.filter((p) => p.name === null);
+  const suggested = word ? [] : shown.filter((p) => p.name === null);
   return (
     <div class="screen">
       <header class="bar">
@@ -101,27 +122,34 @@ export function PeopleScreen({ user }: { user: User }) {
           Timeline
         </a>
         <h1>People</h1>
+        <FilterPanel filters={filters} onChange={setFilters} />
         <a class="btn small" href="/account" onClick={go("/account")}>
           {user.name}
         </a>
       </header>
+      <SearchBox filters={filters} fields={NAME_FIELDS} placeholder="Search by name, or in photos" onChange={setFilters} />
+      <SelectedPeople filters={filters} onChange={setFilters} />
       <div class="scroll pad stack">
         {error && <p class="error">{error}</p>}
         {!data && !error && <p class="muted">Loading...</p>}
         {data && (
           <>
             <h2>Named</h2>
-            {named.length === 0 && <p class="muted">Nobody is named yet. Open a suggestion below and give it a name.</p>}
-            <div class="people">{named.map((p) => <Card key={p.id} p={p} />)}</div>
+            {named.length === 0 && <p class="muted">{word || narrowed ? "Nobody matches." : "Nobody is named yet. Open a suggestion below and give it a name."}</p>}
+            <div class="people">{named.map((p) => <Card key={p.id} p={p} filters={filters} />)}</div>
             {edit && (
               <a class="btn primary" href="/people/review" onClick={go("/people/review")}>
                 Review possible matches
               </a>
             )}
-            {edit && <AutoMerges user={user} onUndone={() => void reload()} onOpen={setViewing} />}
-            <h2>Suggestions</h2>
-            {suggested.length === 0 && <p class="muted">No groups of similar faces are waiting. They appear as the runner indexes photos.</p>}
-            <div class="people">{suggested.map((p) => <Card key={p.id} p={p} />)}</div>
+            {edit && <AutoMerges user={user} onUndone={() => setVersion((v) => v + 1)} onOpen={setViewing} />}
+            {!word && (
+              <>
+                <h2>Suggestions</h2>
+                {suggested.length === 0 && <p class="muted">{narrowed ? "Nobody matches." : "No groups of similar faces are waiting. They appear as the runner indexes photos."}</p>}
+                <div class="people">{suggested.map((p) => <Card key={p.id} p={p} filters={filters} />)}</div>
+              </>
+            )}
             {data.truncated && <p class="muted">Showing the largest suggestions.</p>}
             <label class="check">
               <input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.currentTarget.checked)} /> Show hidden people
@@ -134,71 +162,29 @@ export function PeopleScreen({ user }: { user: User }) {
   );
 }
 
-type Picking = "move" | "merge" | null;
-
+// A person's page is the browser over their faces; what is theirs alone (name, hide, merge, look-alikes) is its tools.
 export function PersonScreen({ user, id }: { user: User; id: number }) {
   const edit = user.role !== "viewer";
   const [person, setPerson] = useState<PersonSummary | null>(null);
-  const [faces, setFaces] = useState<PersonFace[]>([]);
-  const [next, setNext] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [selecting, setSelecting] = useState(false);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [picking, setPicking] = useState<Picking>(null);
+  const [merging, setMerging] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
+  // `version` loads the person and the look-alikes again; `listed` the faces.
   const [version, setVersion] = useState(0);
+  const [listed, setListed] = useState(0);
   const [viewing, setViewing] = useState<FaceRef | null>(null);
   const similar = useSimilar(edit ? id : null, version);
-  const loadingPage = useRef(false);
 
-  const load = async (cursor: string | null) => {
-    if (loadingPage.current) return;
-    loadingPage.current = true;
-    setLoading(true);
-    try {
-      const r = await api<PersonFacesResponse>("GET", `/api/people/${id}/faces${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
-      setPerson(r.person);
-      setFaces((f) => (cursor ? [...f, ...r.faces] : r.faces));
-      setNext(r.nextCursor);
-      setError("");
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      loadingPage.current = false;
-      setLoading(false);
-    }
-  };
-  useEffect(() => void load(null), [id]);
   useEffect(() => {
-    if (picking) loadPeople(true).then((r) => setPeople(r.people)).catch((e) => setError(errorMessage(e)));
-  }, [picking]);
+    api<PersonSummary>("GET", `/api/people/${id}`)
+      .then((p) => (setPerson(p), setError("")))
+      .catch((e) => setError(errorMessage(e)));
+  }, [id, version]);
+  useEffect(() => {
+    if (merging) loadPeople(true).then((r) => setPeople(r.people)).catch((e) => setError(errorMessage(e)));
+  }, [merging]);
 
-  const toggle = (faceId: number) =>
-    setSelected((s) => {
-      const n = new Set(s);
-      if (!n.delete(faceId)) n.add(faceId);
-      return n;
-    });
-  const done = async () => {
-    forgetPeople();
-    setSelected(new Set());
-    setSelecting(false);
-    setPicking(null);
-    setFaces([]);
-    await load(null);
-  };
-
-  const act = async (body: Record<string, unknown>) => {
-    setError("");
-    try {
-      await api<FaceCorrectionResult>("PATCH", "/api/faces", { ids: [...selected], ...body });
-      await done();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
   const patch = async (body: Record<string, unknown>) => {
     try {
       setPerson(await api<PersonSummary>("PATCH", `/api/people/${id}`, body));
@@ -230,43 +216,19 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       }
       const { keep } = await mergePair(person, other);
       if (keep.id !== id) navigate(`/people/${keep.id}`, true);
-      else await done();
+      else setListed((v) => v + 1);
       setVersion((v) => v + 1);
     } catch (e) {
       setError(errorMessage(e));
     }
   };
 
-  const open = (f: PersonFace) => setViewing(f);
-
-  // The next page is asked for as the end of the list comes within a few rows of the screen, as the timeline does.
-  // After a failure it waits for the button instead, so a broken connection is not asked over and over.
-  const more = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = more.current;
-    if (!el || !next || error) return;
-    const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && void load(next), {
-      root: el.closest(".scroll"),
-      rootMargin: "0px 0px 800px 0px",
-    });
-    seen.observe(el);
-    return () => seen.disconnect();
-  }, [next, error, faces.length]);
-
   return (
-    <div class="screen">
-      <header class="bar">
-        <a class="btn small" href="/people" onClick={go("/people")}>
-          People
-        </a>
-        <h1>{person ? personLabel(person) : "Person"}</h1>
-        {person && (
-          <a class="btn small" href={`/?people=${id}`} onClick={go(`/?people=${id}`)}>
-            Photos
-          </a>
-        )}
-      </header>
-      <div class="scroll pad stack">
+    <>
+      <Browser
+        user={user} base={`/people/${id}`} facesDefault person={id} personName={person?.name} title={person ? personLabel(person) : "Person"}
+        version={listed} onChanged={() => setVersion((v) => v + 1)}
+      >
         {error && <p class="error">{error}</p>}
         {person && (
           <p class="muted">
@@ -275,7 +237,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             {person.name === null && ". Not named yet."}
           </p>
         )}
-        {edit && person && renaming === null && !selecting && (
+        {edit && person && renaming === null && (
           <div class="row wrap">
             <button class="btn small" onClick={() => setRenaming(person.name ?? "")}>
               {person.name === null ? "Name" : "Rename"}
@@ -283,11 +245,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             <button class="btn small" onClick={() => void patch({ hidden: !person.hidden })}>
               {person.hidden ? "Show" : "Hide"}
             </button>
-            <button class="btn small" onClick={() => setPicking("merge")}>
+            <button class="btn small" onClick={() => setMerging(true)}>
               Merge into...
-            </button>
-            <button class="btn small" disabled={faces.length === 0} onClick={() => setSelecting(true)}>
-              Select faces
             </button>
           </div>
         )}
@@ -308,39 +267,16 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             </button>
           </form>
         )}
-        {selecting && (
-          <div class="row wrap sticky">
-            <span class="muted grow">{selected.size} selected</span>
-            <button class="btn small clip" disabled={!selected.size} onClick={() => void act({ personId: id })}>
-              {person?.name ? `This is ${person.name}` : "Confirm"}
-            </button>
-            <button class="btn small" disabled={!selected.size} onClick={() => setPicking("move")}>
-              Move to...
-            </button>
-            <button class="btn small danger" disabled={!selected.size} onClick={() => void act({ reject: true })}>
-              Not this person
-            </button>
-            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()))}>
-              Cancel
-            </button>
-          </div>
-        )}
-        {picking && (
+        {merging && (
           <section class="card stack">
-            <h2>{picking === "move" ? `Move ${selected.size} to` : "Merge into"}</h2>
-            <PersonList
-              people={people}
-              similar={similar}
-              exclude={[id]}
-              onPick={(p) => (picking === "move" ? void act({ personId: p.id }) : void merge(p))}
-              onNew={picking === "move" ? (name) => void act({ newPerson: name }) : undefined}
-            />
-            <button class="btn" onClick={() => setPicking(null)}>
+            <h2>Merge into</h2>
+            <PersonList people={people} similar={similar} exclude={[id]} onPick={(p) => void merge(p)} />
+            <button class="btn" onClick={() => setMerging(false)}>
               Cancel
             </button>
           </section>
         )}
-        {edit && person && similar.length > 0 && !selecting && !picking && (
+        {edit && person && similar.length > 0 && !merging && (
           <section class="stack">
             <h2>Possibly the same person</h2>
             {similar.slice(0, 3).map((s) => (
@@ -362,30 +298,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             ))}
           </section>
         )}
-        <div class="faces-grid">
-          {faces.map((f) => (
-            <button
-              key={f.id}
-              class={`facetile${selected.has(f.id) ? " on" : ""}`}
-              onClick={() => (selecting ? toggle(f.id) : open(f))}
-              aria-pressed={selecting ? selected.has(f.id) : undefined}
-              aria-label={selecting ? "Select this face" : "Open this photo"}
-            >
-              <img src={faceUrl(f.id)} alt="" loading="lazy" draggable={false} />
-              {f.assignedBy === "user" && <span class="badge">&#10003;</span>}
-            </button>
-          ))}
-        </div>
-        {loading && <p class="muted">Loading...</p>}
-        {!loading && faces.length === 0 && !error && <p class="muted">No faces.</p>}
-        {next && !loading && error && (
-          <button class="btn" onClick={() => void load(next)}>
-            More faces
-          </button>
-        )}
-        <div ref={more} />
-      </div>
+      </Browser>
       {viewing && <PhotoViewer user={user} face={viewing} onClose={() => setViewing(null)} />}
-    </div>
+    </>
   );
 }

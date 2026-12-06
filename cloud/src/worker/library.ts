@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -12,9 +12,9 @@ import { BUILD_ID, checkBuild } from "./build";
 import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
-import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
+import { CAPTION_SCHEMA, Captions, ftsQuery, TEXT_COLUMNS } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
-import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
+import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
 import { thumbVersion, Work, WORK_INDEXES } from "./work";
 
@@ -70,7 +70,6 @@ const LIVE = 45_000;
 // this often: a wake packet can be lost, and a suspended machine leaves its socket open.
 const WAKE_RECHECK = 60_000;
 const PEOPLE_UNNAMED = 300;
-const FACES_PAGE = 100;
 const invalidArg = (name: string): never => {
   throw invalid(`${name}: wrong type`);
 };
@@ -107,6 +106,12 @@ const FOLDER_RANGE = "path_lower >= ? AND path_lower < ?";
 const folderRange = (p: string) => [p + "/", p + "0"];
 
 const SORT_AT = "COALESCE(taken_at, server_modified)";
+
+// The filter every list of photos, faces and people takes (see photoFilter). Each is as it came in the request.
+export interface PhotoFilter {
+  prefix?: string | null; from?: string | null; to?: string | null; people?: number[]; mode?: string | null;
+  q?: string | null; in?: string | null; sort?: string | null; person?: number | null;
+}
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
 type Stage = "sync" | "trash" | "thumb" | "meta";
@@ -1260,12 +1265,15 @@ export class Library extends DurableObject<Env> {
   }
 
   // ---- people ----
-  listPeople(includeHidden: boolean): PeopleResponse {
-    return this.faces.people(includeHidden, PEOPLE_UNNAMED);
+  // With a filter, only the people with a face on the photos it keeps, counted on those photos.
+  listPeople(includeHidden: boolean, filter: PhotoFilter | null): PeopleResponse {
+    const f = filter && this.photoFilter(filter);
+    if (filter && !f) return { people: [], truncated: false };
+    return this.faces.people(includeHidden, PEOPLE_UNNAMED, f?.photos ?? null);
   }
 
-  personFaces(id: number, cursor: string | null): PersonFacesResponse | null {
-    return this.faces.personFaces(id, cursor, FACES_PAGE);
+  person(id: number): PersonSummary | null {
+    return this.faces.person(id);
   }
 
   patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
@@ -1421,29 +1429,29 @@ export class Library extends DurableObject<Env> {
     return changed;
   }
 
-  // The plain timeline: newest first by (taken_at, else server_modified), then id, in keyset pages; with `sort` "added",
-  // by server_modified (when it came to Dropbox) instead, or by one source of the date (see DATE_SOURCES), listing only
-  // the photos that have it. `from` (inclusive) and `to` (exclusive) bound what the sort is on; each is a date or a UTC
-  // time as ISO 8601.
+  // What every list of photos keeps: the conditions on `photos` (written for a query that may also join `faces`) with
+  // their arguments, and the sort key, from one filter. Null when the text asked for has no word to look for, so
+  // nothing can match. `from` (inclusive) and `to` (exclusive) bound what the sort is on; each is a date or a UTC time
+  // as ISO 8601. `sort` is "taken" (the default: taken_at, else server_modified), "added" (server_modified, when it
+  // came to Dropbox) or one source of the date (see DATE_SOURCES), listing only the photos that have it.
   // `people` (person ids) keeps the photos with every one of them in it (`mode` "all") or any (`mode` "any").
-  // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix).
-  listPhotos(opts: {
-    prefix: string | null; from?: string | null; to?: string | null; cursor: string | null; limit: number; people?: number[]; mode?: string | null;
-    q?: string | null; sort?: string | null;
-  }): PhotosResponse {
+  // `person` keeps the photos with that person in them, whatever `people` and `mode` say.
+  // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix);
+  // `in` limits that to one of them.
+  private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string } | null {
     const sort = opts.sort || "taken";
     // The column comes from a fixed table, never from the request.
     const source = sort !== "modified" && Object.hasOwn(DATE_COLUMN, sort) ? DATE_COLUMN[sort] : null;
     if (sort !== "taken" && sort !== "added" && !source) throw new Error("invalid sort");
     const key = sort === "taken" ? SORT_AT : (source ?? "server_modified");
-    const where = ["deleted_at IS NULL"];
+    const where = ["photos.deleted_at IS NULL"];
     if (source) where.push(`${source} IS NOT NULL`);
     const args: SqlStorageValue[] = [];
+    if (opts.in && !(TEXT_COLUMNS as readonly string[]).includes(opts.in)) throw new Error("invalid in");
     if (opts.q) {
-      // Words, all of which must appear in the caption, tags or path, the last as a prefix. Newest first, as ever.
-      const match = ftsQuery(opts.q);
-      if (match === null) return { photos: [], nextCursor: null };
-      where.push("id IN (SELECT rowid FROM photo_text WHERE photo_text MATCH ?)");
+      const match = ftsQuery(opts.q, opts.in || undefined);
+      if (match === null) return null;
+      where.push("photos.id IN (SELECT rowid FROM photo_text WHERE photo_text MATCH ?)");
       args.push(match);
     }
     if (opts.people?.length) {
@@ -1454,6 +1462,11 @@ export class Library extends DurableObject<Env> {
       const c = FaceStore.searchCondition(people, mode);
       where.push(c.sql);
       args.push(...c.args);
+    }
+    if (opts.person !== undefined && opts.person !== null) {
+      if (!Number.isInteger(opts.person) || opts.person < 1) throw new Error("invalid person");
+      where.push("photos.id IN (SELECT photo_id FROM faces WHERE gone = 0 AND person_id = ?)");
+      args.push(opts.person);
     }
     for (const [name, op, value] of [["from", ">=", opts.from], ["to", "<", opts.to]] as const) {
       if (!value) continue;
@@ -1466,19 +1479,70 @@ export class Library extends DurableObject<Env> {
       where.push(`(path_lower = ? OR (${FOLDER_RANGE}))`);
       args.push(p, ...folderRange(p));
     }
+    return { photos: { where: where.join(" AND "), args }, key };
+  }
+
+  // The plain timeline: newest first by the sort key, then id, in keyset pages.
+  listPhotos(opts: PhotoFilter & { cursor: string | null; limit: number }): PhotosResponse {
+    const f = this.photoFilter(opts);
+    if (!f) return { photos: [], nextCursor: null };
+    const { key } = f;
+    let where = f.photos.where;
+    const args = [...f.photos.args];
     if (opts.cursor) {
       const m = /^(.+)~(\d+)$/.exec(opts.cursor);
       if (!m) throw new Error("invalid cursor");
-      where.push(`(${key} < ? OR (${key} = ? AND id < ?))`);
+      where += ` AND (${key} < ? OR (${key} = ? AND photos.id < ?))`;
       args.push(m[1], m[1], Number(m[2]));
     }
     const rows = this.rows(
-      `SELECT *, ${key} AS sort_at FROM photos WHERE ${where.join(" AND ")} ORDER BY ${key} DESC, id DESC LIMIT ?`,
+      `SELECT photos.*, ${key} AS sort_at FROM photos WHERE ${where} ORDER BY ${key} DESC, photos.id DESC LIMIT ?`,
       ...args, opts.limit + 1,
     );
     const photos = rows.slice(0, opts.limit).map(toPhoto);
     const last = photos[photos.length - 1];
     return { photos, nextCursor: rows.length > opts.limit && last ? `${last.sortAt}~${last.id}` : null };
+  }
+
+  // The faces on the photos the filter keeps, in the photos' order (as listPhotos gives it), then by face id: only
+  // `person`'s faces when given, else only those of `people` (any of them), else every face. The cursor is
+  // "<sort key>~<photo>~<face>". Each photo of the page comes once.
+  listFaces(opts: PhotoFilter & { cursor: string | null; limit: number }): FacesResponse {
+    const f = this.photoFilter(opts);
+    if (!f) return { faces: [], photos: [], nextCursor: null };
+    const { key } = f;
+    let where = `${f.photos.where} AND f.gone = 0`;
+    const args = [...f.photos.args];
+    if (opts.person !== undefined && opts.person !== null) {
+      where += " AND f.person_id = ?";
+      args.push(opts.person);
+    } else if (opts.people?.length) {
+      where += " AND f.person_id IN (SELECT value FROM json_each(?))";
+      args.push(JSON.stringify(opts.people));
+    }
+    if (opts.cursor) {
+      const m = /^(.+)~(\d+)~(\d+)$/.exec(opts.cursor);
+      if (!m) throw new Error("invalid cursor");
+      where += ` AND (${key} < ? OR (${key} = ? AND (photos.id < ? OR (photos.id = ? AND f.id > ?))))`;
+      args.push(m[1], m[1], Number(m[2]), Number(m[2]), Number(m[3]));
+    }
+    const rows = this.rows(
+      `SELECT photos.*, ${key} AS sort_at, f.id AS face_id, f.person_id AS face_person, f.assigned_by AS face_by, f.assign_score AS face_score
+       FROM photos CROSS JOIN faces f ON f.photo_id = photos.id WHERE ${where} ORDER BY ${key} DESC, photos.id DESC, f.id LIMIT ?`,
+      ...args, opts.limit + 1,
+    );
+    const page = rows.slice(0, opts.limit);
+    const last = page[page.length - 1];
+    const photos = new Map<number, PhotoRow>();
+    for (const r of page) if (!photos.has(r.id as number)) photos.set(r.id as number, toPhoto(r));
+    return {
+      faces: page.map((r): PersonFace => ({
+        id: r.face_id as number, photoId: r.id as number, personId: (r.face_person as number | null) ?? null,
+        assignedBy: (r.face_by as PersonFace["assignedBy"]) ?? null, score: (r.face_score as number | null) ?? null,
+      })),
+      photos: [...photos.values()],
+      nextCursor: rows.length > opts.limit && last ? `${last.sort_at}~${last.id}~${last.face_id}` : null,
+    };
   }
 
   // One photo with everything known about it.

@@ -221,17 +221,25 @@ export interface PeopleResponse {
   truncated: boolean;
 }
 
+// One face in a list of faces (GET /api/faces).
 export interface PersonFace {
   id: number;
   photoId: number;
+  // Whose it is; null while nobody's.
+  personId: number | null;
   assignedBy: "auto" | "user" | null;
   // Similarity at which the runner assigned it; null for a user's choice.
   score: number | null;
 }
 
-export interface PersonFacesResponse {
-  person: PersonSummary;
+// GET /api/faces: the faces on the photos a filter keeps, in the photos' order (newest first), then by face id.
+// It takes every filter /api/photos takes. With `person` only that person's faces are listed, else with `people`
+// only theirs, else every face.
+export interface FacesResponse {
   faces: PersonFace[];
+  // The photos this page's faces are on, each once, in order. A photo's faces may straddle two pages, and then
+  // both pages carry it.
+  photos: PhotoRow[];
   nextCursor: string | null;
 }
 

@@ -1,8 +1,14 @@
-import type { PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, PhotoFace } from "../shared/types";
+import type { PeopleResponse, PersonSummary, PhotoFace } from "../shared/types";
 import { oneLine } from "./http";
 import { int, invalid, list, num, obj, str } from "./rpc";
 
 type Row = Record<string, SqlStorageValue>;
+
+// A condition on `photos` (named as `photos`) and its arguments.
+export interface PhotoCondition {
+  where: string;
+  args: SqlStorageValue[];
+}
 
 // What the face store needs of the Library: SQL, its key/value state and a transaction.
 export interface Db {
@@ -460,40 +466,29 @@ export class FaceStore {
     return { id: r.id as number, name: (r.name as string | null) ?? null, hidden: r.hidden === 1, faces: r.n as number, coverFaceId: (r.cover_face_id as number | null) ?? null };
   }
 
-  private static COUNT = `(SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id AND f.gone = 0 AND ${LIVE_PHOTO})`;
+  // The faces of person `p` that count: not gone, on a photo not removed from Dropbox and, when `photos` is given,
+  // one the filter keeps.
+  private static count(photos: PhotoCondition | null): string {
+    return photos
+      ? `(SELECT COUNT(*) FROM faces f JOIN photos ON photos.id = f.photo_id WHERE f.person_id = p.id AND f.gone = 0 AND ${photos.where})`
+      : `(SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id AND f.gone = 0 AND ${LIVE_PHOTO})`;
+  }
 
-  // Named people (all), then unnamed ones by size (at most `limit`). Hidden people only when asked for.
-  people(includeHidden: boolean, limit: number): PeopleResponse {
+  // Named people (all), then unnamed ones by size (at most `limit`). Hidden people only when asked for. With `photos`
+  // (a condition on `photos`) only people with a face on those photos are listed, each counted on them.
+  people(includeHidden: boolean, limit: number, photos: PhotoCondition | null): PeopleResponse {
     const hidden = includeHidden ? "" : " AND p.hidden = 0";
-    const select = `SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.COUNT} AS n FROM people p`;
-    const named = this.db.rows(`${select} WHERE p.name IS NOT NULL${hidden} ORDER BY p.name COLLATE NOCASE, p.id`);
-    const unnamed = this.db.rows(`${select} WHERE p.name IS NULL${hidden} ORDER BY n DESC, p.id LIMIT ?`, limit + 1);
+    const args = photos?.args ?? [];
+    const has = photos ? " AND n > 0" : "";
+    const select = `SELECT * FROM (SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.count(photos)} AS n FROM people p WHERE`;
+    const named = this.db.rows(`${select} p.name IS NOT NULL${hidden}) WHERE 1${has} ORDER BY name COLLATE NOCASE, id`, ...args);
+    const unnamed = this.db.rows(`${select} p.name IS NULL${hidden}) WHERE 1${has} ORDER BY n DESC, id LIMIT ?`, ...args, limit + 1);
     return { people: [...named, ...unnamed.slice(0, limit)].map((r) => this.summary(r)), truncated: unnamed.length > limit };
   }
 
   person(id: number): PersonSummary | null {
-    const r = this.db.rows(`SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.COUNT} AS n FROM people p WHERE p.id = ?`, id)[0];
+    const r = this.db.rows(`SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.count(null)} AS n FROM people p WHERE p.id = ?`, id)[0];
     return r ? this.summary(r) : null;
-  }
-
-  // One page of a person's faces, in (photo, face) order; the cursor is "<photo>.<face>".
-  personFaces(id: number, cursor: string | null, limit: number): PersonFacesResponse | null {
-    const person = this.person(id);
-    if (!person) return null;
-    const m = cursor === null ? ["0", "0"] : /^(\d+)\.(\d+)$/.exec(cursor)?.slice(1);
-    if (!m) throw new Error("invalid cursor");
-    const rows = this.db.rows(
-      `SELECT f.id, f.photo_id, f.assigned_by, f.assign_score FROM faces f
-       WHERE f.person_id = ? AND f.gone = 0 AND (f.photo_id, f.id) > (?, ?) AND ${LIVE_PHOTO} ORDER BY f.photo_id, f.id LIMIT ?`,
-      id, Number(m[0]), Number(m[1]), limit + 1,
-    );
-    const page = rows.slice(0, limit);
-    const last = page[page.length - 1];
-    return {
-      person,
-      faces: page.map((r): PersonFace => ({ id: r.id as number, photoId: r.photo_id as number, assignedBy: (r.assigned_by as PersonFace["assignedBy"]) ?? null, score: (r.assign_score as number | null) ?? null })),
-      nextCursor: rows.length > limit && last ? `${last.photo_id}.${last.id}` : null,
-    };
   }
 
   photoFaces(photoId: number): PhotoFace[] {
@@ -666,10 +661,10 @@ export class FaceStore {
     };
   }
 
-  // The photos with every one of `people` (or any of them) in them, as a condition on `photos`' own `id`.
+  // The photos with every one of `people` (or any of them) in them, as a condition on `photos.id`.
   static searchCondition(people: number[], mode: "all" | "any"): { sql: string; args: string[] } {
     const list = JSON.stringify(people);
     const having = mode === "all" ? ` GROUP BY photo_id HAVING COUNT(DISTINCT person_id) = ${people.length}` : "";
-    return { sql: `id IN (SELECT photo_id FROM faces WHERE gone = 0 AND person_id ${IN_LIST}${having})`, args: [list] };
+    return { sql: `photos.id IN (SELECT photo_id FROM faces WHERE gone = 0 AND person_id ${IN_LIST}${having})`, args: [list] };
   }
 }

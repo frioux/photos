@@ -136,14 +136,21 @@ export function parseCaption(message: Anthropic.Messages.Message): Parsed {
 const MAX_QUERY = 200;
 const MAX_WORDS = 12;
 
+// The columns of `photo_text` a search may be limited to. Names come from here, never from a request.
+export const TEXT_COLUMNS = ["caption", "tags", "path"] as const;
+
 // What a person typed, as a full-text query that cannot be anything else: each word is one quoted phrase (a quote
 // inside it is doubled, so no operator, column filter or NEAR is ever read), all of them ANDed, and the last may be
-// a prefix ("beac" finds "beach"). Null when there is no word to look for.
-export function ftsQuery(q: string): string | null {
+// a prefix ("beac" finds "beach"). With `column` the words are looked for in that column only. Null when there is
+// no word to look for.
+export function ftsQuery(q: string, column?: string): string | null {
   if (q.length > MAX_QUERY) throw new Error(`invalid q: at most ${MAX_QUERY} characters`);
   const words = q.replace(/[\u0000-\u001f]/g, " ").split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).slice(0, MAX_WORDS);
   if (!words.length) return null;
-  return words.map((w, i) => `"${w.slice(0, 64).replaceAll('"', '""')}"${i === words.length - 1 ? "*" : ""}`).join(" ");
+  const all = words.map((w, i) => `"${w.slice(0, 64).replaceAll('"', '""')}"${i === words.length - 1 ? "*" : ""}`).join(" ");
+  if (column === undefined) return all;
+  if (!(TEXT_COLUMNS as readonly string[]).includes(column)) throw new Error("invalid in");
+  return `${column} : (${all})`;
 }
 
 export class Captions {

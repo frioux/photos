@@ -120,8 +120,8 @@ Model work is done by a home runner that dials out: see `RUNNER.md` for the whol
 `/runner/ws` WebSocket, thumbnail and crop uploads). The Library keeps the queue in the `photos` columns (`render_*`,
 `face_*`: state, tries, a not-before time that is a lease or a retry wait, error), `people`, `faces` (with the 512 float32
 embedding), `face_rejections`. A Library made before faces existed gets the columns, tables and indexes when it starts;
-test/upgrade.test.ts runs that path. `GET /api/people`, `PATCH /api/people/{id}`, `POST /api/people/{id}/merge`,
-`GET /api/people/{id}/faces`, `PATCH /api/faces[/{id}]` (editor or owner), `GET /face/<id>` (crops), `GET /api/photos?people=1,2&mode=all|any`.
+test/upgrade.test.ts runs that path. `GET /api/people` (with any of `prefix`, `from`, `to`, `people`, `q`, `person`: only the people on those photos, counted there), `GET /api/people/{id}`, `PATCH /api/people/{id}`, `POST /api/people/{id}/merge`,
+`GET /api/faces` (the faces on the photos a filter keeps, in the photos' order, paged by cursor; `person` or `people` narrow it to their faces), `PATCH /api/faces[/{id}]` (editor or owner), `GET /face/<id>` (crops), `GET /api/photos?people=1,2&mode=all|any`. Photos, faces and people share one filter: `prefix`, `from`, `to`, `sort`, `people`, `mode`, `person` (one person who must be on the photo), `q` and `in=caption|tags|path` (which text `q` is looked for in).
 Merging (code in `src/worker/merging.ts`; the runner's side is in `RUNNER.md`, "Similar people and merging"). The runner
 computes how alike people are and the Worker stores and serves it: `person_similarity` (pairs of people, a score and
 representative faces, replaced a generation at a time), `person_different` ("these are different people", by a user,

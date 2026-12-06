@@ -1,49 +1,95 @@
 import { describe, expect, it } from "vitest";
-import { apiQuery, nextDay, noFilters, parseSearch, shortcut, span, timelineUrl } from "../src/client/filters";
+import { apiQuery, browseUrl, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span } from "../src/client/filters";
 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
-    const { filters, photo } = parseSearch("?q=beach&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12");
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", sort: "taken" });
+    const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12", PHOTOS);
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken" });
+    expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
   it("drops dates that are not real days, so they never reach the API", () => {
-    expect(parseSearch("?to=2019-13-01").filters.to).toBe("");
-    expect(parseSearch("?from=2019-02-31").filters.from).toBe("");
-    expect(parseSearch("?from=2019-1-1").filters.from).toBe("");
-    expect(parseSearch("?to=2019-13-01").filters).toEqual(noFilters);
-    expect(() => apiQuery(parseSearch("?to=2019-13-01").filters)).not.toThrow();
+    expect(parseSearch("?to=2019-13-01", PHOTOS).filters.to).toBe("");
+    expect(parseSearch("?from=2019-02-31", PHOTOS).filters.from).toBe("");
+    expect(parseSearch("?from=2019-1-1", PHOTOS).filters.from).toBe("");
+    expect(parseSearch("?to=2019-13-01", PHOTOS).filters).toEqual(noFilters);
+    expect(() => apiQuery(parseSearch("?to=2019-13-01", PHOTOS).filters)).not.toThrow();
   });
   it("dedupes people, keeps ten, and ignores a malformed list", () => {
-    expect(parseSearch("?people=3,3,5").filters.people).toEqual([3, 5]);
-    expect(parseSearch("?people=1,2,3,4,5,6,7,8,9,10,11").filters.people).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    expect(parseSearch("?people=3,,5").filters.people).toEqual([]);
+    expect(parseSearch("?people=3,3,5", PHOTOS).filters.people).toEqual([3, 5]);
+    expect(parseSearch("?people=1,2,3,4,5,6,7,8,9,10,11", PHOTOS).filters.people).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(parseSearch("?people=3,,5", PHOTOS).filters.people).toEqual([]);
   });
   it("ignores a bad photo id and an unknown mode", () => {
-    expect(parseSearch("?photo=-4").photo).toBeNull();
-    expect(parseSearch("?photo=abc").photo).toBeNull();
-    expect(parseSearch("?mode=all").filters.mode).toBe("all");
+    expect(parseSearch("?photo=-4", PHOTOS).photo).toBeNull();
+    expect(parseSearch("?photo=abc", PHOTOS).photo).toBeNull();
+    expect(parseSearch("?mode=all", PHOTOS).filters.mode).toBe("all");
   });
 });
 
-describe("timelineUrl", () => {
+describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
-    expect(timelineUrl(noFilters)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", sort: "exif_original" };
-    const { filters, photo } = parseSearch(timelineUrl(f, 12).slice(1));
+    expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
+    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original" };
+    const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
   });
   it("keeps the sort in the URL unless it is the default, and ignores one it does not know", () => {
-    expect(timelineUrl({ ...noFilters, sort: "gps" })).toBe("/?sort=gps");
-    expect(parseSearch("?sort=gps").filters.sort).toBe("gps");
-    expect(parseSearch("?sort=nonsense").filters.sort).toBe("taken");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, sort: "gps" }, false)).toBe("/?sort=gps");
+    expect(parseSearch("?sort=gps", PHOTOS).filters.sort).toBe("gps");
+    expect(parseSearch("?sort=nonsense", PHOTOS).filters.sort).toBe("taken");
     expect(apiQuery({ ...noFilters, sort: "filename" })).toContain("sort=filename");
     expect(apiQuery(noFilters)).not.toContain("sort");
   });
   it("keeps mode=any only with two or more people", () => {
-    expect(timelineUrl({ ...noFilters, people: [3], mode: "any" })).toBe("/?people=3");
-    expect(timelineUrl({ ...noFilters, people: [3, 5], mode: "any" })).toBe("/?people=3%2C5&mode=any");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, people: [3], mode: "any" }, false)).toBe("/?people=3");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, people: [3, 5], mode: "any" }, false)).toBe("/?people=3%2C5&mode=any");
+  });
+});
+
+describe("the field a search looks in", () => {
+  it("is all text unless the URL names a field, and is written only with a search", () => {
+    expect(parseSearch("?q=x", PHOTOS).filters.in).toBe("");
+    expect(parseSearch("?q=x&in=path", PHOTOS).filters.in).toBe("path");
+    expect(parseSearch("?q=x&in=bogus", PHOTOS).filters.in).toBe("");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, q: "x", in: "tags" }, false)).toBe("/?q=x&in=tags");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, q: "x" }, false)).toBe("/?q=x");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, q: "  ", in: "tags" }, false)).toBe("/");
+    expect(browseUrl("/", PHOTOS, { ...noFilters, in: "tags" }, false)).toBe("/");
+  });
+  it("is the name on the People screen, where all text has to be said", () => {
+    expect(parseSearch("?q=x", PEOPLE).filters.in).toBe("name");
+    expect(parseSearch("?q=x&in=all", PEOPLE).filters.in).toBe("");
+    expect(browseUrl("/people", PEOPLE, { ...noFilters, q: "x", in: "name" }, false)).toBe("/people?q=x");
+    expect(browseUrl("/people", PEOPLE, { ...noFilters, q: "x", in: "" }, false)).toBe("/people?q=x&in=all");
+    expect(parseSearch(browseUrl("/people", PEOPLE, { ...noFilters, q: "x" }, false).split("?")[1], PEOPLE).filters.in).toBe("");
+  });
+  it("is sent to the API as in, never as a name", () => {
+    expect(new URLSearchParams(apiQuery({ ...noFilters, q: "x", in: "caption" })).get("in")).toBe("caption");
+    expect(new URLSearchParams(apiQuery({ ...noFilters, q: "x" })).has("in")).toBe(false);
+    expect(new URLSearchParams(apiQuery({ ...noFilters, q: "x", in: "name" })).has("in")).toBe(false);
+    expect(new URLSearchParams(apiQuery({ ...noFilters, q: "x", in: "name" })).has("q")).toBe(false);
+    expect(new URLSearchParams(apiQuery({ ...noFilters, in: "tags" })).has("in")).toBe(false);
+  });
+});
+
+describe("faces and photos", () => {
+  it("takes the screen's default and writes the choice only when it differs", () => {
+    expect(parseSearch("", PHOTOS).faces).toBe(false);
+    expect(parseSearch("", PERSON).faces).toBe(true);
+    expect(parseSearch("?faces=1", PHOTOS).faces).toBe(true);
+    expect(parseSearch("?faces=0", PERSON).faces).toBe(false);
+    expect(parseSearch("?faces=2", PERSON).faces).toBe(true);
+    expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
+    expect(browseUrl("/", PHOTOS, noFilters, true)).toBe("/?faces=1");
+    expect(browseUrl("/people/7", PERSON, noFilters, true)).toBe("/people/7");
+    expect(browseUrl("/people/7", PERSON, noFilters, false)).toBe("/people/7?faces=0");
+  });
+  it("builds the URL on the screen's base path, with the open photo", () => {
+    expect(browseUrl("/people/7", PERSON, { ...noFilters, people: [3] }, true, 12)).toBe("/people/7?people=3&photo=12");
+    const { filters, faces, photo } = parseSearch(browseUrl("/people/7", PERSON, { ...noFilters, q: "x" }, false, 5).split("?")[1], PERSON);
+    expect([filters.q, faces, photo]).toEqual(["x", false, 5]);
   });
 });
 
@@ -69,6 +115,15 @@ describe("apiQuery", () => {
     expect(new URLSearchParams(apiQuery({ ...noFilters, people: [3], mode: "any" })).has("mode")).toBe(false);
     expect(new URLSearchParams(apiQuery({ ...noFilters, people: [3, 5], mode: "any" })).get("mode")).toBe("any");
     expect(new URLSearchParams(apiQuery({ ...noFilters, q: "  a b " })).get("q")).toBe("a b");
+  });
+});
+
+describe("a pinned person", () => {
+  it("is sent as person, beside the other filters", () => {
+    const q = new URLSearchParams(apiQuery({ ...noFilters, people: [3], q: "x" }, 7));
+    expect(q.get("person")).toBe("7");
+    expect(q.get("people")).toBe("3");
+    expect(new URLSearchParams(apiQuery(noFilters)).has("person")).toBe(false);
   });
 });
 

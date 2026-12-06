@@ -1,5 +1,6 @@
 import { useEffect } from "preact/hooks";
 import { Account } from "./Account";
+import { Browser } from "./Browser";
 import { Login, Register } from "./AuthScreens";
 import { MergeReview } from "./MergeReview";
 import { PeopleScreen, PersonScreen } from "./PeopleScreen";
@@ -7,7 +8,6 @@ import { loadSession, needsBootstrap, session } from "./session";
 import { navigate, useLocation } from "./router";
 import { StatusScreen } from "./StatusScreen";
 import { useStore } from "./store";
-import { Timeline } from "./Timeline";
 
 export function App() {
   const { user, ready, error } = useStore(session);
@@ -46,5 +46,5 @@ export function App() {
   const person = /^\/people\/(\d+)$/.exec(path);
   if (person) return <PersonScreen key={person[1]} user={user} id={Number(person[1])} />;
   if (path === "/status") return <StatusScreen user={user} />;
-  return <Timeline user={user} />;
+  return <Browser user={user} base="/" facesDefault={false} title="Photos" />;
 }

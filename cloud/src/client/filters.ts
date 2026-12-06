@@ -1,5 +1,5 @@
-// The timeline's filters live in the URL (`/?q=beach&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a search can be
-// bookmarked and the back button closes the lightbox. Dates are inclusive days here; the API's `to` is exclusive.
+// A browser's filters live in the URL (`/?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a
+// search can be bookmarked and the back button closes the lightbox. Dates are inclusive days here; the API's `to` is exclusive.
 export interface Filters {
   from: string;
   to: string;
@@ -9,6 +9,9 @@ export interface Filters {
   mode: "all" | "any";
   // Words to find in a photo's caption, tags, folders and file name (the last may be a prefix).
   q: string;
+  // Which text `q` is looked for in: "" is all of it. "name" is for the People screen alone: it filters the people
+  // already loaded by name and is never sent to the API.
+  in: "" | "caption" | "tags" | "path" | "name";
   // Newest first by the best date ("taken"), by the date added to Dropbox, or by one source of the date (see SORTS).
   sort: string;
 }
@@ -25,6 +28,17 @@ export const SORTS: [string, string][] = [
   ...["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified"].map((k): [string, string] => [k, DATE_LABELS[k]]),
 ];
 
+// What a screen shows when its URL says nothing: faces or photos, and which text a search covers.
+export interface Defaults {
+  faces: boolean;
+  in: Filters["in"];
+}
+export const PHOTOS: Defaults = { faces: false, in: "" };
+export const PERSON: Defaults = { faces: true, in: "" };
+export const PEOPLE: Defaults = { faces: false, in: "name" };
+
+const FIELDS = ["caption", "tags", "path", "name"] as const;
+
 const DAY = /^\d{4}-\d\d-\d\d$/;
 // A real calendar day: 2019-13-01 and 2019-02-31 are not.
 const realDay = (s: string) => {
@@ -32,34 +46,43 @@ const realDay = (s: string) => {
   return DAY.test(s) && !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 };
 
-export function parseSearch(search: string): { filters: Filters; photo: number | null } {
+export function parseSearch(search: string, d: Defaults): { filters: Filters; faces: boolean; photo: number | null } {
   const q = new URLSearchParams(search);
   const day = (k: string) => (realDay(q.get(k) ?? "") ? q.get(k)! : "");
   const photo = Number(q.get("photo"));
+  const field = q.get("in");
   return {
     filters: {
       from: day("from"), to: day("to"), prefix: q.get("prefix") ?? "",
       people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
+      in: field === "all" ? "" : FIELDS.find((k) => k === field) ?? d.in,
       sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
     },
+    faces: q.get("faces") === "1" ? true : q.get("faces") === "0" ? false : d.faces,
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
   };
 }
 
-export function timelineUrl(f: Filters, photo: number | null = null): string {
+// The URL of a screen at `base`. `faces` and `in` are written only when they differ from the screen's defaults, and
+// `in` only with a search to apply it to ("all" for the empty one, which is a choice where the default is a field).
+export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean, photo: number | null = null): string {
   const q = new URLSearchParams();
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", f.to);
   if (f.prefix) q.set("prefix", f.prefix);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
-  if (f.q.trim()) q.set("q", f.q.trim());
+  if (f.q.trim()) {
+    q.set("q", f.q.trim());
+    if (f.in !== d.in) q.set("in", f.in || "all");
+  }
   if (f.sort !== "taken") q.set("sort", f.sort);
+  if (faces !== d.faces) q.set("faces", faces ? "1" : "0");
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
-  return s ? `/?${s}` : "/";
+  return s ? `${base}?${s}` : base;
 }
 
 // The day after `day` (YYYY-MM-DD), in UTC.
@@ -70,17 +93,28 @@ export function nextDay(day: string): string {
   return d.toISOString().slice(0, 10);
 }
 
-// The query string for /api/photos (without the cursor).
-export function apiQuery(f: Filters): string {
-  const q = new URLSearchParams({ limit: "200" });
+// The filter as query parameters, for /api/photos, /api/faces and /api/people. `person` pins one person. A name
+// search is not the API's to do, so `q` is left out then.
+export function filterQuery(f: Filters, person?: number): string {
+  const q = new URLSearchParams();
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", nextDay(f.to));
   if (f.prefix) q.set("prefix", f.prefix);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1) q.set("mode", f.mode);
-  if (f.q.trim()) q.set("q", f.q.trim());
+  if (f.q.trim() && f.in !== "name") {
+    q.set("q", f.q.trim());
+    if (f.in) q.set("in", f.in);
+  }
+  if (person !== undefined) q.set("person", String(person));
   if (f.sort !== "taken") q.set("sort", f.sort);
   return q.toString();
+}
+
+// The query string for /api/photos and /api/faces (without the cursor).
+export function apiQuery(f: Filters, person?: number): string {
+  const rest = filterQuery(f, person);
+  return rest ? `limit=200&${rest}` : "limit=200";
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -105,4 +139,4 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 
 // The filter panel's: the search box is its own control and is not one of them.
 export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length);
-export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", sort: "taken" };
+export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", in: "", sort: "taken" };

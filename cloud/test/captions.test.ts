@@ -6,6 +6,7 @@ import {
 } from "../src/worker/captions";
 import type { Env } from "../src/worker/http";
 import { Library } from "../src/worker/library";
+import { ftsQuery } from "../src/worker/captions";
 import { waitAfter } from "../src/worker/work";
 import { fakeAnthropic, result, sentImage, USAGE } from "./anthropic-fake";
 import type { BatchRequest } from "./anthropic-fake";
@@ -630,6 +631,45 @@ describe("GET /api/photos?q=", () => {
     expect(await searchIds("!!!", cookie)).toEqual([]); // nothing to look for
     expect((await call("GET", `/api/photos?q=${"x".repeat(201)}`, undefined, cookie)).status).toBe(400);
     expect(await searchIds("x".repeat(200), cookie)).toEqual([]);
+  });
+
+  it("looks in one column when asked: caption, tags or path", async () => {
+    const { id, cookie } = await library();
+    const ids = async (query: string) => ((await J(await call("GET", `/api/photos?${query}`, undefined, cookie))) as PhotosResponse).photos.map((p) => p.id);
+    expect(await ids("q=dog&in=tags")).toEqual([id.d, id.a]);
+    expect(await ids("q=dog&in=caption")).toEqual([id.d]); // a's caption says retriever
+    expect(await ids("q=dog&in=path")).toEqual([id.d]); // "dog park.jpg"
+    expect(await ids("q=italy&in=path")).toEqual([id.b, id.a]);
+    expect(await ids("q=italy&in=tags")).toEqual([]);
+    expect(await ids("q=italy&in=caption")).toEqual([]);
+    expect(await ids("q=frisbee&in=caption")).toEqual([id.d]);
+    expect(await ids("q=pizza&in=path")).toEqual([]);
+    // Every word must be in that column, the last as a prefix.
+    expect(await ids("q=dog beach&in=tags")).toEqual([id.a]);
+    expect(await ids("q=dog beach&in=caption")).toEqual([]); // a's caption has beach but not dog
+    expect(await ids("q=dog catch&in=caption")).toEqual([id.d]);
+    expect(await ids("q=bea&in=tags")).toEqual([id.a]);
+    expect(await ids("q=cand&in=tags")).toEqual([id.c]);
+    // Quotes and operators stay words inside a column too.
+    expect(await ids(`q=${encodeURIComponent('dog" OR "cake')}&in=caption`)).toEqual([]);
+    expect(await ids(`q=${encodeURIComponent('"dog"')}&in=tags`)).toEqual([id.d, id.a]);
+    expect(await ids(`q=${encodeURIComponent('dog" tags : "')}&in=path`)).toEqual([]);
+    expect(await ids("q=dog&in=")).toEqual([id.d, id.a]); // empty: all three, as without `in`
+    expect(await ids("in=tags")).toHaveLength(5); // nothing to look for: everything
+    expect(await ids("q=!!!&in=tags")).toEqual([]);
+    for (const bad of ["body", "TAGS", "photo_text", "caption tags", "%7Bcaption%7D", "id"]) {
+      expect((await call("GET", `/api/photos?q=dog&in=${bad}`, undefined, cookie)).status, bad).toBe(400);
+      expect((await call("GET", `/api/photos?in=${bad}`, undefined, cookie)).status, bad).toBe(400);
+      expect((await call("GET", `/api/faces?q=dog&in=${bad}`, undefined, cookie)).status, bad).toBe(400);
+    }
+  });
+
+  it("builds a column filter that quotes every word", () => {
+    expect(ftsQuery("dog beach")).toBe('"dog" "beach"*');
+    expect(ftsQuery("dog beach", "tags")).toBe('tags : ("dog" "beach"*)');
+    expect(ftsQuery('a"b c', "caption")).toBe('caption : ("a""b" "c"*)');
+    expect(ftsQuery("!!!", "path")).toBeNull();
+    expect(() => ftsQuery("dog", "photo_text")).toThrow(/^invalid/);
   });
 
   it("combines with people, dates, folders and the cursor", async () => {

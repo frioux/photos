@@ -5,7 +5,7 @@ import {
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
-import { Library } from "./library";
+import { Library, type PhotoFilter } from "./library";
 import { faceCrop, runnerAuthorized, runnerFacePut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
 import { dropboxWebhook } from "./webhook";
 
@@ -105,17 +105,35 @@ function peopleParam(value: string | null): number[] {
   return value.split(",").map(Number);
 }
 
+// The filter that photos, faces and people share, from the query string.
+function photoFilter(q: URLSearchParams): PhotoFilter {
+  const person = q.get("person");
+  if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
+  return {
+    prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null,
+    people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
+    person: person === null ? null : Number(person),
+  };
+}
+
+// A page of a list: `limit` (1 to 500, else `fallback`) and the cursor.
+function paging(q: URLSearchParams, fallback: number): { cursor: string | null; limit: number } {
+  const limit = q.has("limit") ? Number(q.get("limit")) : fallback;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw fail(400, "limit must be 1 to 500");
+  return { cursor: q.get("cursor") || null, limit };
+}
+
 route("GET", "/api/photos", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
-  const limit = q.has("limit") ? Number(q.get("limit")) : 100;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw fail(400, "limit must be 1 to 500");
-  return json(
-    await library(env).listPhotos({
-      prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
-      people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, sort: q.get("sort"),
-    }),
-  );
+  return json(await library(env).listPhotos({ ...photoFilter(q), ...paging(q, 100) }));
+});
+
+// The faces on the photos the filter keeps, in the photos' order.
+route("GET", "/api/faces", async (request, env) => {
+  await requireUser(request, env);
+  const q = new URL(request.url).searchParams;
+  return json(await library(env).listFaces({ ...photoFilter(q), ...paging(q, 200) }));
 });
 
 // The owner sets how many photos per UTC day may be sent to Anthropic to be captioned (0 pauses it). Body: { perDay }.
@@ -171,7 +189,17 @@ route("GET", "/face/(\\d{1,15})", async (request, env, params) => {
 // ---- people and faces: anyone signed in reads, an editor or owner writes ----
 route("GET", "/api/people", async (request, env) => {
   await requireUser(request, env);
-  return json(await library(env).listPeople(new URL(request.url).searchParams.get("hidden") === "1"));
+  const q = new URL(request.url).searchParams;
+  // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
+  const filtered = ["prefix", "from", "to", "people", "q", "person"].some((name) => q.has(name));
+  return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null));
+});
+
+route("GET", "/api/people/(\\d+)", async (request, env, [id]) => {
+  await requireUser(request, env);
+  const person = await library(env).person(Number(id));
+  if (!person) throw fail(404, "person not found");
+  return json(person);
 });
 
 route("PATCH", "/api/people/(\\d+)", async (request, env, [id]) => {
@@ -226,13 +254,6 @@ route("PUT", "/api/auto-merge", async (request, env) => {
 route("POST", "/api/auto-merges/(\\d+)/undo", async (request, env, [id]) => {
   const user = await requireUser(request, env, "editor");
   return json({ person: await library(env).undoAutoMerge(Number(id), user.id) });
-});
-
-route("GET", "/api/people/(\\d+)/faces", async (request, env, [id]) => {
-  await requireUser(request, env);
-  const page = await library(env).personFaces(Number(id), new URL(request.url).searchParams.get("cursor") || null);
-  if (!page) throw fail(404, "person not found");
-  return json(page);
 });
 
 // Body: { ids: [faceIds], personId | newPerson: "Name" | reject: true }.

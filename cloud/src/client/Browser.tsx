@@ -1,0 +1,373 @@
+import type { ComponentChildren } from "preact";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
+import { api, errorMessage } from "./api";
+import { FilterPanel } from "./FilterPanel";
+import { apiQuery, browseUrl, hasFilters, parseSearch, PERSON, PHOTOS } from "./filters";
+import type { Filters } from "./filters";
+import { firstVisible, layout, ratio } from "./layout";
+import { Lightbox } from "./Lightbox";
+import { faceUrl, forgetPeople, loadPeople } from "./people";
+import { PersonList, SelectedPeople } from "./PeoplePicker";
+import { go, navigate, useLocation } from "./router";
+import { FIELDS, SearchBox } from "./SearchBox";
+
+// Rows are drawn this far (px) above and below the viewport; the next page is asked for this far from the end.
+const OVERSCAN = 1200;
+const PREFETCH = 2400;
+const GAP = 4;
+const EPOCH = "1970-01-01T00:00:00Z";
+
+interface Loaded {
+  // What the pages are of: photos, or the faces on them (then `photos` are the photos those faces are on).
+  faceMode: boolean;
+  // The screen, mode and filters they were asked for; a page is only added to pages of the same.
+  for: string;
+  photos: PhotoRow[];
+  faces: PersonFace[];
+  next: string | null;
+  loading: boolean;
+  error: string;
+}
+
+// The pages and scroll offset of the last list shown, so People and back lands where you were. Dropped after
+// KEEP_MS (photos change under it) and when the screen, mode or filters differ.
+const KEEP_MS = 5 * 60_000;
+let kept: { key: string; data: Loaded; top: number; at: number } | null = null;
+
+const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
+
+function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: number; w: number; h: number; onOpen: (from: DOMRect) => void }) {
+  const pic = photo.kind === "photo" && photo.thumbState === "done";
+  return (
+    <button class="tile" style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}>
+      {pic ? (
+        <img src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/sm`} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
+      ) : (
+        <span class="ph">{photo.kind === "video" ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
+      )}
+      {photo.kind === "video" && <span class="badge">&#9654; video</span>}
+    </button>
+  );
+}
+
+// A face crop; a tick marks one a person placed. While choosing faces a tap marks it instead of opening its photo.
+function FaceTile({ face, x, y, size, choosing, on, onTap }: {
+  face: PersonFace; x: number; y: number; size: number; choosing: boolean; on: boolean; onTap: (from: DOMRect) => void;
+}) {
+  return (
+    <button
+      class={`tile${on ? " on" : ""}`} style={place(x, y, size, size)} onClick={(e) => onTap(e.currentTarget.getBoundingClientRect())}
+      aria-pressed={choosing ? on : undefined} aria-label={choosing ? "Select this face" : "Open this photo"}
+    >
+      <img src={faceUrl(face.id)} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
+      {face.assignedBy === "user" && <span class="badge tick">&#10003;</span>}
+    </button>
+  );
+}
+
+// One way of browsing, with the same search, filters, grid and lightbox on every screen. It lists photos, or the faces
+// on them (`faces`, whose default is the screen's), under the filters in the URL; `person` pins the faces (and photos)
+// to one person. `children` are the screen's own tools and scroll with the grid, above it. `version` loads the list
+// again when it changes; `onChanged` is told when a correction changed who the faces are.
+export function Browser({ user, base, facesDefault, person, personName, title, version = 0, onChanged, children }: {
+  user: User;
+  base: string;
+  facesDefault: boolean;
+  person?: number;
+  personName?: string | null;
+  title: string;
+  version?: number;
+  onChanged?: () => void;
+  children?: ComponentChildren;
+}) {
+  const d = facesDefault ? PERSON : PHOTOS;
+  const edit = user.role !== "viewer";
+  const { search } = useLocation();
+  const { filters, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
+  const query = apiQuery(filters, person);
+  const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
+  const shownKey = `${key}#${version}`;
+  const back = kept && kept.key === key && Date.now() - kept.at < KEEP_MS ? kept : null;
+  const [data, setData] = useState<Loaded>(
+    back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
+  );
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState({ width: 0, height: 0, top: back ? back.top : 0, offset: 0 });
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [picking, setPicking] = useState(false);
+  const [people, setPeople] = useState<PersonSummary[]>([]);
+  const [actionError, setActionError] = useState("");
+  // The key whose pages are shown, and the offset still to scroll to once the grid has its height.
+  const shown = useRef<string | null>(back ? shownKey : null);
+  const restore = useRef<number | null>(back ? back.top : null);
+  const latest = useRef({ key, data, top: view.top });
+  latest.current = { key, data, top: view.top };
+  const box = useRef<HTMLDivElement>(null);
+  const head = useRef<HTMLDivElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const generation = useRef(0);
+  // The tile the open photo was tapped in: only the picture opened from it grows out of it.
+  const origin = useRef<{ id: number; rect: DOMRect } | null>(null);
+  const hasHead = children != null;
+
+  const fetchPage = async (cursor: string | null, replace: boolean) => {
+    const mine = replace ? ++generation.current : generation.current;
+    setData((d) => ({ ...(replace ? { faceMode: faces, for: shownKey, photos: [], faces: [], next: null } : d), loading: true, error: "" }));
+    try {
+      const url = `/api/${faces ? "faces" : "photos"}?${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const r = faces ? await api<FacesResponse>("GET", url) : { ...(await api<PhotosResponse>("GET", url)), faces: [] };
+      if (mine !== generation.current) return;
+      setData((d) => {
+        const old: { photos: PhotoRow[]; faces: PersonFace[] } = replace ? { photos: [], faces: [] } : d;
+        // A photo's faces may straddle two pages, and then both carry the photo.
+        const seen = new Set<number>(old.photos.map((p) => p.id));
+        return {
+          faceMode: faces, for: shownKey, photos: [...old.photos, ...r.photos.filter((p) => !seen.has(p.id))],
+          faces: [...old.faces, ...r.faces], next: r.nextCursor, loading: false, error: "",
+        };
+      });
+    } catch (e) {
+      if (mine === generation.current) setData((d) => ({ ...d, loading: false, error: errorMessage(e) }));
+    }
+  };
+
+  useEffect(() => {
+    if (shown.current === shownKey) return;
+    shown.current = shownKey;
+    setSelected(new Set());
+    setPicking(false);
+    if (!faces) setSelecting(false);
+    void fetchPage(null, true);
+    box.current?.scrollTo(0, 0);
+  }, [shownKey]);
+
+  // On leaving, keep what is loaded (not a page still in flight).
+  useEffect(
+    () => () => {
+      const l = latest.current;
+      kept = l.data.photos.length ? { key: l.key, data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now() } : null;
+    },
+    [],
+  );
+
+  // The scroller's size, where it is scrolled, and where the grid starts in it (the screen's tools are above it).
+  useEffect(() => {
+    const el = box.current!;
+    const measure = () =>
+      setView((v) => {
+        const m = { width: el.clientWidth, height: el.clientHeight, offset: grid.current!.offsetTop };
+        return v.width === m.width && v.height === m.height && v.offset === m.offset ? v : { ...v, ...m };
+      });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    if (head.current) ro.observe(head.current);
+    return () => ro.disconnect();
+  }, [hasHead]);
+
+  const inner = Math.max(0, view.width - 2 * GAP);
+  const size = view.width < 600 ? 0 : view.width < 1200 ? 1 : 2;
+  const target = (data.faceMode ? [92, 130, 160] : [110, 160, 200])[size];
+  const { items, height } = useMemo(() => {
+    // A face is grouped by the month of its photo.
+    const at = new Map(data.photos.map((p) => [p.id, p.sortAt]));
+    const boxes = data.faceMode ? data.faces.map((f) => ({ sortAt: at.get(f.photoId) ?? EPOCH, ratio: 1 })) : data.photos.map((p) => ({ sortAt: p.sortAt, ratio: ratio(p) }));
+    return layout(boxes, inner, target, GAP);
+  }, [data.photos, data.faces, data.faceMode, inner, target]);
+
+  useEffect(() => {
+    if (restore.current === null || !height) return;
+    box.current?.scrollTo(0, restore.current);
+    restore.current = null;
+  }, [height]);
+
+  // Where the viewport is in the grid's own coordinates.
+  const top = view.top - view.offset;
+  const wantMore = data.next !== null && data.for === shownKey && !data.loading && !data.error && top + view.height + PREFETCH > height;
+  useEffect(() => {
+    if (wantMore) void fetchPage(data.next, false);
+  }, [wantMore, data.next]);
+
+  const from = firstVisible(items, top - OVERSCAN);
+  const visible: typeof items = [];
+  for (let i = from; i < items.length && items[i].top < top + view.height + OVERSCAN; i++) visible.push(items[i]);
+
+  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, f, mode, photo);
+  const openPhoto = (photoId: number, rect: DOMRect) => {
+    origin.current = { id: photoId, rect };
+    setOpen(true);
+    navigate(url(filters, photoId));
+  };
+  const setFilters = (f: Filters) => navigate(url(f), true);
+  const toggleFace = (id: number) =>
+    setSelected((s) => {
+      const n = new Set(s);
+      if (!n.delete(id)) n.add(id);
+      return n;
+    });
+
+  useEffect(() => {
+    if (picking) loadPeople(true).then((r) => setPeople(r.people)).catch((e) => setActionError(errorMessage(e)));
+  }, [picking]);
+
+  // Each body corrects the faces it names. Afterwards the people are asked for again and the list is loaded again.
+  const act = async (bodies: Record<string, unknown>[]) => {
+    setActionError("");
+    try {
+      for (const body of bodies) await api("PATCH", "/api/faces", body);
+    } catch (e) {
+      setActionError(errorMessage(e));
+      return;
+    }
+    forgetPeople();
+    setSelected(new Set());
+    setSelecting(false);
+    setPicking(false);
+    onChanged?.();
+    void fetchPage(null, true);
+  };
+  const ids = [...selected];
+  // Confirm the chosen faces for the pinned person; with none pinned, where they already are (a face nobody has is skipped).
+  const confirm = () => {
+    if (person !== undefined) return void act([{ ids, personId: person }]);
+    const by = new Map<number, number[]>();
+    for (const f of data.faces) if (selected.has(f.id) && f.personId !== null) by.set(f.personId, [...(by.get(f.personId) ?? []), f.id]);
+    void act([...by].map(([personId, faceIds]) => ({ ids: faceIds, personId })));
+  };
+  const confirmable = person !== undefined ? selected.size : data.faces.filter((f) => selected.has(f.id) && f.personId !== null).length;
+
+  return (
+    <div class="screen wide">
+      <header class="bar">
+        <h1>{title}</h1>
+        <FilterPanel filters={filters} onChange={setFilters} pinned={person} />
+        <a class="btn small" href="/people" onClick={go("/people")}>
+          People
+        </a>
+        <a class="btn small" href="/status" onClick={go("/status")}>
+          Status
+        </a>
+        <a class="btn small" href="/account" onClick={go("/account")}>
+          {user.name}
+        </a>
+      </header>
+      <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
+      <div class="tools">
+        <button class={`btn small${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
+          Faces
+        </button>
+        {faces && edit && !selecting && (
+          <button class="btn small" disabled={data.faces.length === 0} onClick={() => setSelecting(true)}>
+            Select
+          </button>
+        )}
+      </div>
+      <SelectedPeople filters={filters} onChange={setFilters} />
+      {selecting && (
+        <div class="selbar">
+          <div class="row wrap center-y">
+            <span class="muted grow">{selected.size} selected</span>
+            <button class="btn small clip" disabled={!confirmable} onClick={confirm}>
+              {person !== undefined && personName ? `This is ${personName}` : "Confirm"}
+            </button>
+            <button class="btn small" disabled={!selected.size} onClick={() => setPicking(!picking)} aria-expanded={picking}>
+              Move to...
+            </button>
+            <button class="btn small danger" disabled={!selected.size} onClick={() => void act([{ ids, reject: true }])}>
+              Not this person
+            </button>
+            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()), setPicking(false))}>
+              Cancel
+            </button>
+          </div>
+          {actionError && <p class="error">{actionError}</p>}
+          {picking && (
+            <section class="stack pickbox">
+              <h2>Move {selected.size} to</h2>
+              <PersonList
+                people={people}
+                exclude={person !== undefined ? [person] : []}
+                onPick={(p) => void act([{ ids, personId: p.id }])}
+                onNew={(name) => void act([{ ids, newPerson: name }])}
+              />
+            </section>
+          )}
+        </div>
+      )}
+      <div
+        class="scroll grid"
+        ref={box}
+        onScroll={(e) => {
+          const top = (e.currentTarget as HTMLElement).scrollTop;
+          setView((v) => (Math.abs(v.top - top) < 1 ? v : { ...v, top }));
+        }}
+      >
+        {hasHead && (
+          <div ref={head} class="pad stack">
+            {children}
+          </div>
+        )}
+        <div ref={grid} style={{ height: `${height}px`, position: "relative", margin: `0 ${GAP}px` }}>
+          {visible.map((it) =>
+            it.kind === "header" ? (
+              <h2 class="month" key={`h${it.top}`} style={{ transform: `translateY(${it.top}px)`, height: `${it.height}px` }}>
+                {it.label}
+              </h2>
+            ) : (
+              <div key={`r${it.top}`}>
+                {it.tiles.map((t) => {
+                  if (!data.faceMode) {
+                    const p = data.photos[t.index];
+                    return <Tile key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} onOpen={(rect) => openPhoto(p.id, rect)} />;
+                  }
+                  const f = data.faces[t.index];
+                  return (
+                    <FaceTile
+                      key={f.id} face={f} x={t.x} y={it.top} size={t.w} choosing={selecting} on={selected.has(f.id)}
+                      onTap={(rect) => (selecting ? toggleFace(f.id) : openPhoto(f.photoId, rect))}
+                    />
+                  );
+                })}
+              </div>
+            ),
+          )}
+        </div>
+        <div class="grid-end">
+          {data.error && (
+            <>
+              <p class="error">{data.error}</p>
+              <button class="btn" onClick={() => void fetchPage(data.next, data.photos.length === 0)}>
+                Retry
+              </button>
+            </>
+          )}
+          {data.loading && !data.error && <p class="muted">Loading...</p>}
+          {!data.loading && !data.error && data.photos.length === 0 && (
+            <p class="muted">
+              {hasFilters(filters) || filters.q.trim()
+                ? `No ${faces ? "faces" : "photos"} match.`
+                : faces
+                  ? "No faces."
+                  : "No photos yet. Link Dropbox from the account screen and wait for the first crawl."}
+            </p>
+          )}
+        </div>
+      </div>
+      {openId !== null && (
+        <Lightbox
+          user={user}
+          id={openId}
+          photos={data.photos}
+          hasMore={data.next !== null}
+          loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
+          from={origin.current?.id === openId ? origin.current.rect : null}
+          onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
+          onSearch={(q) => (setOpen(false), navigate(url({ ...filters, q, in: "tags" })))}
+          onClose={() => (open ? (setOpen(false), history.back()) : navigate(url(filters), true))}
+        />
+      )}
+    </div>
+  );
+}

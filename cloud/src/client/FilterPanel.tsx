@@ -52,7 +52,8 @@ function Folders({ prefix, onPick }: { prefix: string; onPick: (prefix: string) 
   );
 }
 
-export function FilterPanel({ filters, onChange }: { filters: Filters; onChange: (f: Filters) => void }) {
+// `pinned` is a person the list is already of, who is not offered again in the picker.
+export function FilterPanel({ filters, onChange, pinned }: { filters: Filters; onChange: (f: Filters) => void; pinned?: number }) {
   const [open, setOpen] = useState(false);
   const { year, month } = shortcut(filters);
   const thisYear = new Date().getFullYear();
@@ -114,10 +115,10 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
               <input class="input" type="date" value={filters.to} onChange={(e) => set({ to: (e.target as HTMLInputElement).value })} />
             </label>
           </div>
-          <PeoplePicker filters={filters} onChange={onChange} />
+          <PeoplePicker filters={filters} onChange={onChange} pinned={pinned} />
           <Folders prefix={filters.prefix} onPick={(prefix) => set({ prefix })} />
           <div class="row">
-            <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q, sort: filters.sort })}>
+            <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q, in: filters.in, sort: filters.sort })}>
               Clear filters
             </button>
             <button class="btn primary" onClick={() => setOpen(false)}>
