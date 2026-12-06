@@ -13,7 +13,7 @@ const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.
 const SOURCES: Record<string, { label: string; low: boolean }> = {
   media_info: { label: "from the photo's own data", low: false },
   filename: { label: "read from the file name, may be wrong", low: true },
-  modified: { label: "the upload date, not necessarily when it was taken", low: true },
+  modified: { label: "upload date", low: true },
 };
 
 // A capture time is the camera's wall-clock time written as UTC, so it is shown as is, without a zone shift.
