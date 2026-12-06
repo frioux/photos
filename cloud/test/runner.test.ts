@@ -340,6 +340,53 @@ describe("the embedding sync", () => {
     await err("PullFaces", { limit: 1001 }, "invalid");
   });
 
+  it("gives each face its photo's date and where it came from, null when the photo has none", async () => {
+    const dated = await seed("dated", { takenAt: "2019-07-04T12:34:56Z", source: "media_info" });
+    const undated = await seed("undated", { takenAt: null });
+    const [a] = await findFaces(dated, [face(0)]);
+    const [b] = await findFaces(undated, [face(1)]);
+    const faces = (await ok("PullFaces", { since: "", embeddings: false })).faces;
+    expect(faces.find((f: any) => f.id === a)).toMatchObject({ taken_at: "2019-07-04T12:34:56Z", taken_source: "media_info" });
+    expect(faces.find((f: any) => f.id === b)).toMatchObject({ taken_at: null, taken_source: null });
+  });
+
+  it("sends a photo's faces again when its date changes, and not when it stays", async () => {
+    const one = await seed("one", { takenAt: "2019-07-04T12:34:56Z", source: "media_info" });
+    const two = await seed("two", { takenAt: "2019-07-04T12:34:56Z", source: "media_info" });
+    const mine = await findFaces(one, [face(0), face(1, { x: 0.5 })]);
+    const [other] = await findFaces(two, [face(2)]);
+    const owner = await signIn("Owner", "owner");
+    const order = (list: string[]) => call("PUT", "/api/date-order", { order: list }, owner.cookie);
+    let { next } = await ok("PullFaces", { since: "", embeddings: false });
+
+    // The same date from the same source: the order changed, the dates did not.
+    expect((await order(["media_info"])).status).toBe(200);
+    expect(await ok("PullFaces", { since: next, embeddings: false })).toEqual({ faces: [], next, more: false });
+
+    // Now the upload time comes first: both photos are dated again, every face of them is sent once more.
+    expect((await order(["modified"])).status).toBe(200);
+    let r = await ok("PullFaces", { since: next, embeddings: false });
+    expect(r.faces.map((f: any) => f.id).sort()).toEqual([...mine, other].sort());
+    for (const f of r.faces) expect(f).toMatchObject({ taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" });
+    next = r.next;
+
+    // Only one photo is re-dated: the new metadata of the other changes nothing.
+    await libraryRows(`UPDATE photos SET date_exif_original = '2018-03-04T05:06:07Z' WHERE id = ${one}`);
+    expect((await order(["exif_original", "modified"])).status).toBe(200);
+    r = await ok("PullFaces", { since: next, embeddings: false });
+    expect(r.faces.map((f: any) => f.id).sort()).toEqual([...mine].sort());
+    for (const f of r.faces) expect(f).toMatchObject({ taken_at: "2018-03-04T05:06:07Z", taken_source: "exif_original" });
+    next = r.next;
+
+    // A render result that brings the first source in the order is a change; one that brings nothing new is not.
+    await libraryRows(`UPDATE photos SET render_state = 'pending', thumb_state = 'unsupported', path_lower = '/p/two.heic' WHERE id = ${two}`);
+    const claim = (await ok("Claim", { kinds: ["render"], limit: 5 })).items.find((i: any) => i.photo_id === two);
+    for (const size of ["lg", "sm"]) expect((await put(`/runner/thumb/id:two/${size}?version=${claim.version}`)).status).toBe(200);
+    await ok("Finish", { kind: "render", photo_id: two, attempt: claim.attempt, version: claim.version, exif_original: "2017-01-02T03:04:05" });
+    r = await ok("PullFaces", { since: next, embeddings: false });
+    expect(r.faces.map((f: any) => [f.id, f.taken_at, f.taken_source])).toEqual([[other, "2017-01-02T03:04:05Z", "exif_original"]]);
+  });
+
   it("tells of user corrections, rejections and removed faces after the watermark, without embeddings when asked", async () => {
     const ids = await five();
     const { next } = await ok("PullFaces", { since: "" });
@@ -349,8 +396,8 @@ describe("the embedding sync", () => {
     await call("PATCH", `/api/faces/${ids[1]}`, { personId: p.id }, cookie);
     const r = await ok("PullFaces", { since: next, embeddings: false });
     expect(r.faces).toEqual([
-      { id: ids[0], photo_id: expect.any(Number), person_id: null, assigned_by: "user", model: "m1", rejected: [p.id] },
-      { id: ids[1], photo_id: expect.any(Number), person_id: p.id, assigned_by: "user", model: "m1", rejected: [] },
+      { id: ids[0], photo_id: expect.any(Number), person_id: null, assigned_by: "user", model: "m1", taken_at: expect.any(String), taken_source: "media_info", rejected: [p.id] },
+      { id: ids[1], photo_id: expect.any(Number), person_id: p.id, assigned_by: "user", model: "m1", taken_at: expect.any(String), taken_source: "media_info", rejected: [] },
     ]);
     // A re-run of a photo shows as markers for the old faces and rows for the new.
     await ok("RequeueFaces", { model: "m2" });

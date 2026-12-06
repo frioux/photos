@@ -236,7 +236,7 @@ moved it, rejected it, a merge, an assignment of yours, a re-run) is sent again 
 nothing but the string. A face entry:
 
 ```json
-{"id": 501, "photo_id": 13, "person_id": 7, "assigned_by": "user", "model": "buffalo_l@1", "rejected": [4, 9], "embedding": "<base64>"}
+{"id": 501, "photo_id": 13, "person_id": 7, "assigned_by": "user", "model": "buffalo_l@1", "taken_at": "2019-07-04T12:34:56Z", "taken_source": "exif_original", "rejected": [4, 9], "embedding": "<base64>"}
 {"id": 502, "gone": true}
 ```
 
@@ -244,7 +244,15 @@ nothing but the string. A face entry:
 face the user said is not its person has `person_id` null, `assigned_by` `"user"` and the person in `rejected`).
 `model` is the name+version the runner gave to `StoreFaces` for the photo this face was found in (so after a model change,
 faces of the old and new model can be told apart while the queue drains); a face stored before the Worker kept it carries
-its photo's `face_model`, and `null` only if the photo has none. `rejected` lists the people the user said it is not. `gone` marks a face that was replaced or whose photo left the
+its photo's `face_model`, and `null` only if the photo has none. `taken_at` and `taken_source` are the photo's date as the
+Worker holds it (`null` for both when the photo has none; never 0 or ""): `taken_at` is an ISO-8601 UTC-style stamp such as
+`2019-07-04T12:34:56Z` (cameras store local time, so for EXIF sources the `Z` only says there is no offset) and `taken_source` is
+where it came from: `media_info`, `exif_original`, `exif_digitized`, `exif_modified`, `gps`, `filename`, `client_modified` (the
+file's modified time on the uploading device) or `modified` (the upload time). The sources that come from the picture itself are the
+first six; the last two say when a file was copied or uploaded, not when the shot was taken. When a photo's date changes (new
+metadata, a rename, or the owner changing the order of the date sources) all its live faces get a new `rev` and so come again in
+full; one whose date stays the same does not. Faces that existed before the fields did are not re-sent by the Worker: a runner
+that wants their dates pulls from `since: ""` once. `rejected` lists the people the user said it is not. `gone` marks a face that was replaced or whose photo left the
 index: drop it. Gone markers are kept seven days, so a runner away longer should start again from `since: ""`.
 With `embeddings: false` the field is left out (use it for incremental pulls: you already hold the vectors, because you
 produced them; you need them again only after a restart).

@@ -538,6 +538,8 @@ export class Library extends DurableObject<Env> {
     const redo = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 'pending' END`;
     const zero = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 0 END`;
     const video = VIDEO.has(ext);
+    // New content clears the date (the faces are made again, but until then they say it is unknown).
+    this.faces.touchPhotos("dropbox_id = ? AND taken_at IS NOT NULL AND COALESCE(content_hash, rev) IS NOT COALESCE(?, ?)", e.id, e.content_hash ?? null, e.rev);
     this.sql.exec(
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -555,10 +557,9 @@ export class Library extends DurableObject<Env> {
     );
     // A rename, or a new modified time, can change the date of a photo that has one (new content has none yet).
     const { at, source } = derived(this.dateOrder());
-    this.sql.exec(
-      `UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE dropbox_id = ? AND taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`,
-      e.id,
-    );
+    const moved = `dropbox_id = ? AND taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`;
+    this.faces.touchPhotos(moved, e.id);
+    this.sql.exec(`UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE ${moved}`, e.id);
   }
 
   // A deleted path is a file or a folder: tombstone the row at that path and everything under it.
@@ -860,6 +861,8 @@ export class Library extends DurableObject<Env> {
       exif?.offset ?? null, exif?.gps ?? null, place ? lat : null, place ? lon : null,
       positive(media?.dimensions?.width), positive(media?.dimensions?.height), id, hash,
     );
+    const { at, source } = derived(this.dateOrder());
+    this.faces.touchPhotos(`id = ? AND content_hash IS ? AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`, id, hash);
     this.sql.exec(`UPDATE photos SET ${deriveDate(this.dateOrder())} WHERE id = ? AND content_hash IS ?`, id, hash);
   }
 
@@ -925,8 +928,10 @@ export class Library extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.setState("date_order", JSON.stringify(order));
       const { at, source } = derived(order);
-      // Only the rows whose date changes are written: most keep theirs.
-      this.sql.exec(`UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`);
+      // Only the rows whose date changes are written: most keep theirs. Their faces are told of it first, in one statement.
+      const moved = `taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`;
+      this.faces.touchPhotos(moved);
+      this.sql.exec(`UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE ${moved}`);
     });
     this.order = order;
     return order;

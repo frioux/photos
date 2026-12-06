@@ -1,5 +1,5 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
-import { deriveDate, wallClock } from "./capture";
+import { derived, deriveDate, wallClock } from "./capture";
 import { FaceStore, parseNewFaces, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
 
@@ -292,7 +292,11 @@ export class Work {
       cur.id as number,
     );
     // Taken at is the first source in the owner's order that the photo has, even before the metadata stage has run.
-    if (dates.some((d) => d !== null)) this.db.rows(`UPDATE photos SET ${deriveDate(this.db.dateOrder())} WHERE id = ?`, cur.id as number);
+    if (dates.some((d) => d !== null)) {
+      const { at, source } = derived(this.db.dateOrder());
+      this.faces.touchPhotos(`id = ? AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`, cur.id as number);
+      this.db.rows(`UPDATE photos SET ${deriveDate(this.db.dateOrder())} WHERE id = ?`, cur.id as number);
+    }
     return {};
   }
 

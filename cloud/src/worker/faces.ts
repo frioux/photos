@@ -219,6 +219,15 @@ export class FaceStore {
     return n;
   }
 
+  // The faces of the photos that match `where` (a condition on `photos`) get a new rev, so the runner hears of a
+  // photo's new date. Call it before the write that changes the date, with a condition that only the photos whose
+  // date will change meet; no rev is spent when there are none.
+  touchPhotos(where: string, ...args: SqlStorageValue[]): void {
+    const some = `f.gone = 0 AND f.photo_id IN (SELECT id FROM photos WHERE ${where})`;
+    if (!this.db.rows(`SELECT 1 FROM faces f WHERE ${some} LIMIT 1`, ...args).length) return;
+    this.db.rows(`UPDATE faces AS f SET rev = ? WHERE ${some}`, this.nextRev(), ...args);
+  }
+
   // Asks for a reassign pass once the corrections stop for a while (see `Work`).
   markReassign(now: number): void {
     this.db.setState("reassign_seq", (Number(this.db.getState("reassign_seq")) || 0) + 1);
@@ -326,9 +335,9 @@ export class FaceStore {
     if (!m) throw invalid("since: expected \"\" or \"<rev>:<id>\" as returned by `next`");
     const rows = this.db.rows(
       `SELECT f.id, f.photo_id, f.person_id, f.assigned_by, f.gone, f.rev, ${embeddings ? "f.embedding" : "NULL"} AS embedding,
-         COALESCE(f.model, (SELECT face_model FROM photos ph WHERE ph.id = f.photo_id)) AS model,
+         COALESCE(f.model, ph.face_model) AS model, ph.taken_at, ph.taken_source,
          (SELECT group_concat(r.person_id) FROM face_rejections r WHERE r.face_id = f.id) AS rejected
-       FROM faces f WHERE (f.rev, f.id) > (?, ?) ORDER BY f.rev, f.id LIMIT ?`,
+       FROM faces f LEFT JOIN photos ph ON ph.id = f.photo_id WHERE (f.rev, f.id) > (?, ?) ORDER BY f.rev, f.id LIMIT ?`,
       Number(m[0]), Number(m[1]), limit + 1,
     );
     const page = rows.slice(0, limit);
@@ -343,6 +352,8 @@ export class FaceStore {
               person_id: r.person_id,
               assigned_by: r.assigned_by,
               model: r.model ?? null,
+              taken_at: r.taken_at ?? null,
+              taken_source: r.taken_source ?? null,
               rejected: r.rejected ? String(r.rejected).split(",").map(Number) : [],
               ...(embeddings ? { embedding: toBase64(r.embedding as ArrayBuffer) } : {}),
             },
