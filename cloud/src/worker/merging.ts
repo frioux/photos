@@ -19,13 +19,18 @@ const SHOWN_FACES = 3;
 const MERGE_LOG_KEEP = 30 * 86_400_000;
 const MERGE_LOG_SHOWN = 10;
 const MOVED_SHOWN = 5;
+// Two people are together when they share at least this many photos and at least this share of the photos of the one
+// with fewer. Honest duplicates of one person in a photo (mirrors, photos of photos) are about 1% of photos;
+// siblings share far more. People who are together are different people: they are not merged or suggested.
+const TOGETHER_MIN = 3;
+const TOGETHER_SHARE = 0.05;
 
 const json = JSON.stringify;
 const IN_LIST = "IN (SELECT value FROM json_each(?))";
 const ordered = (a: number, b: number): [number, number] => (a < b ? [a, b] : [b, a]);
 const notDecided = (s: string) => `NOT EXISTS (SELECT 1 FROM person_different d WHERE d.person_a = ${s}.person_a AND d.person_b = ${s}.person_b)`;
 
-export type Refusal = "disabled" | "same" | "no_such_person" | "hidden" | "both_named" | "different" | "rejected";
+export type Refusal = "disabled" | "same" | "no_such_person" | "hidden" | "both_named" | "different" | "rejected" | "together";
 
 // How alike people are (computed by the runner, which holds every embedding), what users decided is not the same
 // person, and the merges the Worker applies for the runner under its own rules. The Worker never reads an embedding.
@@ -128,7 +133,34 @@ export class Merging {
     return rows.map((r) => ({ id: r.id as number, photoId: r.photo_id as number }));
   }
 
-  // Others like `id`, most alike first, leaving out the hidden and the ones users said are different.
+  // Whether two people are often in the same photo (see TOGETHER_MIN). The photo counts are kept for the
+  // caller's run, so a page of pairs around one big person counts them once. The shared photos are found from the
+  // person with fewer faces, by the faces_person index.
+  private togetherCheck(): (a: number, b: number) => boolean {
+    const photos = new Map<number, number>();
+    const live = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = x.photo_id AND ph.deleted_at IS NULL)";
+    const count = (id: number) => {
+      let n = photos.get(id);
+      if (n === undefined) {
+        n = this.db.rows(`SELECT COUNT(DISTINCT x.photo_id) AS n FROM faces x WHERE x.person_id = ? AND x.gone = 0 AND ${live}`, id)[0].n as number;
+        photos.set(id, n);
+      }
+      return n;
+    };
+    return (a, b) => {
+      const [small, large] = count(a) <= count(b) ? [a, b] : [b, a];
+      const need = Math.max(TOGETHER_MIN, TOGETHER_SHARE * count(small));
+      const shared = this.db.rows(
+        `SELECT COUNT(DISTINCT x.photo_id) AS n FROM faces x
+         WHERE x.person_id = ? AND x.gone = 0 AND ${live}
+           AND EXISTS (SELECT 1 FROM faces y WHERE y.person_id = ? AND y.photo_id = x.photo_id AND y.gone = 0)`,
+        small, large,
+      )[0].n as number;
+      return shared >= need;
+    };
+  }
+
+  // Others like `id`, most alike first, leaving out the hidden, the ones users said are different and the ones who are often in the same photo.
   similar(id: number, limit = SIMILAR_DEFAULT): SimilarPerson[] {
     if (!this.faces.person(id)) throw new Error("not found: person");
     const n = Math.min(Math.max(limit, 1), SIMILAR_MAX);
@@ -142,9 +174,10 @@ export class Merging {
     );
     const out: SimilarPerson[] = [];
     const me = this.faces.person(id)!;
+    const together = this.togetherCheck();
     for (const r of rows) {
       const other = this.faces.person(r.other as number);
-      if (!other || other.hidden || other.faces === 0) continue;
+      if (!other || other.hidden || other.faces === 0 || together(id, other.id)) continue;
       out.push({ person: other, score: r.score as number, mine: this.shown(r.mine as string, me), theirs: this.shown(r.theirs as string, other) });
       if (out.length === n) break;
     }
@@ -169,12 +202,13 @@ export class Merging {
       this.live(), ...after, n + 1,
     );
     const out: MergeSuggestion[] = [];
+    const together = this.togetherCheck();
     let last: Row | undefined;
     for (const r of rows.slice(0, n)) {
       last = r;
       const a = this.faces.person(r.a as number);
       const b = this.faces.person(r.b as number);
-      if (!a || !b || !a.faces || !b.faces) continue;
+      if (!a || !b || !a.faces || !b.faces || together(a.id, b.id)) continue;
       out.push({ a, b, score: r.score as number, facesA: this.shown(r.faces_a as string, a), facesB: this.shown(r.faces_b as string, b) });
     }
     return { suggestions: out, nextCursor: rows.length > n && last ? `${last.named}:${last.score}:${last.a}:${last.b}` : null };
@@ -189,8 +223,9 @@ export class Merging {
   // Why a proposal is refused, or how to apply it: the unnamed one goes into the named one, and of two unnamed
   // groups the smaller into the larger. Two named people are never merged here. A hidden person is one the owner
   // put away on purpose, so neither side may be hidden. A user's "different people" stands, and so does a user's
-  // "not this person" on a face of one side against the other.
-  private decide(a: number, b: number): Refusal | { from: number; into: number } {
+  // "not this person" on a face of one side against the other. People who are often in the same photo are
+  // different people. (Only the runner's proposals come here; a user's own merge is never refused for it.)
+  private decide(a: number, b: number, together: (a: number, b: number) => boolean): Refusal | { from: number; into: number } {
     if (a === b) return "same";
     const pa = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", a)[0];
     const pb = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", b)[0];
@@ -198,6 +233,7 @@ export class Merging {
     if (pa.hidden || pb.hidden) return "hidden";
     if (pa.name !== null && pb.name !== null) return "both_named";
     if (this.isDifferent(a, b)) return "different";
+    if (together(a, b)) return "together";
     const rejected = (from: number, into: number) =>
       this.db.rows("SELECT 1 FROM face_rejections r JOIN faces f ON f.id = r.face_id WHERE r.person_id = ? AND f.person_id = ? AND f.gone = 0 LIMIT 1", into, from).length > 0;
     if (rejected(a, b) || rejected(b, a)) return "rejected";
@@ -217,7 +253,7 @@ export class Merging {
     const refused: { index: number; reason: Refusal }[] = [];
     this.db.tx(() => {
       proposals.forEach((p, index) => {
-        const d = enabled ? this.decide(p.a, p.b) : "disabled";
+        const d = enabled ? this.decide(p.a, p.b, this.togetherCheck()) : "disabled";
         if (typeof d === "string") return void refused.push({ index, reason: d });
         const faces = this.faceCount(d.from);
         this.faces.merge(d.into, [d.from], now, { score: p.score });

@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  AutoMerge, BulkRebuildResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -14,7 +14,7 @@ import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, d
 import { type Chunk, type ExifDates, exifDates } from "./exif";
 import { CAPTION_SCHEMA, Captions, ftsQuery, TEXT_COLUMNS } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
-import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
+import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
 import { thumbVersion, Work, WORK_INDEXES } from "./work";
 
@@ -1327,6 +1327,23 @@ export class Library extends DurableObject<Env> {
     const merged = this.faces.merge(target, from, Date.now());
     this.nudgeRunner();
     return merged;
+  }
+
+  mixedPeople(): MixedPerson[] {
+    return this.faces.mixedPeople();
+  }
+
+  rebuildPerson(id: number): RebuildResult {
+    const r = this.faces.rebuild(id, Date.now());
+    this.nudgeRunner();
+    return r;
+  }
+
+  rebuildPeople(ids: unknown): BulkRebuildResult {
+    if (!Array.isArray(ids) || !ids.length || ids.length > MAX_REBUILD || ids.some((i) => !Number.isInteger(i) || i < 1)) throw new Error(`invalid ids: 1 to ${MAX_REBUILD} person ids`);
+    const r = this.faces.rebuildMany(ids as number[], Date.now());
+    this.nudgeRunner();
+    return r;
   }
 
   // ---- similar people, merge suggestions, automatic merges (editors) ----

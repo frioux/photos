@@ -221,6 +221,30 @@ export interface PeopleResponse {
   truncated: boolean;
 }
 
+// A person with two or more faces in many photos, so probably more than one person (GET /api/people/mixed).
+export interface MixedPerson {
+  person: PersonSummary;
+  // Photos in which the person has two or more faces, and all their photos.
+  twice: number;
+  photos: number;
+}
+
+// What taking a person apart did (POST /api/people/:id/rebuild): faces sent back to be placed again, faces a user
+// placed that stay, and whether the person is gone because none stayed.
+export interface RebuildResult {
+  released: number;
+  kept: number;
+  gone: boolean;
+}
+
+// The same for many people (POST /api/people/rebuild): the people rebuilt, and how many of them are gone.
+export interface BulkRebuildResult {
+  people: number;
+  released: number;
+  kept: number;
+  gone: number;
+}
+
 // One face in a list of faces (GET /api/faces).
 export interface PersonFace {
   id: number;

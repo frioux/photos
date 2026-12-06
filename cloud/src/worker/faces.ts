@@ -1,4 +1,4 @@
-import type { PeopleResponse, PersonSummary, PhotoFace } from "../shared/types";
+import type { BulkRebuildResult, MixedPerson, PeopleResponse, PersonSummary, PhotoFace, RebuildResult } from "../shared/types";
 import { oneLine } from "./http";
 import { int, invalid, list, num, obj, str } from "./rpc";
 
@@ -41,6 +41,12 @@ export const MAX_GROUP_FACES = 5000;
 export const MAX_CORRECTION = 500;
 // A pass over the library is wanted this long after the last correction, so a burst of corrections makes one.
 export const REASSIGN_QUIET = 30_000;
+// A person looks like more than one when, in at least this many photos and at least this share of their photos, they
+// have two or more faces. Mirrors and photos of photos make a few honest duplicates; a mixed-up person has far more.
+const MIXED_MIN_TWICE = 3;
+const MIXED_MIN_SHARE = 0.02;
+// Most people one rebuild call takes.
+export const MAX_REBUILD = 200;
 
 export const FACE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS people (
@@ -646,6 +652,74 @@ export class FaceStore {
       }
       this.touch(touched);
       return { changed: todo.length, personId: target };
+    });
+  }
+
+  // The people with two or more faces in each of many photos, most first (see MIXED_MIN_TWICE); hidden ones are left
+  // out. One pass over the faces of every person, using the faces_person index.
+  mixedPeople(): MixedPerson[] {
+    const rows = this.db.rows(
+      `SELECT t.person_id AS id, t.photos, t.twice FROM (
+         SELECT person_id, COUNT(*) AS photos, SUM(n >= 2) AS twice FROM (
+           SELECT f.person_id, f.photo_id, COUNT(*) AS n FROM faces f
+           WHERE f.gone = 0 AND f.person_id IS NOT NULL AND ${LIVE_PHOTO} GROUP BY f.person_id, f.photo_id
+         ) GROUP BY person_id
+       ) t JOIN people p ON p.id = t.person_id
+       WHERE p.hidden = 0 AND t.twice >= ?1 AND t.twice >= t.photos * ?2 ORDER BY t.twice DESC, t.person_id`,
+      MIXED_MIN_TWICE, MIXED_MIN_SHARE,
+    );
+    return rows.flatMap((r) => {
+      const person = this.person(r.id as number);
+      return person ? [{ person, twice: r.twice as number, photos: r.photos as number }] : [];
+    });
+  }
+
+  // Takes a mixed-up person apart: the faces a user did not place become unassigned (as a face nobody has placed
+  // is), so the runner places them again; no "not this person" is recorded, because some are really this person.
+  // The faces a user placed stay. A person left with no faces is deleted, name and all.
+  private release(id: number, rev: number): RebuildResult {
+    const released = this.db.rows("SELECT COUNT(*) AS n FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto'", id)[0].n as number;
+    this.db.rows("UPDATE faces SET person_id = NULL, assigned_by = NULL, assign_score = NULL, rev = ? WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto'", rev, id);
+    const kept = this.faceCount(id);
+    if (kept > 0) {
+      this.touch(new Set([id]));
+      return { released, kept, gone: false };
+    }
+    this.db.rows("DELETE FROM people WHERE id = ?", id);
+    this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
+    this.db.rows("DELETE FROM auto_merges WHERE into_id = ?", id);
+    this.forget(id);
+    return { released, kept, gone: true };
+  }
+
+  private faceCount(id: number): number {
+    return this.db.rows("SELECT COUNT(*) AS n FROM faces WHERE person_id = ? AND gone = 0", id)[0].n as number;
+  }
+
+  rebuild(id: number, now: number): RebuildResult {
+    return this.db.tx(() => {
+      if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) throw new Error("not found: person");
+      const r = this.release(id, this.nextRev());
+      this.markReassign(now);
+      return r;
+    });
+  }
+
+  // Rebuilds each of `people` in one go; one that is already gone is skipped.
+  rebuildMany(people: number[], now: number): BulkRebuildResult {
+    return this.db.tx(() => {
+      const rev = this.nextRev();
+      const out = { people: 0, released: 0, kept: 0, gone: 0 };
+      for (const id of new Set(people)) {
+        if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) continue;
+        const r = this.release(id, rev);
+        out.people++;
+        out.released += r.released;
+        out.kept += r.kept;
+        if (r.gone) out.gone++;
+      }
+      this.markReassign(now);
+      return out;
     });
   }
 

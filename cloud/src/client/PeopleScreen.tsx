@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { AutoMerge, FaceRef, PeopleResponse, PersonSummary, User } from "../shared/types";
+import type { AutoMerge, BulkRebuildResult, FaceRef, MixedPerson, PeopleResponse, PersonSummary, RebuildResult, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Browser } from "./Browser";
 import { FilterPanel } from "./FilterPanel";
@@ -87,6 +87,73 @@ function AutoMerges({ user, onUndone, onOpen }: { user: User; onUndone: () => vo
   );
 }
 
+// Asked before every rebuild, in plain words.
+const REBUILD_WARNING =
+  "Faces the program guessed go back to be sorted again. Faces you placed stay. If none were placed, the person and its name go away, and the pieces come back as unnamed groups for you to name.";
+
+// People with two or more faces in many photos are probably more than one person (siblings, say): each can be taken
+// apart, or all at once.
+function MixedUp({ onChanged }: { onChanged: () => void }) {
+  const [mixed, setMixed] = useState<MixedPerson[]>([]);
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState("");
+  const load = () =>
+    api<{ people: MixedPerson[] }>("GET", "/api/people/mixed")
+      .then((r) => setMixed(r.people))
+      .catch((e) => setError(errorMessage(e)));
+  useEffect(() => void load(), []);
+  const rebuild = async (ids: number[], what: string) => {
+    if (!confirm(`${what}\n\n${REBUILD_WARNING}`)) return;
+    setError("");
+    try {
+      await (ids.length === 1 ? api<RebuildResult>("POST", `/api/people/${ids[0]}/rebuild`, {}) : api<BulkRebuildResult>("POST", "/api/people/rebuild", { ids }));
+      forgetPeople();
+      await load();
+      onChanged();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  if (!mixed.length && !error) return null;
+  return (
+    <section class="card stack">
+      {error && <p class="error">{error}</p>}
+      {mixed.length > 0 && (
+        <button class="btn" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {mixed.length} {mixed.length === 1 ? "person looks" : "people look"} like more than one person
+        </button>
+      )}
+      {open && (
+        <>
+          <ul class="list">
+            {mixed.map((m) => (
+              <li key={m.person.id} class="item col">
+                <div class="row center-y">
+                  <a href={`/people/${m.person.id}`} onClick={go(`/people/${m.person.id}`)} aria-label={personLabel(m.person)}>
+                    <Crop id={m.person.coverFaceId} size={44} />
+                  </a>
+                  <span class="grow">
+                    <a href={`/people/${m.person.id}`} onClick={go(`/people/${m.person.id}`)}>{m.person.name ?? "unnamed"}</a>
+                    <span class="muted block">
+                      {m.person.faces.toLocaleString()} {m.person.faces === 1 ? "face" : "faces"}, twice in {m.twice.toLocaleString()} {m.twice === 1 ? "photo" : "photos"}
+                    </span>
+                  </span>
+                  <button class="btn small" onClick={() => void rebuild([m.person.id], `Rebuild ${m.person.name ?? "this person"}?`)}>
+                    Rebuild
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <button class="btn primary" onClick={() => void rebuild(mixed.map((m) => m.person.id), `Rebuild these ${mixed.length} people?`)}>
+            Rebuild all
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
 const NAME_FIELDS: [Filters["in"], string][] = [["name", "Name"], ["", "All text"], ["caption", "Caption"], ["tags", "Tags"], ["path", "Path"]];
 
 export function PeopleScreen({ user }: { user: User }) {
@@ -142,6 +209,7 @@ export function PeopleScreen({ user }: { user: User }) {
                 Review possible matches
               </a>
             )}
+            {edit && <MixedUp key={version} onChanged={() => setVersion((v) => v + 1)} />}
             {edit && <AutoMerges user={user} onUndone={() => setVersion((v) => v + 1)} onOpen={setViewing} />}
             {!word && (
               <>
@@ -190,6 +258,18 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       setPerson(await api<PersonSummary>("PATCH", `/api/people/${id}`, body));
       forgetPeople();
       setRenaming(null);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  // Takes the person apart; if none of their faces were placed by a user they are gone, so back to People.
+  const rebuild = async () => {
+    if (!person || !confirm(`Rebuild ${person.name ?? "this person"}?\n\n${REBUILD_WARNING}`)) return;
+    try {
+      const r = await api<RebuildResult>("POST", `/api/people/${id}/rebuild`, {});
+      forgetPeople();
+      if (r.gone) navigate("/people", true);
+      else (setVersion((v) => v + 1), setListed((v) => v + 1));
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -247,6 +327,9 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             </button>
             <button class="btn small" onClick={() => setMerging(true)}>
               Merge into...
+            </button>
+            <button class="btn small" onClick={() => void rebuild()}>
+              Rebuild
             </button>
           </div>
         )}

@@ -280,6 +280,11 @@ Reasons: `no_such_face`, `no_such_person`, `user_assigned` (a user decided, incl
 `unchanged`. The sketch's rule: match each new face against its nearest *assigned* faces (not a centroid), take the 5
 nearest, and assign when they agree on one person and the best similarity is above the threshold (start at 0.5).
 
+A user can **rebuild** a person who looks like several (POST `/api/people/{id}/rebuild`). Every face of it that a user did
+not place is released: it arrives through `PullFaces` as unassigned (`person_id` null, `assigned_by` null) with a new `rev`,
+and no "not this person" is recorded for it. Faces a user placed stay. A person left with no faces is deleted whatever its
+name, which `PullPeople` reports as `gone`. A rebuild asks for a reassign pass.
+
 **`Clusters`**: args `{"groups": [[501, 502, ...], ...]}` (at most 200 groups of 5000 ids). Each group is faces you think
 are one person. For each, the Worker takes the faces that are still unassigned (no person, not decided by a user) and, if
 **at least 5** remain (enforced here, whatever you send), makes one unnamed person of them, assigned `auto`, with the
@@ -353,7 +358,10 @@ decides); a merge a user makes already did; an automatic merge or its undo does 
 decides which side goes into which and applies a proposal only if **all** hold: the people exist and differ; neither is
 **hidden** (hiding is the owner's deliberate "put away", so hidden people are left alone); **at most one is named** (two named
 people are never merged automatically); no "different people" decision exists for the pair; no user said a face of one is not
-the other (`face_rejections`); and automatic merging is on. The unnamed one goes into the named one; of two unnamed groups the
+the other (`face_rejections`); the two are not **together** (they share at least 3 live photos and at least 5% of the photos
+of the one with fewer: siblings, not one person); and automatic merging is on. A refusal comes back in `refused` with
+a reason: `disabled`, `same`, `no_such_person`, `hidden`, `both_named`, `different`, `together` or `rejected`. A user's own
+merge is never refused for being together. The Worker also leaves together pairs out of the merge suggestions and similar people it shows. The unnamed one goes into the named one; of two unnamed groups the
 smaller (fewer faces; on a tie the higher id) goes into the larger. Faces that move keep `assigned_by = 'auto'` (a face a user
 had assigned keeps that) and take part in later reassign passes as auto faces; the merge does not ask for a reassign pass (the
 moved faces reach you through `PullFaces`). Every applied merge is logged for the owner's Undo, which moves those faces into

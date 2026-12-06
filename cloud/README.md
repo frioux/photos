@@ -127,7 +127,10 @@ computes how alike people are and the Worker stores and serves it: `person_simil
 representative faces, replaced a generation at a time), `person_different` ("these are different people", by a user,
 carried through merges), `auto_merges` (the log behind Undo). Editors and the owner get `GET /api/people/{id}/similar`,
 `GET /api/merge-suggestions` (named people first, then by score, paged), `POST /api/people/{id}/different` (`{other}`),
-`GET /api/auto-merges` and `POST /api/auto-merges/{id}/undo`; the owner switches automatic merging with
+`GET /api/auto-merges` and `POST /api/auto-merges/{id}/undo`; `GET /api/people/mixed` (people with two or more faces in each of
+at least 3 photos and 2% of theirs, most first) and `POST /api/people/{id}/rebuild` or `POST /api/people/rebuild` (`{ids}`, at most 200):
+a rebuild releases the faces nobody placed so the runner sorts them again, keeps the faces a user placed and deletes a person
+left with none. People who share many photos are "together": never merged automatically or suggested. The owner switches automatic merging with
 `PUT /api/auto-merge` (`{enabled}`, on by default). The client has a "Possibly the same person" strip on a person, a
 review queue at `/people/review`, and the merged-automatically list with Undo on the People screen. Pickers that
 choose a person to merge or move faces to put the most alike first (a face is placed by how alike its current person is).

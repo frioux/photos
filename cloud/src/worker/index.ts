@@ -218,6 +218,25 @@ route("POST", "/api/people/(\\d+)/merge", async (request, env, [id]) => {
   return json(await library(env).mergePeople(Number(id), sources as number[]));
 });
 
+// People who look like more than one person (two or more faces in each of many photos).
+route("GET", "/api/people/mixed", async (request, env) => {
+  await requireUser(request, env, "editor");
+  return json({ people: await library(env).mixedPeople() });
+});
+
+// Body: { ids: [personIds] }. Takes each apart: see POST /api/people/:id/rebuild.
+route("POST", "/api/people/rebuild", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const { ids } = await readJson(request);
+  return json(await library(env).rebuildPeople(ids));
+});
+
+// The faces nobody placed go back to be sorted again, the ones a user placed stay; a person left with none is deleted.
+route("POST", "/api/people/(\\d+)/rebuild", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  return json(await library(env).rebuildPerson(Number(id)));
+});
+
 // Similar people, merge suggestions, "different people" and the automatic merges: editors and the owner only.
 route("GET", "/api/people/(\\d+)/similar", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
