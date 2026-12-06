@@ -108,6 +108,13 @@ export interface CaptionStatus {
   error: string | null;
 }
 
+// Throughput of a stage over the last few minutes; null where nothing was measured.
+export interface Rate {
+  perMinute: number | null;
+  dropboxMs: number | null;
+  r2Ms: number | null;
+}
+
 export interface Status {
   // When the Library object's code was built (ms since the epoch): after a deploy, it must be the new build.
   build: string;
@@ -128,6 +135,7 @@ export interface Status {
   queues: Record<WorkKind, QueueDepth>;
   people: { named: number; suggested: number; hidden: number; faces: number; unassigned: number };
   captions: CaptionStatus;
+  rates: { thumbs: Rate; meta: Rate };
 }
 
 export interface PhotoRow {

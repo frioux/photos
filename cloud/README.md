@@ -64,19 +64,20 @@ Object alarm and saves the cursor after every page.
 ## Thumbnails, dates and the one alarm
 
 The `Library` object has a single alarm. Each time it runs it does, in order: one Dropbox listing page (when a sync is
-due), R2 clean-up, then thumbnail and metadata units (side by side, unit after unit, for up to about 20 seconds), then re-arms while anything is left. A
+due), R2 clean-up, then thumbnail units (three lanes) and metadata units (three lanes), side by side, unit after unit, for up to about 20 seconds, then re-arms while anything is left. A
 429 sets the next alarm to `Retry-After` for everything (the object never sleeps); other errors back off and, after five
 in a row, stop until the next webhook, cron or retry.
 
-- Thumbnails: `files/get_thumbnail_batch` (content host), four photos per alarm (a 2048x1536 and a 640x480 JPEG each,
-  by file id, `bestfit`), written to R2 as `thumbs/<dropbox id>/lg.jpg` and `sm.jpg`. A reply is capped at 16 MB; a bigger
+- Thumbnails: `files/get_thumbnail_batch` (content host), three photos per call, three calls at once (a 2048x1536 and a 640x480 JPEG each,
+  by file id, `bestfit`), written to R2 as `thumbs/<dropbox id>/lg.jpg` and `sm.jpg`. A reply is capped at 6 MB (memory arithmetic in `library.ts`); a bigger
   one is retried one photo at a time. HEIC and RAW are tried too; files Dropbox cannot convert (and files over 20 MB, which
   are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported`.
   The Worker never resizes anything.
-- Metadata: `files/get_metadata` with media info, sixteen files per alarm, four at a time. `taken_at` comes from
+- Metadata: `files/get_metadata` with media info, sixteen files per unit, three at a time. `taken_at` comes from
   media info, else a date in the file name, else `server_modified` (`taken_source` says which). Media info Dropbox
   reports as `pending` is asked again 10, 20, 30 and 40 minutes later, then the best other source is used.
   Dropbox's `time_taken` is the camera's wall-clock time with a `Z`; the UI shows it without a zone shift.
+- `/api/status` has `rates` (photos a minute over five minutes, average Dropbox call and R2 write time) for thumbnails and metadata, shown on the status screen.
 - `GET /thumb/<dropbox id>/<version>/sm|lg` (session required; the photo list gives `dropboxId` and `thumbVersion`)
   streams `thumbs/<dropbox id>/<size>.jpg` from R2 without asking the Library, `Cache-Control: private, max-age=31536000,
   immutable`, ETag from the version, 404 if the object's stored version differs. `GET /api/photos/<id>/original`

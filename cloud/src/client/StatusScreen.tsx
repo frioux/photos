@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { CaptionStatus, QueueDepth, Status, User, WorkState } from "../shared/types";
+import type { CaptionStatus, QueueDepth, Rate, Status, User, WorkState } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -7,7 +7,7 @@ import { go } from "./router";
 
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
-function Counts({ title, counts }: { title: string; counts: Partial<Record<WorkState, number>> }) {
+function Counts({ title, counts, rate }: { title: string; counts: Partial<Record<WorkState, number>>; rate?: Rate }) {
   return (
     <section class="card">
       <h2>{title}</h2>
@@ -19,6 +19,16 @@ function Counts({ title, counts }: { title: string; counts: Partial<Record<WorkS
           </li>
         ))}
         {Object.keys(counts).length === 0 && <li class="muted">Nothing yet.</li>}
+        {rate?.perMinute != null && (
+          <li>
+            <span>Recently</span>
+            <b>
+              {count(rate.perMinute)}/min
+              {rate.dropboxMs !== null && `, Dropbox call ${count(rate.dropboxMs)} ms`}
+              {rate.r2Ms !== null && `, R2 write ${count(rate.r2Ms)} ms`}
+            </b>
+          </li>
+        )}
       </ul>
     </section>
   );
@@ -199,8 +209,8 @@ export function StatusScreen({ user }: { user: User }) {
               </ul>
               {status.lastError && <p class="error">{status.lastError}</p>}
             </section>
-            <Counts title="Thumbnails" counts={status.thumbs} />
-            <Counts title="Dates and places" counts={status.meta} />
+            <Counts title="Thumbnails" counts={status.thumbs} rate={status.rates.thumbs} />
+            <Counts title="Dates and places" counts={status.meta} rate={status.rates.meta} />
             {failures > 0 && (
               <section class="card stack">
                 <h2>Failed ({count(failures)})</h2>

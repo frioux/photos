@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   AutoMerge, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
-  RpcResponse, RunnerReport, RunnerStatus, Status, WorkState,
+  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WorkState,
 } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
@@ -23,18 +23,31 @@ const OAUTH_TTL = 10 * 60_000;
 const MAX_FAILURES = 5;
 const MAX_PREFIXES = 100;
 
-// Thumbnails: each alarm fetches THUMB_BATCH photos in one get_thumbnail_batch call, two entries (lg and sm) per
-// photo. A 2048 px JPEG is usually 0.3 to 1.5 MB, 4/3 as much in base64, and the reply is held as bytes, as a
-// string and as parsed JSON at once; four photos keep that well inside the 128 MB isolate even for large
-// files, and the reply is capped at THUMB_MAX_RESPONSE (bigger replies are retried one photo at a time).
-const THUMB_BATCH = 4;
-const THUMB_MAX_RESPONSE = 16 * 1024 * 1024;
+// Thumbnails: an alarm runs THUMB_LANES lanes side by side, each fetching THUMB_BATCH photos per
+// get_thumbnail_batch call (two entries, lg and sm, per photo) and then writing them to R2.
+//
+// Memory, worst case, for the 128 MB isolate. A reply of R bytes (base64 JSON) is held as read chunks, the joined
+// bytes, the decoded string, the parsed object's strings and the decoded JPEGs (0.75 R): its peak is about 3R
+// and, with the garbage collector lagging, we plan for 4R. R is capped at THUMB_MAX_RESPONSE = 6 MB (a bigger
+// reply is retried one photo at a time), so a lane peaks at 24 MB and three lanes at 72 MB, about 25 MB more for
+// the isolate itself (code, SQLite, the other stages) is under 100 MB. Typically a 2048 px JPEG is 0.3 to 1.5 MB,
+// so three photos are 1.2 to 6 MB of base64 (the 640 px ones add ~3%): usually 4 to 5 MB, 50 MB for three lanes.
+// Connections (6 at once per Worker): a lane holds one connection at a time, either its Dropbox call or one R2
+// write (the two writes of a lane are serial, never together), so thumbnails use at most THUMB_LANES = 3 and
+// metadata META_LANES = 3, 6 in all; the sync listing and captions run before and after, never alongside.
+// Lanes beat splitting sizes into their own calls: sm is ~3% of the bytes, so a 25-photo sm call would save
+// memory nothing and cost atomicity (done needs both sizes), while a lane keeps both sizes of a photo together.
+const THUMB_LANES = 3;
+const THUMB_BATCH = 3;
+const THUMB_MAX_RESPONSE = 6 * 1024 * 1024;
 // Dropbox does not convert files over 20 MB, so they are not even asked about.
 const THUMB_MAX_SOURCE = 20 * 1024 * 1024;
-// Metadata: one get_metadata call per file; META_UNIT files per alarm, META_LANES at a time (Dropbox's
-// advice, and under the 6 simultaneous connections a Worker may hold).
+// Metadata: one get_metadata call per file; META_UNIT files per unit, META_LANES at a time (see the connections above).
 const META_UNIT = 16;
-const META_LANES = 4;
+const META_LANES = 3;
+// Throughput, kept as per-minute buckets in sync_state: the last RATE_KEEP minutes are stored, the last RATE_WINDOW read.
+const RATE_KEEP = 10;
+const RATE_WINDOW = 5;
 // Media info Dropbox is still computing is asked for again later, this many times (10 minutes apart, growing).
 const META_TRIES = 5;
 const META_WAIT = 10 * 60_000;
@@ -86,6 +99,7 @@ const folderRange = (p: string) => [p + "/", p + "0"];
 
 const SORT_AT = "COALESCE(taken_at, server_modified)";
 
+interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
 type Stage = "sync" | "trash" | "thumb" | "meta";
 
 const thumbKeys = (dropboxId: string) => [`thumbs/${dropboxId}/lg.jpg`, `thumbs/${dropboxId}/sm.jpg`];
@@ -334,17 +348,28 @@ export class Library extends DurableObject<Env> {
       if (dropbox && this.getState("want_sync")) await once("sync", () => this.syncStep(dropbox));
       if (!halt) await once("trash", () => this.trashStep());
       if (dropbox && !halt && !this.getState("work_stopped")) {
-        // Thumbnails (one batch in flight, for memory) and metadata (its lanes) hit different Dropbox hosts, so
+        // Thumbnails (THUMB_LANES lanes) and metadata (its own lanes inside a unit) hit different Dropbox hosts, so
         // they run side by side, each unit after unit until the budget is spent, nothing is left or something fails.
+        // Lanes of a stage share this alarm's claim set, so no two take the same photo. The claims live only as long
+        // as the alarm: the truth is thumb_state, which stays 'pending' until both sizes are in R2, so a restart
+        // just asks again. A rate limit or revoked link halts every lane at once; any other lane error stops the
+        // stage's lanes and is reported once, so five rounds of failure still mean five rounds, not fifteen.
         const deadline = Date.now() + this.workBudgetMs;
-        const loop = async (stage: "thumb" | "meta", unit: () => Promise<boolean>) => {
-          try {
-            while (!halt && (await unit()) && Date.now() < deadline);
-          } catch (e) {
-            stopped(stage, e);
-          }
+        const claimed = new Set<number>();
+        const loop = async (stage: "thumb" | "meta", lanes: number, unit: () => Promise<boolean>) => {
+          let err: unknown = null;
+          const lane = async () => {
+            try {
+              while (!halt && err === null && (await unit()) && Date.now() < deadline);
+            } catch (e) {
+              if (e instanceof RateLimited || e instanceof LinkRevoked) halt = true;
+              if (err === null || (e instanceof RateLimited && !(err instanceof RateLimited))) err = e;
+            }
+          };
+          await Promise.all(Array.from({ length: lanes }, lane));
+          if (err !== null) stopped(stage, err);
         };
-        await Promise.all([loop("thumb", () => this.thumbStep(dropbox)), loop("meta", () => this.metaStep(dropbox))]);
+        await Promise.all([loop("thumb", THUMB_LANES, () => this.thumbStep(dropbox, claimed)), loop("meta", 1, () => this.metaStep(dropbox))]);
         // A step that succeeded beside one that failed must not wipe the failure from the status.
         if (lastError !== null) this.setState("last_error", lastError);
       }
@@ -522,13 +547,41 @@ export class Library extends DurableObject<Env> {
     }
   }
 
+  // ---- throughput ----
+  // Adds to this minute's bucket for a stage (the last RATE_KEEP minutes are kept, as JSON in sync_state).
+  private tally(stage: "thumb" | "meta", add: Partial<Bucket>): void {
+    const minute = Math.floor(Date.now() / 60_000);
+    const kept = (JSON.parse(this.getState(`rate_${stage}`) ?? "[]") as Bucket[]).filter((b) => b.minute > minute - RATE_KEEP);
+    let b = kept.find((x) => x.minute === minute);
+    if (!b) kept.push((b = { minute, photos: 0, calls: 0, dropboxMs: 0, puts: 0, r2Ms: 0 }));
+    for (const k of Object.keys(add) as (keyof Bucket)[]) b[k] += add[k]!;
+    this.setState(`rate_${stage}`, JSON.stringify(kept));
+  }
+
+  // Photos a minute over the last RATE_WINDOW minutes (counted from the first minute with work in it), and the
+  // average milliseconds of a Dropbox call and of an R2 write; null where nothing was measured.
+  private rate(stage: "thumb" | "meta"): Rate {
+    const minute = Math.floor(Date.now() / 60_000);
+    const recent = (JSON.parse(this.getState(`rate_${stage}`) ?? "[]") as Bucket[]).filter((b) => b.minute > minute - RATE_WINDOW);
+    if (!recent.length) return { perMinute: null, dropboxMs: null, r2Ms: null };
+    const sum = (k: keyof Bucket) => recent.reduce((t, b) => t + b[k], 0);
+    const span = minute - Math.min(...recent.map((b) => b.minute)) + 1;
+    return {
+      perMinute: Math.round(sum("photos") / span),
+      dropboxMs: sum("calls") ? Math.round(sum("dropboxMs") / sum("calls")) : null,
+      r2Ms: sum("puts") ? Math.round(sum("r2Ms") / sum("puts")) : null,
+    };
+  }
+
   // ---- thumbnails ----
-  // Up to THUMB_BATCH pending photos in one Dropbox call: a 2048 px and a 640 px JPEG each, written to R2.
-  private async thumbStep(dropbox: Dropbox): Promise<boolean> {
+  // Up to THUMB_BATCH pending photos nobody else in this alarm has claimed, in one Dropbox call: a 2048 px and a
+  // 640 px JPEG each, written to R2. Reading and claiming happen with no await between, so lanes cannot overlap.
+  private async thumbStep(dropbox: Dropbox, claimed: Set<number>): Promise<boolean> {
     const rows = this.rows(
       "SELECT id, dropbox_id, size, content_hash, rev FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL ORDER BY id LIMIT ?",
-      THUMB_BATCH,
-    );
+      THUMB_BATCH + claimed.size,
+    ).filter((r) => !claimed.has(r.id as number)).slice(0, THUMB_BATCH);
+    for (const r of rows) claimed.add(r.id as number);
     const todo: Row[] = [];
     for (const r of rows) {
       if ((r.size as number) > THUMB_MAX_SOURCE) await this.thumbOutcome(r, "unsupported", "larger than 20 MB, which Dropbox does not convert");
@@ -568,6 +621,7 @@ export class Library extends DurableObject<Env> {
 
   private async thumbCall(dropbox: Dropbox, rows: Row[]): Promise<void> {
     let results: ThumbResult[];
+    const began = Date.now();
     try {
       results = await dropbox.thumbnails(
         rows.flatMap((r) => [{ id: r.dropbox_id as string, size: "w2048h1536" as const }, { id: r.dropbox_id as string, size: "w640h480" as const }]),
@@ -578,13 +632,16 @@ export class Library extends DurableObject<Env> {
       if (e instanceof ResponseTooLarge && rows.length === 1) return this.thumbOutcome(rows[0], "unsupported", "thumbnail too large to fetch");
       throw e;
     }
+    this.tally("thumb", { calls: 1, dropboxMs: Date.now() - began });
     for (const [i, r] of rows.entries()) {
       const [lg, sm] = [results[2 * i], results[2 * i + 1]];
       if ("jpeg" in lg && "jpeg" in sm) {
         const [lgKey, smKey] = thumbKeys(r.dropbox_id as string);
         const put = { httpMetadata: { contentType: "image/jpeg" }, customMetadata: { version: thumbVersion(r.content_hash, r.rev) } };
+        const wrote = Date.now();
         await this.env.BUCKET.put(lgKey, lg.jpeg, put);
         await this.env.BUCKET.put(smKey, sm.jpeg, put);
+        this.tally("thumb", { puts: 2, r2Ms: Date.now() - wrote, photos: 1 });
         await this.thumbOutcome(r, "done", null);
       } else {
         const bad = ("error" in lg ? lg : sm) as { error: string; unsupported: boolean };
@@ -622,7 +679,10 @@ export class Library extends DurableObject<Env> {
     const lane = async () => {
       for (let r = queue.shift(); r && !stop && (worked > 0 || bad.length < META_LANES); r = queue.shift()) {
         try {
-          this.metaOutcome(r, await dropbox.metadata(r.dropbox_id as string));
+          const began = Date.now();
+          const md = await dropbox.metadata(r.dropbox_id as string);
+          this.tally("meta", { calls: 1, dropboxMs: Date.now() - began, photos: 1 });
+          this.metaOutcome(r, md);
           worked++;
         } catch (e) {
           if (e instanceof RateLimited || e instanceof LinkRevoked) stop ??= e;
@@ -1037,6 +1097,7 @@ export class Library extends DurableObject<Env> {
       queues: this.work.depths({ render: renderFailed, faces: counts.faces.failed ?? 0 }),
       people: this.faces.stats(),
       captions: this.captions.status(),
+      rates: { thumbs: this.rate("thumb"), meta: this.rate("meta") },
       failed: this.rows(
         `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, caption_state, error, meta_error, render_error, face_error, caption_error FROM photos
          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')

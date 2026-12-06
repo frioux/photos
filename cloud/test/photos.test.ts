@@ -39,8 +39,8 @@ describe("thumbnails", () => {
   it("writes the large and small JPEG for each photo, a few photos per call, and marks them done", async () => {
     const fake = await crawl(["a", "b", "c", "d", "e"].map((n) => file(n, `/p/${n}.jpg`)));
     const thumbCalls = fake.all.filter((c) => c.route === "get_thumbnail_batch");
-    // Four photos (eight entries: large and small each) in the first call, the last one in the second.
-    expect(thumbCalls.map((c) => c.ids!.length)).toEqual([8, 2]);
+    // Lanes claim three photos (six entries: large and small each) and the remaining two, side by side.
+    expect(thumbCalls.map((c) => c.ids!.length)).toEqual([6, 4]);
     expect(thumbCalls[0].ids!.slice(0, 2)).toEqual(["id:a", "id:a"]);
     expect(await keys()).toEqual(["a", "b", "c", "d", "e"].flatMap((n) => [`thumbs/id:${n}/lg.jpg`, `thumbs/id:${n}/sm.jpg`]));
     expect(await text("thumbs/id:a/lg.jpg")).toBe(thumbBytes("id:a", "w2048h1536"));
@@ -112,7 +112,7 @@ describe("thumbnails", () => {
 
   it("splits a batch whose reply is over the cap into single photos", async () => {
     const fake = await crawl([file("a", "/a.jpg"), file("b", "/b.jpg")], (f) => {
-      f.on.thumbs = (entries) => (entries.length > 2 ? new Response("x".repeat(17 * 1024 * 1024)) : allThumbs()(entries));
+      f.on.thumbs = (entries) => (entries.length > 2 ? new Response("x".repeat(7 * 1024 * 1024)) : allThumbs()(entries));
     });
     expect(fake.all.filter((c) => c.route === "get_thumbnail_batch").map((c) => c.ids!.length)).toEqual([4, 2, 2]);
     expect(await status()).toMatchObject({ thumbs: { done: 2 } });
@@ -169,8 +169,8 @@ describe("thumbnails", () => {
     expect(await alarmAt()).toBeGreaterThan(Date.now());
     expect(await libraryRows("SELECT COUNT(*) AS n FROM photos WHERE thumb_state = 'pending'")).toEqual([{ n: 6 }]); // nothing blamed yet
     for (let i = 0; i < 5; i++) await fire();
-    // Five rounds with nothing succeeding: the first four photos are marked failed (retryable), the rest go on.
-    expect(await libraryRows("SELECT dropbox_id FROM photos WHERE thumb_state = 'failed' ORDER BY id")).toEqual(["a", "b", "c", "d"].map((n) => ({ dropbox_id: `id:${n}` })));
+    // Five rounds with nothing succeeding: the first three photos are marked failed (retryable), the rest go on.
+    expect(await libraryRows("SELECT dropbox_id FROM photos WHERE thumb_state = 'failed' ORDER BY id")).toEqual(["a", "b", "c"].map((n) => ({ dropbox_id: `id:${n}` })));
     expect((await row("a")).error).toContain("503");
     expect(await row("e")).toMatchObject({ thumb_state: "pending" });
   });
@@ -183,7 +183,7 @@ describe("thumbnails", () => {
     expect((await row("bad")).error).toContain("500");
     expect(await status()).toMatchObject({ thumbs: { done: 3, failed: 1 }, lastError: null });
     // The batch, then one call per photo.
-    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch").map((c) => c.ids!.length)).toEqual([8, 2, 2, 2, 2]);
+    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch").map((c) => c.ids!.length)).toEqual([6, 2, 2, 2, 2]);
     expect(await alarmAt()).toBeNull(); // no backoff, nothing stalled
     // Retry from the status screen puts it back; it fails alone again without holding anything up.
     const editor = await signIn("Ed", "editor");
@@ -256,14 +256,14 @@ describe("the work budget", () => {
       l.workBudgetMs = 0;
       await l.requestSync();
       await state.storage.deleteAlarm();
-      await l.alarm(); // the listing, then one unit of each
-      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(1);
+      await l.alarm(); // the listing, then one unit of each (one per thumbnail lane)
+      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(3);
       expect(fake.all.filter((c) => c.route === "get_metadata")).toHaveLength(10);
       expect(await state.storage.getAlarm()).not.toBeNull();
       await state.storage.deleteAlarm();
       l.workBudgetMs = 20_000;
       await l.alarm(); // everything that is left, in one alarm
-      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(3);
+      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(4);
       expect(l.status()).toMatchObject({ thumbs: { done: 10 }, meta: { done: 10 } });
       expect(await state.storage.getAlarm()).toBeNull();
     });
@@ -276,7 +276,7 @@ describe("the work budget", () => {
     await sync();
     const at = (await alarmAt())!;
     expect(at - Date.now()).toBeGreaterThan(60_000);
-    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(1);
+    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(3); // one per lane, none after
     expect(await status()).toMatchObject({ thumbs: { pending: 10 }, meta: { pending: 10 } });
   });
 });
@@ -353,7 +353,7 @@ describe("capture time, place and size", () => {
     expect(fake.all.filter((c) => c.ids?.[0] === "id:a")).toHaveLength(6); // five metadata calls, one thumbnail call
   });
 
-  it("asks at most four at a time", async () => {
+  it("asks at most three at a time", async () => {
     let live = 0;
     let peak = 0;
     const entries = Array.from({ length: 10 }, (_, i) => file(`p${i}`, `/p${i}.jpg`));
@@ -365,7 +365,7 @@ describe("capture time, place and size", () => {
       };
     });
     expect(await status()).toMatchObject({ meta: { done: 10 } });
-    expect(peak).toBe(4);
+    expect(peak).toBe(3);
   });
 
   it("marks a file Dropbox no longer has as failed", async () => {
@@ -594,5 +594,79 @@ describe("status and retry", () => {
     });
     const owner = await signIn("Owner", "owner");
     expect((await call("POST", "/api/status/retry", undefined, owner.cookie)).status).toBe(200);
+  });
+});
+
+describe("thumbnail lanes", () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => file(`p${i}`, `/p/${i}.jpg`));
+  const slow = <T,>(v: T) => new Promise<T>((done) => setTimeout(() => done(v), 10));
+  const batchCalls = (fake: ReturnType<typeof fakeDropbox>) => fake.all.filter((c) => c.route === "get_thumbnail_batch");
+
+  it("runs three batches at once and never fetches a photo twice", async () => {
+    let live = 0;
+    let peak = 0;
+    const fake = await crawl(many(20), (f) => {
+      f.on.thumbs = async (entries) => {
+        live++;
+        peak = Math.max(peak, live);
+        const res = await slow(allThumbs()(entries));
+        live--;
+        return res;
+      };
+    });
+    expect(peak).toBe(3);
+    const asked = batchCalls(fake).flatMap((c) => c.ids!.filter((_, i) => i % 2 === 0));
+    expect(asked).toHaveLength(20);
+    expect(new Set(asked).size).toBe(20);
+    expect(await status()).toMatchObject({ thumbs: { done: 20 } });
+    expect(await keys()).toHaveLength(40);
+  });
+
+  it("halts every lane on a rate limit and re-arms for Retry-After", async () => {
+    const fake = await crawl(many(30), (f) => {
+      f.on.thumbs = async () => slow(new Response("{}", { status: 429, headers: { "Retry-After": "120" } }));
+      f.on.metadata = () => fileInfo();
+    });
+    expect(batchCalls(fake)).toHaveLength(3); // the lanes in flight when it hit; no fourth call
+    expect((await alarmAt())! - Date.now()).toBeGreaterThan(100_000);
+    expect(await status()).toMatchObject({ thumbs: { pending: 30 } });
+    expect((await status()).lastError).toContain("rate limit");
+  });
+
+  it("keeps a failing photo from failing the photos in the other lanes", async () => {
+    const fake = await crawl([...many(5), file("bad", "/bad.jpg"), ...["x", "y", "z"].map((n) => file(n, `/${n}.jpg`))], (f) => {
+      f.on.thumbs = async (entries) => slow(entries.some((e) => e.path === "id:bad") ? new Response("boom", { status: 500 }) : allThumbs()(entries));
+    });
+    expect(await status()).toMatchObject({ thumbs: { done: 8, failed: 1 }, lastError: null });
+    expect(await row("bad")).toMatchObject({ thumb_state: "failed" });
+    expect(await alarmAt()).toBeNull();
+    // Each photo asked about in a batch call, or alone after its batch failed: none more than twice.
+    const asked = batchCalls(fake).flatMap((c) => c.ids!.filter((_, i) => i % 2 === 0));
+    const times = new Map<string, number>();
+    for (const id of asked) times.set(id, (times.get(id) ?? 0) + 1);
+    expect(Math.max(...times.values())).toBeLessThanOrEqual(2);
+  });
+
+  it("is done only when both sizes are in R2", async () => {
+    await crawl(many(7), (f) => {
+      // Only the small size of p4 fails.
+      f.on.thumbs = (entries) => thumbEntries(entries.map((e) => (e.path === "id:p4" && e.size === "w640h480" ? thumbFail("path", "not_found") : thumbOk(e.path, e.size))));
+    });
+    expect(await row("p4")).toMatchObject({ thumb_state: "failed" });
+    expect(await keys()).not.toContain("thumbs/id:p4/lg.jpg");
+    expect(await status()).toMatchObject({ thumbs: { done: 6, failed: 1 } });
+  });
+
+  it("reports photos a minute and the time of a Dropbox call and an R2 write", async () => {
+    expect((await status()).rates).toEqual({ thumbs: { perMinute: null, dropboxMs: null, r2Ms: null }, meta: { perMinute: null, dropboxMs: null, r2Ms: null } });
+    await crawl(many(12));
+    const { thumbs, meta } = (await status()).rates;
+    expect(thumbs.perMinute).toBeGreaterThan(0);
+    expect(thumbs.perMinute).toBeLessThanOrEqual(12);
+    expect(thumbs.dropboxMs).not.toBeNull();
+    expect(thumbs.r2Ms).not.toBeNull();
+    expect(meta.perMinute).toBeGreaterThan(0);
+    expect(meta.dropboxMs).not.toBeNull();
+    expect(meta.r2Ms).toBeNull();
   });
 });
