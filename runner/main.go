@@ -25,6 +25,7 @@ commands:
   index <files or dirs>        decode, faces, image embedding, optional caption; JSON
   faces-eval <dir>             compare face models on a dir with one subfolder per person
   faces-audit [flags]          read-only report on the library's faces, dates and lookalikes ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN)
+  faces-sim [flags]            read-only replay of the same-photo and same-time rules on the library's faces (not used by run yet)
   search <dir> "<query>"       rank images by text with SigLIP 2
   render <file>                write the lg (2048 px) and sm (640 px) JPEGs
   run [flags]                  claim work from the Worker ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN) and do it
@@ -47,6 +48,8 @@ func main() {
 		err = cmdIndex(ctx, args)
 	case "faces-audit":
 		err = cmdFacesAudit(ctx, args)
+	case "faces-sim":
+		err = cmdFacesSim(ctx, args)
 	case "faces-eval":
 		err = cmdFacesEval(ctx, args)
 	case "search":

@@ -18,7 +18,8 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `faces` | SCRFD detection, 5-point alignment, embedding, 160 px crops, swappable recognition models |
 | `siglip` | SigLIP 2 image/text embeddings and the sentencepiece tokenizer |
 | `caption` | supervised `llama-server` child, caption + tags parsing |
-| `cluster` | brute-force cosine search, nearest-neighbour assignment (three tiers), clustering of unassigned faces, person-to-person similarity |
+| `cluster` | brute-force cosine search, nearest-neighbour assignment (three tiers), clustering of unassigned faces, person-to-person similarity; the same-photo and same-time variants of all of those (`constrained.go`, not used by `run` yet) |
+| `sim` | replays the constrained rules on a mirror of the library in memory and measures them (`faces-sim`) |
 | `faceeval` | same/different distributions, top-1, cluster purity and fragmentation |
 | `pipeline` | per-file stages with timings |
 | `cloud` | the Worker protocol: RPC over the hibernating WebSocket (reconnect with backoff, HTTP fallback), byte routes, capped downloads |
@@ -142,6 +143,27 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
   sampled down to that by a hash of a counter, the same sample every time; the alike pairs are chosen by `Similarities` with a floor
   of 0.2, the best 5 x `-top` (at least 200) scored exactly on a sample of up to 400 faces of the smaller person. Work is spread
   over all cores; 150,000 faces take a few seconds of compute after the pull.
+- `faces-sim` replays the same-photo and same-time rules (below) on the library, in memory, and reports what they would have done. It
+  reads the mirror exactly as `faces-audit` does (same `-data`, so the same cache; `-offline` on either command uses the cache with
+  no call to the Worker and no credentials; otherwise only the three Pulls). It writes nothing anywhere and `run` does not use these
+  rules yet. Steps: (1) `-dissolve all|twice>=N|id,id` (default `twice>=3`) makes every automatically assigned face of those people
+  unassigned; faces a user placed stay, people stay (possibly empty). (2) `-holdout` (default 0.5) of the photos with two or more faces,
+  by a hash of the photo id, are hidden from the same-photo rules (also from the shared-photo count of merges) and used only to score.
+  (3) Rounds (`-rounds`, default 4) of: constrained assignment of unassigned faces to people, best proposal first with a re-check
+  per photo; constrained clustering of what is left into new groups; constrained merging of people and groups; until nothing changes.
+  (4) The report: parameters; where the dissolved faces went (an existing person, a new group, nowhere), how many destinations cover
+  50/80/90/95% of them, the sizes of the new groups; for each dissolved person the top 15 destinations with the date span of each;
+  violations (below); the merges applied and the 20 lowest scoring. A violation is a pair of faces of a held-out photo, under `dupsim`
+  cosine, that ended in one person or group; the rate is over all held-out pairs where both faces are assigned, shown over all faces
+  and over pairs with a dissolved face, and for the library as it is now, with the number of photos that have a person twice before
+  and after. Every parameter flag takes a comma-separated list and the command runs each combination, one summary row each
+  (`-window 0,180,365,730` in days, 0 = off; `-samephoto on,off`; `-dupsim`, `-minsim`, `-k`, `-mutual on,off`, `-assign-k`,
+  `-assign-minsim`, `-merge` (0 = no merging), `-maxshared`, `-sharedfrac`, `-cohesion`, `-undated keep,skip`); neighbour
+  searches that two combinations share are done once. With the same-photo rule off only the first `-dupsim` is run (it then only
+  sets the cosine violations are counted at). `-samephoto off -window 0` is the control: the old rules. Only faces with a trusted
+  date (`mirror.Face.DateTrusted`) are dated; the rest are undated. About 100 s a run on 75,000 faces and 12 cores.
+  `runner faces-sim -data DIR -offline -window 0,365 -samephoto off,on -json out.json`
+
 - `search` embeds every image under the dir each time (no cache) and ranks them against the query.
 
 ### Assignment and clustering rules (`internal/cluster`)
@@ -164,6 +186,33 @@ unnamed group keeps gaining faces by its own rule. A face in an anchored person 
 only to another anchored person, so provisional groups never pull a face out of someone a user cares
 about. Unit tests with synthetic vectors (`cluster/matcher_test.go`, and a reassign pass against the fake
 Worker): a fragment of eight faces of a named person is absorbed; a group of a different person is not.
+
+### Same-photo and same-time rules (`cluster/constrained.go`, not used by `run` yet)
+
+Two things the rules above ignore. *Same photo*: two faces in one photo are different people unless their cosine reaches `DupSim`
+(about 0.6; then it is the same face twice: a mirror, a photo of a photo, one face found twice). *Same time*: a face is shown to be a
+person by that person's faces dated within `Window` (about 12 months) of its photo, since siblings look alike at one age but are
+never the same age on one day. Each face carries `cluster.Meta{Photo, Taken}`; `Taken` is the zero time when unknown (use only
+trusted dates), `Photo` 0 means unknown (the face is alone in its photo). `cluster.Constraints{Window, DupSim, NoUndated}`: a zero
+`Window` or `DupSim` switches that rule off; an undated face is compared with every face unless `NoUndated`. With no dates and no
+photo ids the results are the plain rules' (tested).
+
+- `KNN(vecs, meta, KNNOptions) [][]Neighbor`: each face's K nearest within the window, spread over the cores, `Stop` honoured.
+  `ClusterLinks(vecs, meta, knn, ConstrainedOptions)` then links mutual (or `Either`) neighbours with cosine at least `MinSim`
+  strongest first, and refuses a link when the joined component would hold two faces of one photo under `DupSim` (per-component
+  photo to faces maps, the small merged into the large); `ClusterConstrained` is both. 30,000 faces take well under a minute.
+- `Matcher.MatchConstrained(q, Meta, current, AssignOptions, Constraints, *Occupancy)` is `Match` where the neighbours of a dated
+  face are the assigned faces within the window (`Assigned.Meta` carries their dates) and a person with a different face of the same photo
+  (per the `Occupancy`, built by `NewOccupancy(assigned)`) is never proposed. Several unassigned faces of a photo may want one person:
+  `Occupancy.Accept(proposals, dupSim)` applies proposals best score first, re-checking each against what the person has in the
+  photo by then, and returns those that stand.
+- `MergeScores([]DatedPerson, MergeScoreOptions) []MergeScore` takes the pairs `Similarities` finds on the plain rule and scores them
+  again: S's faces to their best 3 cosines in T within the window (faces with no counterpart are left out and counted), the same from T,
+  the pair's score the lower of the two means, with the faces that took part, the photos the two share with a non-duplicate pair, each
+  side's photos, and each side's own cohesion (best 3 to its own other faces within the window, not of the same photo).
+  `PickMerges(pairs, MergeLimits)` picks merges: minimum score, most shared photos (absolute and as a share of the smaller side's
+  photos), minimum faces taking part, cross score at least a share of the higher cohesion, margin over each unanchored person's
+  runner-up, two anchored people never, each person once per pass.
 
 ### Similar people (`cluster.Similarities`)
 
