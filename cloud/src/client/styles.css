@@ -189,9 +189,12 @@ select.input { appearance: auto; }
 .score { font-size: 12px; }
 .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .side { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; text-align: center; }
-.side .square { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: var(--card); display: block; }
+.facebtn { padding: 0; border: 0; background: none; cursor: pointer; display: block; flex: none; }
+.facebtn img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: var(--card); }
+.side .square { width: 100%; aspect-ratio: 1; border-radius: 12px; background: var(--card); display: block; }
+.side .square img { border-radius: 12px; }
 .side .more { display: flex; gap: 6px; width: 100%; }
-.side .more img { flex: 1; min-width: 0; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: var(--card); }
+.side .more .facebtn { flex: 1; min-width: 0; }
 .side .name { font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sides.small { max-width: 360px; margin: 0 auto; width: 100%; }
 .sides.small .side .more { display: none; }
@@ -200,6 +203,8 @@ select.input { appearance: auto; }
 .review .actions { display: flex; flex-direction: column; gap: 10px; }
 .review .key { display: none; opacity: 0.7; }
 @media (hover: hover) { .review .key { display: inline; } }
-.automerge { display: flex; align-items: center; gap: 10px; }
+.item.automerge { gap: 6px; }
+.automerge .moved { display: flex; align-items: center; gap: 6px; }
+.automerge .moved .facebtn { width: 44px; }
 .block { display: block; }
 .review .sides { max-width: 520px; margin: 0 auto; width: 100%; }

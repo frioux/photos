@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { AutoMerge, FaceCorrectionResult, PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, User } from "../shared/types";
+import type { AutoMerge, FaceCorrectionResult, FaceRef, PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, User } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { differentPair, mergePair, percent, Side } from "./merge";
+import { PhotoViewer } from "./Lightbox";
+import { differentPair, FaceButton, mergePair, percent, Side } from "./merge";
 import { Crop, PersonList, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
 import { go, navigate } from "./router";
@@ -19,8 +20,9 @@ function Card({ p }: { p: PersonSummary }) {
   );
 }
 
-// What the runner merged by itself lately, each with an Undo; the owner can turn the merging off.
-function AutoMerges({ user, onUndone }: { user: User; onUndone: () => void }) {
+// What the runner merged by itself lately: the faces that moved (each opens its photo) and who they joined, with an
+// Undo; the owner can turn the merging off.
+function AutoMerges({ user, onUndone, onOpen }: { user: User; onUndone: () => void; onOpen: (f: FaceRef) => void }) {
   const [state, setState] = useState<{ enabled: boolean; merges: AutoMerge[] } | null>(null);
   const [error, setError] = useState("");
   const load = () =>
@@ -47,17 +49,25 @@ function AutoMerges({ user, onUndone }: { user: User; onUndone: () => void }) {
       {state.merges.length === 0 && <p class="muted">Nothing lately.</p>}
       <ul class="list">
         {state.merges.map((m) => (
-          <li key={m.id} class="item automerge">
-            <Crop id={m.into.coverFaceId} />
-            <span class="grow">
-              {m.faces} {m.faces === 1 ? "face" : "faces"} joined <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)}>{personLabel(m.into)}</a>
-              <span class="muted block">
-                {percent(m.score)} alike, {new Date(m.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+          <li key={m.id} class="item col automerge">
+            <div class="moved">
+              {m.moved.map((f) => <FaceButton key={f.id} face={f} onOpen={onOpen} />)}
+              {m.moved.length > 0 && <span class="muted" aria-label="joined">&rarr;</span>}
+              <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)} aria-label={personLabel(m.into)}>
+                <Crop id={m.into.coverFaceId} size={44} />
+              </a>
+            </div>
+            <div class="row center-y">
+              <span class="grow">
+                {m.faces} {m.faces === 1 ? "face" : "faces"} joined <a href={`/people/${m.into.id}`} onClick={go(`/people/${m.into.id}`)}>{personLabel(m.into)}</a>
+                <span class="muted block">
+                  {percent(m.score)} alike, {new Date(m.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                </span>
               </span>
-            </span>
-            <button class="btn small" onClick={() => void act(() => api("POST", `/api/auto-merges/${m.id}/undo`, {}))}>
-              Undo
-            </button>
+              <button class="btn small" onClick={() => void act(() => api("POST", `/api/auto-merges/${m.id}/undo`, {}))}>
+                Undo
+              </button>
+            </div>
           </li>
         ))}
       </ul>
@@ -75,6 +85,7 @@ export function PeopleScreen({ user }: { user: User }) {
   const [data, setData] = useState<PeopleResponse | null>(null);
   const [hidden, setHidden] = useState(false);
   const [error, setError] = useState("");
+  const [viewing, setViewing] = useState<FaceRef | null>(null);
   const reload = () =>
     loadPeople(true)
       .then(setData)
@@ -107,7 +118,7 @@ export function PeopleScreen({ user }: { user: User }) {
                 Review possible matches
               </a>
             )}
-            {edit && <AutoMerges user={user} onUndone={() => void reload()} />}
+            {edit && <AutoMerges user={user} onUndone={() => void reload()} onOpen={setViewing} />}
             <h2>Suggestions</h2>
             {suggested.length === 0 && <p class="muted">No groups of similar faces are waiting. They appear as the runner indexes photos.</p>}
             <div class="people">{suggested.map((p) => <Card key={p.id} p={p} />)}</div>
@@ -118,6 +129,7 @@ export function PeopleScreen({ user }: { user: User }) {
           </>
         )}
       </div>
+      {viewing && <PhotoViewer user={user} face={viewing} onClose={() => setViewing(null)} />}
     </div>
   );
 }
@@ -137,6 +149,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
+  const [viewing, setViewing] = useState<FaceRef | null>(null);
   const similar = useSimilar(edit ? id : null, version);
   const loadingPage = useRef(false);
 
@@ -316,8 +329,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             {similar.slice(0, 3).map((s) => (
               <div key={s.person.id} class="card stack suggestion">
                 <div class="sides small">
-                  <Side person={person} faces={s.mine} />
-                  <Side person={s.person} faces={s.theirs} />
+                  <Side person={person} faces={s.mine} onOpen={setViewing} />
+                  <Side person={s.person} faces={s.theirs} onOpen={setViewing} />
                 </div>
                 <p class="muted center-text">{percent(s.score)} alike</p>
                 <div class="row">
@@ -354,6 +367,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
           </button>
         )}
       </div>
+      {viewing && <PhotoViewer user={user} face={viewing} onClose={() => setViewing(null)} />}
     </div>
   );
 }

@@ -518,8 +518,9 @@ export class FaceStore {
 
   // Merges each of `from` into `target`: their faces move (keeping who decided), the names of rejections follow,
   // and an unnamed target takes the first named source's name. The sources are deleted. "Different people"
-  // decisions about a source pass to the target, and the similarity pairs of both are dropped (they are out of
-  // date). A user's merge wants a reassign pass; an automatic one (`auto`, applied for a runner's proposal) does
+  // decisions about a source pass to the target, and so do its similarity pairs: the target keeps its own and takes
+  // the source's (the higher score where both had one). The scores were taken before the merge, but they still say
+  // who is worth a look until the runner compares people again. A user's merge wants a reassign pass; an automatic one (`auto`, applied for a runner's proposal) does
   // not, and is logged with exactly the faces it moved so it can be undone.
   merge(target: number, from: number[], now: number, auto?: { score: number }): PersonSummary {
     return this.db.tx(() => {
@@ -550,6 +551,17 @@ export class FaceStore {
            WHERE other != ? ORDER BY other`,
           target, target, f, f, f, target,
         );
+        for (const r of this.db.rows("SELECT * FROM person_similarity WHERE person_a = ? OR person_b = ?", f, f)) {
+          const [other, mine, theirs] = r.person_a === f ? [r.person_b as number, r.faces_a, r.faces_b] : [r.person_a as number, r.faces_b, r.faces_a];
+          if (other === target) continue;
+          const swap = other < target;
+          this.db.rows(
+            `INSERT INTO person_similarity (generation, person_a, person_b, score, faces_a, faces_b) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (generation, person_a, person_b) DO UPDATE SET score = excluded.score, faces_a = excluded.faces_a, faces_b = excluded.faces_b
+             WHERE excluded.score > person_similarity.score`,
+            r.generation, swap ? other : target, swap ? target : other, r.score, swap ? theirs : mine, swap ? mine : theirs,
+          );
+        }
         this.forget(f);
         this.db.rows("UPDATE auto_merges SET into_id = ? WHERE into_id = ?", target, f);
         this.db.rows("DELETE FROM people WHERE id = ?", f);
@@ -561,7 +573,6 @@ export class FaceStore {
         }
       }
       this.db.rows("DELETE FROM face_rejections WHERE person_id = ? AND face_id IN (SELECT id FROM faces WHERE person_id = ?)", target, target);
-      this.db.rows("DELETE FROM person_similarity WHERE person_a = ? OR person_b = ?", target, target); // scored before it took the faces
       this.touch(new Set([target]));
       if (!auto) this.markReassign(now);
       return this.person(target)!;

@@ -1,4 +1,4 @@
-import type { AutoMerge, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
+import type { AutoMerge, FaceRef, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
 import type { FaceStore, Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, type Args } from "./rpc";
 
@@ -18,6 +18,7 @@ const SHOWN_FACES = 3;
 // Automatic merges stay in the log (and can be undone) this long; the People screen lists the latest few.
 const MERGE_LOG_KEEP = 30 * 86_400_000;
 const MERGE_LOG_SHOWN = 10;
+const MOVED_SHOWN = 5;
 
 const json = JSON.stringify;
 const IN_LIST = "IN (SELECT value FROM json_each(?))";
@@ -120,12 +121,11 @@ export class Merging {
 
   // ---- reading, for editors ----
 
-  private shown(ids: string, person: PersonSummary): number[] {
-    const mine = this.db
-      .rows(`SELECT id FROM faces WHERE gone = 0 AND person_id = ? AND id ${IN_LIST} ORDER BY det_score DESC`, person.id, ids)
-      .map((r) => r.id as number)
-      .slice(0, SHOWN_FACES);
-    return mine.length ? mine : person.coverFaceId === null ? [] : [person.coverFaceId];
+  // The best `limit` of the faces `ids` that are in the person now; without any, the person's cover.
+  private shown(ids: string, person: PersonSummary, limit = SHOWN_FACES, cover = true): FaceRef[] {
+    let rows = this.db.rows(`SELECT id, photo_id FROM faces WHERE gone = 0 AND person_id = ? AND id ${IN_LIST} ORDER BY det_score DESC LIMIT ?`, person.id, ids, limit);
+    if (!rows.length && cover && person.coverFaceId !== null) rows = this.db.rows("SELECT id, photo_id FROM faces WHERE id = ?", person.coverFaceId);
+    return rows.map((r) => ({ id: r.id as number, photoId: r.photo_id as number }));
   }
 
   // Others like `id`, most alike first, leaving out the hidden and the ones users said are different.
@@ -232,10 +232,11 @@ export class Merging {
 
   recentAutoMerges(): AutoMerge[] {
     return this.db
-      .rows("SELECT id, at, into_id, score, faces FROM auto_merges WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?", MERGE_LOG_SHOWN)
+      .rows("SELECT id, at, into_id, score, faces, face_ids FROM auto_merges WHERE undone_at IS NULL ORDER BY id DESC LIMIT ?", MERGE_LOG_SHOWN)
       .flatMap((r) => {
         const into = this.faces.person(r.into_id as number);
-        return into ? [{ id: r.id as number, at: r.at as number, score: r.score as number, faces: r.faces as number, into }] : [];
+        if (!into) return [];
+        return [{ id: r.id as number, at: r.at as number, score: r.score as number, faces: r.faces as number, into, moved: this.shown(r.face_ids as string, into, MOVED_SHOWN, false) }];
       });
   }
 

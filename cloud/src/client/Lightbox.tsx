@@ -1,11 +1,12 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { FaceCorrectionResult, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
+import type { FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
-import { go } from "./router";
+import { noFilters, timelineUrl } from "./filters";
+import { go, navigate } from "./router";
 
 const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
 
@@ -151,6 +152,8 @@ export function Lightbox(props: {
   onSearch: (q: string) => void;
   // Where the grid tile of the photo that was tapped is, for the picture to grow out of.
   from: DOMRect | null;
+  // A face of the photo to open on: the boxes are shown and this one is picked.
+  face?: number;
   onClose: () => void;
 }) {
   const { user, id, photos, hasMore, loadMore, onMove, onSearch, from, onClose } = props;
@@ -160,13 +163,16 @@ export function Lightbox(props: {
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
   const [error, setError] = useState("");
   const touch = useRef<{ x: number; y: number } | null>(null);
-  const [showFaces, setShowFaces] = useState(false);
-  const [pickedFace, setPickedFace] = useState<number | null>(null);
+  const [showFaces, setShowFaces] = useState(props.face !== undefined);
+  const [pickedFace, setPickedFace] = useState<number | null>(props.face ?? null);
   const [reload, setReload] = useState(0);
+  const started = useRef(false);
 
   useEffect(() => {
     setError("");
-    setPickedFace(null);
+    // Not on the first load: that would drop the face it was opened on.
+    if (started.current) setPickedFace(null);
+    started.current = true;
     let live = true;
     api<PhotoDetail>("GET", `/api/photos/${id}`)
       .then((d) => live && setDetail(d))
@@ -235,7 +241,7 @@ export function Lightbox(props: {
             )}
           </Picture>
         ) : (
-          <p class="muted">{row?.kind === "video" ? "Video: no preview. Open the original to play it." : "No preview available."}</p>
+          row && <p class="muted">{row.kind === "video" ? "Video: no preview. Open the original to play it." : "No preview available."}</p>
         )}
         {prev && (
           <button class="nav left" aria-label="Previous" onClick={() => onMove(prev.id)}>
@@ -309,5 +315,17 @@ export function Lightbox(props: {
         )}
       </div>
     </div>
+  );
+}
+
+const nothing = () => {};
+
+// One photo over whatever screen is showing, opened from a face crop: the boxes are on and that face is picked.
+export function PhotoViewer({ user, face, onClose }: { user: User; face: FaceRef; onClose: () => void }) {
+  return (
+    <Lightbox
+      key={face.id} user={user} id={face.photoId} face={face.id} photos={[]} hasMore={false} loadMore={nothing} onMove={nothing} from={null} onClose={onClose}
+      onSearch={(q) => navigate(timelineUrl({ ...noFilters, q }))}
+    />
   );
 }

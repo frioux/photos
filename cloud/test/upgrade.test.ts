@@ -430,7 +430,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     // The new work runs over the old rows: the similarity list, a refused pair, and an automatic merge with its undo.
     const call = async (method: string, args: unknown) => ((await lib.runnerCall(method, args)) as { result: any }).result;
     expect(await call("SimilarityReplace", { generation: 1, final: true, pairs: [{ person_a: 2, person_b: 1, score: 0.8, faces_a: [3, 4, 1], faces_b: [1] }, { person_a: 1, person_b: 3, score: 0.7, faces_a: [], faces_b: [] }] })).toEqual({ stored: 2, skipped: 0, live: true });
-    expect(lib.similarPeople(1, 10).map((s) => [s.person.id, s.mine, s.theirs])).toEqual([[2, [1], [3, 4]]]); // the hidden one is left out; faces of the other person only
+    expect(lib.similarPeople(1, 10).map((s) => [s.person.id, s.mine.map((f) => f.id), s.theirs.map((f) => f.id)])).toEqual([[2, [1], [3, 4]]]); // the hidden one is left out; faces of the other person only
     const refused = await call("ProposeMerges", { merges: [{ person_a: 1, person_b: 3, score: 0.7 }] });
     expect(refused.refused).toEqual([{ index: 0, reason: "hidden" }]);
     const merged = await call("ProposeMerges", { merges: [{ person_a: 1, person_b: 2, score: 0.8 }] });

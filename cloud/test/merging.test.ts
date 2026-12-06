@@ -38,9 +38,9 @@ describe("SimilarityReplace", () => {
     expect(await replace([pair(b.id, a.id, 0.8, [b.faces[0], a.faces[1]], [a.faces[0]]), pair(a.id, 9999, 0.7), pair(a.id, a.id, 0.9)], true, g1)).toEqual({ stored: 1, skipped: 2, live: true });
     let similar = (await J(await call("GET", `/api/people/${a.id}/similar`, undefined, ed.cookie))).similar as SimilarPerson[];
     expect(similar).toHaveLength(1);
-    expect(similar[0]).toMatchObject({ person: { id: b.id }, score: 0.8, mine: [a.faces[0]], theirs: [b.faces[0]] });
+    expect(similar[0]).toMatchObject({ person: { id: b.id }, score: 0.8, mine: [{ id: a.faces[0], photoId: expect.any(Number) }], theirs: [{ id: b.faces[0] }] });
     similar = (await J(await call("GET", `/api/people/${b.id}/similar`, undefined, ed.cookie))).similar;
-    expect(similar[0]).toMatchObject({ person: { id: a.id }, mine: [b.faces[0]], theirs: [a.faces[0]] });
+    expect(similar[0]).toMatchObject({ person: { id: a.id }, mine: [{ id: b.faces[0] }], theirs: [{ id: a.faces[0] }] });
 
     // A new generation is staged over several calls and invisible until the last one.
     const g2 = ++generation;
@@ -84,7 +84,7 @@ describe("reading similar people and merge suggestions", () => {
     expect(r.similar.map((s: SimilarPerson) => [s.person.id, s.score])).toEqual([[hi.id, 0.9], [mid.id, 0.6]]);
     expect(r.similar[0].person).toMatchObject({ faces: 5, name: null, coverFaceId: expect.any(Number) });
     // With no face given for a side, the cover stands for it.
-    expect(r.similar[0].theirs).toEqual([r.similar[0].person.coverFaceId]);
+    expect(r.similar[0].theirs).toEqual([{ id: r.similar[0].person.coverFaceId, photoId: expect.any(Number) }]);
     expect((await J(await call("GET", `/api/people/${me.id}/similar?limit=1`, undefined, ed.cookie))).similar).toHaveLength(1);
     expect((await call("GET", "/api/people/9999/similar", undefined, ed.cookie)).status).toBe(404);
   });
@@ -107,7 +107,7 @@ describe("reading similar people and merge suggestions", () => {
     expect(pages).toBe(3);
     const key = (x: number, y: number): [number, number] => (x < y ? [x, y] : [y, x]);
     expect(seen).toEqual([key(ann.id, u3.id), key(ann.id, u1.id), key(u1.id, u2.id), key(u2.id, u3.id), key(u1.id, u3.id)]);
-    expect((await page(null)).suggestions[0]).toMatchObject({ score: 0.55, facesA: [expect.any(Number)], facesB: [expect.any(Number)] });
+    expect((await page(null)).suggestions[0]).toMatchObject({ score: 0.55, facesA: [{ id: expect.any(Number), photoId: expect.any(Number) }], facesB: [{ id: expect.any(Number), photoId: expect.any(Number) }] });
     // Decided and hidden pairs are gone from the list.
     await call("POST", `/api/people/${u1.id}/different`, { other: u2.id }, ed.cookie);
     await call("PATCH", `/api/people/${u3.id}`, { hidden: true }, ed.cookie);
@@ -166,13 +166,18 @@ describe("different people", () => {
     expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_different WHERE person_a = ${b.id} OR person_b = ${b.id}`)).toEqual([{ n: 0 }]);
   });
 
-  it("drops the similarity pairs of merged-away and emptied people and asks for a reassign pass", async () => {
+  it("passes a merged-away person's similarity pairs to the survivor, drops an emptied person's, and asks for a reassign pass", async () => {
     const ed = await signIn("Ed", "editor");
-    const [a, b, c] = [await group(), await group(), await group()];
-    await replace([pair(a.id, b.id, 0.9), pair(a.id, c.id, 0.8), pair(b.id, c.id, 0.7)]);
+    const [a, b, c, d] = [await group(), await group(), await group(), await group()];
+    await replace([pair(a.id, b.id, 0.9), pair(a.id, c.id, 0.6, [a.faces[0]], [c.faces[0]]), pair(b.id, c.id, 0.7, [b.faces[1]], [c.faces[1]]), pair(b.id, d.id, 0.5), pair(a.id, d.id, 0.65)]);
     await call("POST", `/api/people/${a.id}/merge`, { from: b.id }, ed.cookie);
-    // Every pair that touches either side is out of date.
-    expect(await libraryRows("SELECT COUNT(*) AS n FROM person_similarity")).toEqual([{ n: 0 }]);
+    // The survivor still has someone to be compared with: its own pairs and the other's, the higher score of the two.
+    expect(await libraryRows("SELECT person_a, person_b, score FROM person_similarity ORDER BY score DESC")).toEqual([
+      { person_a: a.id, person_b: c.id, score: 0.7 },
+      { person_a: a.id, person_b: d.id, score: 0.65 },
+    ]);
+    const similar: SimilarPerson[] = (await J(await call("GET", `/api/people/${a.id}/similar`, undefined, ed.cookie))).similar;
+    expect(similar[0]).toMatchObject({ person: { id: c.id }, score: 0.7, mine: [{ id: b.faces[1] }], theirs: [{ id: c.faces[1] }] });
     expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: "1" }]);
     await replace([pair(a.id, c.id, 0.8)]);
     await call("PATCH", "/api/faces", { ids: c.faces, newPerson: "Cee" }, ed.cookie); // the group empties and goes
@@ -257,6 +262,9 @@ describe("ProposeMerges", () => {
     const { merges, enabled } = await J(await call("GET", "/api/auto-merges", undefined, ed.cookie));
     expect(enabled).toBe(true);
     expect(merges as AutoMerge[]).toMatchObject([{ faces: 5, score: 0.8, into: { id: mum.id, name: "Mum" } }]);
+    // The faces that moved and are still there, to judge the merge by: not the one that went elsewhere.
+    expect((merges as AutoMerge[])[0].moved.map((f) => f.id).sort((x, y) => x - y)).toEqual(g.faces.slice(1));
+    expect((merges as AutoMerge[])[0].moved[0].photoId).toEqual(expect.any(Number));
     expect((await call("POST", "/api/auto-merges/9999/undo", {}, ed.cookie)).status).toBe(404);
 
     const undone = await J(await call("POST", `/api/auto-merges/${merges[0].id}/undo`, {}, ed.cookie));

@@ -1,4 +1,4 @@
-import type { PersonSummary } from "../shared/types";
+import type { FaceRef, PersonSummary } from "../shared/types";
 import { api } from "./api";
 import { faceUrl, forgetPeople, personLabel } from "./people";
 
@@ -22,15 +22,24 @@ export async function differentPair(a: PersonSummary, b: PersonSummary): Promise
   forgetPeople();
 }
 
-// One side of a pair: the face that best shows the match, large, and up to two more beneath it.
-export function Side({ person, faces }: { person: PersonSummary; faces: number[] }) {
+// A face crop that opens the photo it is on.
+export function FaceButton({ face, onOpen, class: cls }: { face: FaceRef; onOpen: (f: FaceRef) => void; class?: string }) {
+  return (
+    <button class={`facebtn${cls ? ` ${cls}` : ""}`} aria-label="Open this photo" onClick={() => onOpen(face)}>
+      <img src={faceUrl(face.id)} alt="" loading="lazy" draggable={false} />
+    </button>
+  );
+}
+
+// One side of a pair: the face that best shows the match, large, and up to two more beneath it. A face opens its photo.
+export function Side({ person, faces, onOpen }: { person: PersonSummary; faces: FaceRef[]; onOpen: (f: FaceRef) => void }) {
   const [first, ...rest] = faces;
   return (
     <div class="side">
-      {first === undefined ? <span class="crop empty square" /> : <img class="square" src={faceUrl(first)} alt="" draggable={false} />}
+      {first === undefined ? <span class="crop empty square" /> : <FaceButton class="square" face={first} onOpen={onOpen} />}
       {rest.length > 0 && (
         <div class="more">
-          {rest.slice(0, 2).map((f) => <img key={f} src={faceUrl(f)} alt="" loading="lazy" draggable={false} />)}
+          {rest.slice(0, 2).map((f) => <FaceButton key={f.id} face={f} onOpen={onOpen} />)}
         </div>
       )}
       <span class="name">{personLabel(person)}</span>

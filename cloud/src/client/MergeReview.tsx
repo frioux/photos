@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { MergeSuggestion, User } from "../shared/types";
+import type { FaceRef, MergeSuggestion, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { PhotoViewer } from "./Lightbox";
 import { differentPair, mergePair, percent, Side, survivor } from "./merge";
 import { personLabel } from "./people";
 import { go } from "./router";
 
 // Pairs of people the runner thinks are one person, one at a time: Merge, Different people, or Skip.
-// On a desktop: M, D and S (or the right arrow).
+// On a desktop: M, D and S (or the right arrow). A face opens the photo it is on, over the pair.
 export function MergeReview({ user }: { user: User }) {
   const edit = user.role !== "viewer";
   const [queue, setQueue] = useState<MergeSuggestion[]>([]);
@@ -17,6 +18,7 @@ export function MergeReview({ user }: { user: User }) {
   const [error, setError] = useState("");
   const [merged, setMerged] = useState(0);
   const [skipped, setSkipped] = useState(0);
+  const [viewing, setViewing] = useState<FaceRef | null>(null);
   const loadingPage = useRef(false);
 
   const load = async () => {
@@ -62,8 +64,9 @@ export function MergeReview({ user }: { user: User }) {
       setBusy(false);
     }
   };
+  // The keys are the open photo's while one is open.
   const latest = useRef(act);
-  latest.current = act;
+  latest.current = viewing ? async () => {} : act;
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement | null)?.closest("input, textarea")) return;
@@ -101,8 +104,8 @@ export function MergeReview({ user }: { user: User }) {
         {pair && into && (
           <>
             <div class="sides">
-              <Side person={pair.a} faces={pair.facesA} />
-              <Side person={pair.b} faces={pair.facesB} />
+              <Side person={pair.a} faces={pair.facesA} onOpen={setViewing} />
+              <Side person={pair.b} faces={pair.facesB} onOpen={setViewing} />
             </div>
             <p class="muted center-text">
               {percent(pair.score)} alike. Merging keeps {personLabel(into)}.
@@ -122,6 +125,7 @@ export function MergeReview({ user }: { user: User }) {
           </>
         )}
       </div>
+      {viewing && <PhotoViewer user={user} face={viewing} onClose={() => setViewing(null)} />}
     </div>
   );
 }

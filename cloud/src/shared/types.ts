@@ -217,14 +217,20 @@ export interface PersonFacesResponse {
   nextCursor: string | null;
 }
 
+// A face to show as a crop (/face/<id>), and the photo it is on.
+export interface FaceRef {
+  id: number;
+  photoId: number;
+}
+
 // Another person who looks like the one asked about (GET /api/people/<id>/similar), most alike first.
 export interface SimilarPerson {
   person: PersonSummary;
   // Cosine similarity of the two people, 0 to 1.
   score: number;
-  // Face ids (/face/<id>) that show the match: a few of the asked-about person's, and a few of the other's.
-  mine: number[];
-  theirs: number[];
+  // The faces that show the match: a few of the asked-about person's, and a few of the other's.
+  mine: FaceRef[];
+  theirs: FaceRef[];
 }
 
 // A pair the runner thinks are one person (GET /api/merge-suggestions); `a` is the lower id.
@@ -232,8 +238,8 @@ export interface MergeSuggestion {
   a: PersonSummary;
   b: PersonSummary;
   score: number;
-  facesA: number[];
-  facesB: number[];
+  facesA: FaceRef[];
+  facesB: FaceRef[];
 }
 
 // A merge the Worker applied for the runner; undoable.
@@ -244,6 +250,8 @@ export interface AutoMerge {
   // How many faces moved, and the person they went into now.
   faces: number;
   into: PersonSummary;
+  // A few of the faces that moved and are still in that person: what Undo would take back out.
+  moved: FaceRef[];
 }
 
 // PATCH /api/faces: who the faces are. One of `personId`, `newPerson` (a name) or `reject`.
