@@ -18,6 +18,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
       credentials: "same-origin",
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
     });
   } catch {
     throw new ApiError(0, "Network error");

@@ -14,7 +14,6 @@ var (
 	errGame       = errors.New("a game started")
 	errStaleClaim = errors.New("the Worker no longer has this claim")
 	errLeaseEnded = errors.New("the lease ran out")
-	errNotStarted = errors.New("not started")
 	errShutdown   = errors.New("shutting down")
 )
 

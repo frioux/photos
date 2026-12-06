@@ -170,6 +170,12 @@ type Mirror struct {
 // used, or "".
 func Open(path, model string) (m *Mirror, note string) {
 	m = &Mirror{path: path, model: model, faces: map[int64]*Face{}, different: map[[2]int64]bool{}, people: map[int64]PersonInfo{}}
+	// A save killed between create and rename leaves its temp file behind.
+	if stale, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "mirror-*.tmp")); len(stale) > 0 {
+		for _, p := range stale {
+			os.Remove(p)
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -321,7 +327,7 @@ func (m *Mirror) Unassigned() []Face {
 // SeedFaces returns the faces of the mirror's model that are seeds (cluster.IsSeed), in id order, at most
 // cluster.MaxSeeds of them: every face a user placed, whatever the size of its person, and all the faces of a person
 // the owner made certain of (named, or with a face a user placed) who holds fewer than cluster.SeedMaxFaces faces.
-// total says how many seeds there were before the cap (cluster.CapSeeds thins the user-placed ones evenly).
+// total says how many seeds there were before the cap (cluster.CapSeeds thins them evenly, the user-placed ones first).
 func (m *Mirror) SeedFaces() (seeds []Face, total int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

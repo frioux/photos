@@ -112,6 +112,9 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   // The tile the open photo was tapped in: only the picture opened from it grows out of it.
   const origin = useRef<{ id: number; rect: DOMRect } | null>(null);
   const hasHead = children != null;
+  // A face was corrected in the lightbox: the list is loaded again once the lightbox is closed, so that the open photo
+  // keeps its neighbours, and only when who the faces are decides what is listed.
+  const corrected = useRef(false);
 
   const fetchPage = async (cursor: string | null, replace: boolean) => {
     const mine = replace ? ++generation.current : generation.current;
@@ -124,9 +127,10 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
         const old: { photos: PhotoRow[]; faces: PersonFace[] } = replace ? { photos: [], faces: [] } : d;
         // A photo's faces may straddle two pages, and then both carry the photo.
         const seen = new Set<number>(old.photos.map((p) => p.id));
+        const fseen = new Set<number>(old.faces.map((f) => f.id));
         return {
           faceMode: faces, for: shownKey, photos: [...old.photos, ...r.photos.filter((p) => !seen.has(p.id))],
-          faces: [...old.faces, ...r.faces], next: r.nextCursor, loading: false, error: "",
+          faces: [...old.faces, ...r.faces.filter((f) => !fseen.has(f.id))], next: r.nextCursor, loading: false, error: "",
         };
       });
     } catch (e) {
@@ -143,6 +147,14 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     void fetchPage(null, true);
     box.current?.scrollTo(0, 0);
   }, [shownKey]);
+
+  useEffect(() => {
+    if (openId !== null || !corrected.current) return;
+    corrected.current = false;
+    if (!faces && person === undefined && filters.people.length === 0) return;
+    onChanged?.();
+    void fetchPage(null, true);
+  }, [openId]);
 
   // On leaving, keep what is loaded (not a page still in flight).
   useEffect(
@@ -357,7 +369,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           {data.error && (
             <>
               <p class="error">{data.error}</p>
-              <button class="btn" onClick={() => void fetchPage(data.next, data.photos.length === 0)}>
+              <button class="btn" disabled={data.loading} onClick={() => void fetchPage(data.next, data.photos.length === 0)}>
                 Retry
               </button>
             </>
@@ -381,6 +393,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           photos={data.photos}
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
+          onChanged={() => (corrected.current = true)}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
           onSearch={(q) => (setOpen(false), navigate(url({ ...filters, q, in: "tags" })))}

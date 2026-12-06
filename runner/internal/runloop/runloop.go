@@ -241,7 +241,7 @@ func (r *Runner) Run(soft, hard context.Context) error {
 }
 
 func (r *Runner) loop(soft, hard context.Context) error {
-	backoff := time.Second
+	backoff, idleBackoff := time.Second, time.Second
 	synced := false
 	for soft.Err() == nil {
 		if r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter {
@@ -311,9 +311,14 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			continue
 		}
 		if err := r.idle(soft, hard, res.NextAt); err != nil {
-			r.log.Warn("while idle", "err", err)
 			synced = false
+			// Its own backoff: the Claim before each try succeeds and resets the other.
+			if !r.retryAfter(soft, &idleBackoff, "an idle pass", err) {
+				return nil
+			}
+			continue
 		}
+		idleBackoff = time.Second
 		if r.reassignReady() {
 			continue // the Worker says a pass can be had now (a Report said so while idle)
 		}

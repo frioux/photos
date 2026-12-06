@@ -49,7 +49,8 @@ export function MergeReview({ user }: { user: User }) {
     setError("");
     try {
       if (what === "merge") {
-        const { drop } = await mergePair(pair.a, pair.b);
+        const { drop, offerUndo } = await mergePair(pair.a, pair.b);
+        offerUndo();
         setMerged((n) => n + 1);
         // Whatever else named the person who is gone is moot, and the survivor's scores are out of date.
         setQueue((q) => q.slice(1).filter((s) => s.a.id !== drop.id && s.b.id !== drop.id));

@@ -81,6 +81,7 @@ func (r *Runner) afterBatch(soft, hard context.Context) error {
 		r.pendingReassign = true // faces of two models are in the library: everything is placed again once the old ones are gone
 	}
 	if r.playing.Load() {
+		r.newSinceCluster += len(ids) // the next idle pass, after the game, clusters and places them
 		return nil
 	}
 	if err := r.assignNew(hard, ids); err != nil {
@@ -350,7 +351,7 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	// goes to a person only when its seeds agree (cluster.SplitBySeeds).
 	seeds, seedsTotal := r.mir.SeedFaces()
 	if seedsTotal > len(seeds) {
-		r.log.Warn("too many seed faces, user-placed ones thinned evenly", "seed_faces", seedsTotal, "kept", len(seeds))
+		r.log.Warn("too many seed faces, thinned evenly", "seed_faces", seedsTotal, "kept", len(seeds))
 	}
 	pool := append(append([]mirror.Face(nil), un...), seeds...)
 	vecs := make([][]float32, len(pool))

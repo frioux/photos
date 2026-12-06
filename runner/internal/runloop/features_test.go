@@ -718,3 +718,53 @@ func TestAWorkerWithoutRepresentativesIsAskedOnce(t *testing.T) {
 		t.Errorf("%d SimilarityReplace calls: the pass should not be affected", n)
 	}
 }
+
+// Faces stored by a batch that ends while a game is playing are placed by the first idle pass after it.
+func TestFacesOfABatchThatEndsDuringAGameAreClusteredAfterIt(t *testing.T) {
+	var vecs [][]float32
+	for i := 0; i < 6; i++ {
+		vecs = append(vecs, vec(0, i))
+	}
+	g := sweepRig(t, 20, vecs)
+	ctx := context.Background()
+	if err := g.r.syncMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.r.pending = []int64{1, 2, 3, 4, 5, 6}
+	g.r.playing.Store(true)
+	if err := g.r.afterBatch(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.r.playing.Store(false) // the game ends
+	if err := g.r.idle(ctx, ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range g.fw.liveFaces() {
+		if f.person < 1000 {
+			t.Fatalf("face %d was left unplaced after the game", f.id)
+		}
+	}
+}
+
+// A failed idle pass is tried again by the loop itself, with no wake and no timer from the Worker.
+func TestAFailedIdlePassIsRetriedWithoutAWake(t *testing.T) {
+	var vecs [][]float32
+	for i := 0; i < 6; i++ {
+		vecs = append(vecs, vec(0, i))
+	}
+	g := sweepRig(t, 20, vecs)
+	g.r.newSinceCluster = 1
+	g.fw.mutate(func() { g.fw.failPullNth = 2 }) // the first is the loop's own sync; the second is the idle pass's
+	g.start()
+	eventually(t, "the faces clustered after the failed pass", func() bool {
+		for _, f := range g.fw.liveFaces() {
+			if f.person < 1000 {
+				return false
+			}
+		}
+		return true
+	})
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+}

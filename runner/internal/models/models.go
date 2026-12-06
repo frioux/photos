@@ -242,7 +242,10 @@ func (s *Store) download(ctx context.Context, f File, path string) error {
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return context.Cause(ctx)
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
 		}
 		defer resp.Body.Close()
 		switch resp.StatusCode {

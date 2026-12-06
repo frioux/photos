@@ -86,13 +86,13 @@ func cmdIndex(ctx context.Context, args []string) error {
 	}
 	r := &pipeline.Runner{IncludeEmbeddings: *withVecs, CropDir: *crops, RenderDir: *renders}
 	if *faceModel != "" {
-		if r.Faces, err = faces.Load(st, *faceModel, faces.Options{MinScore: float32(*minScore), MinSize: *minSize, DetSize: *detSize}); err != nil {
+		if r.Faces, err = faces.Load(ctx, st, *faceModel, faces.Options{MinScore: float32(*minScore), MinSize: *minSize, DetSize: *detSize}); err != nil {
 			return err
 		}
 		defer r.Faces.Close()
 	}
 	if !*noEmbed {
-		if r.Siglip, err = siglip.Load(st, "siglip2_base"); err != nil {
+		if r.Siglip, err = siglip.Load(ctx, st, "siglip2_base"); err != nil {
 			return err
 		}
 		defer r.Siglip.Close()

@@ -38,13 +38,13 @@ type Engine struct {
 }
 
 // Load opens the set's vision and text models and tokenizer.
-func Load(store *models.Store, name string) (*Engine, error) {
+func Load(ctx context.Context, store *models.Store, name string) (*Engine, error) {
 	set, err := models.Lookup(name)
 	if err != nil {
 		return nil, err
 	}
 	// Downloaded on first use; a no-op once present.
-	if err := store.Ensure(context.Background(), set); err != nil {
+	if err := store.Ensure(ctx, set); err != nil {
 		return nil, err
 	}
 	if err := ep.Init(""); err != nil {

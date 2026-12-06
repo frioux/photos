@@ -1,6 +1,7 @@
 package siglip
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -81,7 +82,7 @@ func TestTextRanksImages(t *testing.T) {
 	if !st.Present(set) {
 		t.Skipf("siglip2_base not present in %s; fetch with: go run . models download siglip2_base", st.Dir)
 	}
-	e, err := Load(st, "siglip2_base")
+	e, err := Load(context.Background(), st, "siglip2_base")
 	if err != nil {
 		t.Fatal(err)
 	}

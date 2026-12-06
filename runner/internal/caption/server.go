@@ -105,6 +105,7 @@ type Server struct {
 	mu      sync.Mutex
 	p       *proc
 	timer   *time.Timer
+	gen     int // bumped by each use, so an idle timer armed before it does nothing
 	stopped bool
 }
 
@@ -145,6 +146,9 @@ func (s *Server) base(ctx context.Context) (string, error) {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
+	// Stop does not help when the timer's callback already fired and waits for
+	// the lock, so the callback also checks that no use has begun since.
+	s.gen++
 	if s.p != nil && s.p.alive() {
 		return s.p.base, nil
 	}
@@ -247,16 +251,25 @@ func (s *Server) release() {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	s.timer = time.AfterFunc(idle, func() {
-		s.mu.Lock()
-		p := s.p
-		s.p = nil
+	gen := s.gen
+	s.timer = time.AfterFunc(idle, func() { s.idleStop(gen) })
+}
+
+// idleStop stops the child unless a use began after the timer for gen was
+// armed: base bumps gen, so a callback that lost the race does nothing.
+func (s *Server) idleStop(gen int) {
+	s.mu.Lock()
+	if s.gen != gen {
 		s.mu.Unlock()
-		if p != nil {
-			s.logf("llama-server idle; stopping")
-			p.stop()
-		}
-	})
+		return
+	}
+	p := s.p
+	s.p = nil
+	s.mu.Unlock()
+	if p != nil {
+		s.logf("llama-server idle; stopping")
+		p.stop()
+	}
 }
 
 // Running reports whether a child is up.

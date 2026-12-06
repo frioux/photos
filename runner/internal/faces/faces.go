@@ -97,7 +97,7 @@ type Engine struct {
 }
 
 // Load opens a face model set, downloading it first if need be.
-func Load(store *models.Store, name string, opts Options) (*Engine, error) {
+func Load(ctx context.Context, store *models.Store, name string, opts Options) (*Engine, error) {
 	sp, ok := specs[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown face model %q (known: %v)", name, Names())
@@ -107,7 +107,7 @@ func Load(store *models.Store, name string, opts Options) (*Engine, error) {
 		return nil, err
 	}
 	// Downloaded on first use; a no-op once present.
-	if err := store.Ensure(context.Background(), set); err != nil {
+	if err := store.Ensure(ctx, set); err != nil {
 		return nil, err
 	}
 	if err := ep.Init(""); err != nil {

@@ -154,3 +154,43 @@ func TestDissolveSpecs(t *testing.T) {
 		t.Fatalf("dissolved %d", w.DissolvedFaces)
 	}
 }
+
+// The same case as cluster's TestFragmentOfAKnownPersonIsAbsorbedAndStrangersAreNot, through the simulation's own
+// assignment: a provisional group that is a named person's face moves to her without -seeds, as it does in run's
+// reassign, and an unrelated group stays where it is.
+func TestAssignMovesAProvisionalGroupIntoTheNamedPerson(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	alice, carol := unit(rng), unit(rng)
+	var in Input
+	in.People = map[int64]mirror.PersonInfo{1: {Named: true}}
+	var id int64
+	add := func(person int64, by string, v []float32, n int) {
+		for i := 0; i < n; i++ {
+			id++
+			in.Faces = append(in.Faces, mirror.Face{ID: id, Model: "m", Person: person, By: by, Vec: near(rng, v, 0.5)})
+		}
+	}
+	add(1, "user", alice, 12) // named Alice, faces a user placed
+	add(2, "auto", alice, 8)  // an unnamed group that is Alice
+	add(3, "auto", carol, 8)  // an unnamed group that is somebody else
+	w, err := NewWorld(in, "none", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Params{}
+	p.defaults()
+	st := &runState{w: w, p: p, meta: make([]cluster.Meta, len(w.faces)), cur: append([]int64(nil), w.start...),
+		anchored: map[int64]bool{1: true}}
+	if !st.assign() {
+		t.Fatal("nothing was assigned")
+	}
+	to := map[int64]int{}
+	for i, f := range w.faces {
+		if f.Person != 1 {
+			to[st.cur[i]]++
+		}
+	}
+	if to[1] != 8 || to[3] != 8 || to[2] != 0 {
+		t.Errorf("faces of groups 2 and 3 ended in %v, want the 8 of group 2 in person 1 and the 8 of group 3 in person 3", to)
+	}
+}

@@ -182,3 +182,25 @@ func TestRealModel(t *testing.T) {
 		t.Errorf("too few tags: %v", r.Tags)
 	}
 }
+
+func TestIdleTimerThatLostTheRaceDoesNothing(t *testing.T) {
+	s := fake(t, "ok")
+	s.Idle = time.Hour
+	if _, err := s.base(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.release()
+	armed := s.gen
+	// A new use begins after the timer was armed; its callback fires late.
+	if _, err := s.base(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.idleStop(armed)
+	if !s.Running() {
+		t.Fatal("a stale idle timer stopped a server in use")
+	}
+	s.idleStop(s.gen)
+	if s.Running() {
+		t.Fatal("the current idle timer should stop the server")
+	}
+}

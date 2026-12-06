@@ -60,6 +60,8 @@ type fakeWorker struct {
 	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
 	failPull             bool                // PullFaces answers an error
+	pulls                int                 // PullFaces calls so far
+	failPullNth          int                 // when not 0, the PullFaces call with this number (from 1) answers an error, once
 	taken                map[int64]time.Time // photo id -> the date the Worker holds, from an EXIF source; PullFaces sends it
 
 	reassignSeq, reassignDone, reassignClaimed, reassignTries int
@@ -501,7 +503,8 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 			res = map[string]any{"url": fmt.Sprintf("%s/dl/%d?secret=abc", f.srv.URL, p.id)}
 		}
 	case "PullFaces":
-		if f.failPull {
+		f.pulls++
+		if f.failPull || (f.failPullNth > 0 && f.pulls == f.failPullNth) {
 			errv = fail("invalid", "the Worker is unwell")
 		} else {
 			res, errv = f.pull(a)

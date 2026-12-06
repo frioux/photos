@@ -5,8 +5,9 @@
 // A run starts by dissolving some people (their automatically assigned faces become unassigned; faces a user placed
 // stay). A deterministic share of the photos with two or more faces is held out: the rules are blind to them, as if
 // every face were in a photo of its own, and they are used only to score, since two faces of one held-out photo that
-// end in one person are a mistake the rules could not see. Then assignment of unassigned faces to people,
-// clustering of the rest, and merging of people repeat until nothing changes or the rounds run out.
+// end in one person are a mistake the rules could not see. Then assignment to people (of unassigned faces and of
+// faces in a person already that no user placed, as run's reassign does), clustering of the unassigned faces, and
+// merging of people repeat until nothing changes or the rounds run out.
 package sim
 
 import (
@@ -483,7 +484,7 @@ type runState struct {
 
 func (s *runState) stopped() bool { return s.stop != nil && s.stop() }
 
-// movable lists the faces nobody has placed anywhere.
+// unassigned lists the faces nobody has placed anywhere.
 func (s *runState) unassigned() []int {
 	var out []int
 	for i := range s.cur {
@@ -494,8 +495,21 @@ func (s *runState) unassigned() []int {
 	return out
 }
 
-// assign proposes a person for each unassigned face and applies the proposals best first, each checked against
-// what its person has in the photo by then.
+// movable lists the faces assign offers to the matcher, as run's reassign does: every face no user placed and
+// nobody ruled out, unassigned or in a person already, which is then given as the face's current person.
+func (s *runState) movable() []int {
+	var out []int
+	for i := range s.cur {
+		if !s.w.decided[i] && !s.w.blocked[i] {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// assign proposes a person for each movable face, unassigned or in a person already (a provisional group's faces
+// may belong to a named person), and applies the proposals that change a face's person best first, each checked
+// against what its person has in the photo by then.
 func (s *runState) assign() bool {
 	w := s.w
 	var assigned []cluster.Assigned
@@ -504,7 +518,7 @@ func (s *runState) assign() bool {
 			assigned = append(assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: s.cur[i], Anchor: s.anchored[s.cur[i]], Confirmed: w.decided[i], Meta: s.meta[i]})
 		}
 	}
-	queries := s.unassigned()
+	queries := s.movable()
 	if len(assigned) == 0 || len(queries) == 0 {
 		return false
 	}
@@ -522,8 +536,8 @@ func (s *runState) assign() bool {
 				o.Rejected[r] = true
 			}
 		}
-		person, sim, found := m.MatchConstrained(f.Vec, s.meta[i], 0, o, s.c, occ)
-		if found {
+		person, sim, found := m.MatchConstrained(f.Vec, s.meta[i], s.cur[i], o, s.c, occ)
+		if found && person != s.cur[i] {
 			props[k], ok[k] = cluster.Proposal{ID: f.ID, Meta: s.meta[i], Vec: f.Vec, Person: person, Sim: sim}, true
 		}
 	})

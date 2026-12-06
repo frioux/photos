@@ -85,7 +85,7 @@ func cmdFacesEval(ctx context.Context, args []string) error {
 	names := splitList(*list)
 	engines := make([]*faces.Engine, len(names))
 	for i, n := range names {
-		engines[i], err = faces.Load(st, n, faces.Options{MinScore: float32(*minScore), MinSize: *minSize, DetSize: *detSize, Largest: !*allFaces})
+		engines[i], err = faces.Load(ctx, st, n, faces.Options{MinScore: float32(*minScore), MinSize: *minSize, DetSize: *detSize, Largest: !*allFaces})
 		if err != nil {
 			return err
 		}

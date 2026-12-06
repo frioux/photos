@@ -13,14 +13,13 @@ export function survivor(a: PersonSummary, b: PersonSummary): { keep: PersonSumm
   return keepA ? { keep: a, drop: b } : { keep: b, drop: a };
 }
 
-// Merges two people, offers to undo it (see UndoNotice), and says which stayed.
-export async function mergePair(a: PersonSummary, b: PersonSummary): Promise<{ keep: PersonSummary; drop: PersonSummary }> {
+// Merges two people and says which stayed. The caller navigates if it must, then calls `offerUndo` (see UndoNotice).
+export async function mergePair(a: PersonSummary, b: PersonSummary): Promise<{ keep: PersonSummary; drop: PersonSummary; offerUndo: () => void }> {
   const s = survivor(a, b);
   clearNotice();
   const r = await api<MergeResult>("POST", `/api/people/${s.keep.id}/merge`, { from: s.drop.id });
   forgetPeople();
-  offerUndo(`Merged ${personLabel(s.drop)} into ${personLabel(s.keep)}.`, r.entries);
-  return s;
+  return { ...s, offerUndo: () => offerUndo(`Merged ${personLabel(s.drop)} into ${personLabel(s.keep)}.`, r.entries) };
 }
 
 // ---- undo ----

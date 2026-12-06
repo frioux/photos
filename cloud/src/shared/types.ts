@@ -326,14 +326,6 @@ export interface Change {
   moved: FaceRef[];
 }
 
-// PATCH /api/faces: who the faces are. One of `personId`, `newPerson` (a name) or `reject`.
-export interface FaceCorrection {
-  ids: number[];
-  personId?: number;
-  newPerson?: string;
-  reject?: boolean;
-}
-
 export interface FaceCorrectionResult {
   changed: number;
   person: PersonSummary | null;

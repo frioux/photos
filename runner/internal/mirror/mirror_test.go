@@ -360,3 +360,21 @@ func TestACacheOfAnOlderVersionIsDiscarded(t *testing.T) {
 		t.Fatalf("%q", note)
 	}
 }
+
+func TestOpenRemovesStaleTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "mirror-123456.tmp")
+	other := filepath.Join(dir, "keep.tmp")
+	for _, p := range []string{stale, other} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	Open(filepath.Join(dir, "m.bin"), "m@1")
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale temp file remains: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("unrelated file removed: %v", err)
+	}
+}

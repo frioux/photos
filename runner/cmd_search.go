@@ -31,7 +31,7 @@ func cmdSearch(ctx context.Context, args []string) error {
 	if err := c.initORT(); err != nil {
 		return err
 	}
-	e, err := siglip.Load(c.store(), "siglip2_base")
+	e, err := siglip.Load(ctx, c.store(), "siglip2_base")
 	if err != nil {
 		return err
 	}

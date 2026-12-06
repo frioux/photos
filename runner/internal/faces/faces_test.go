@@ -2,6 +2,7 @@ package faces
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/jpeg"
 	"math"
@@ -120,7 +121,7 @@ func TestMiniSetSameBeatsDifferent(t *testing.T) {
 	labels, paths := miniSet(t)
 	for _, name := range Names() {
 		t.Run(name, func(t *testing.T) {
-			e, err := Load(testStore(t, name), name, Options{Largest: true})
+			e, err := Load(context.Background(), testStore(t, name), name, Options{Largest: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -202,7 +203,7 @@ func TestFiltersAndCrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, o := range map[string]Options{"size": {MinSize: 100000}, "score": {MinScore: 0.9999}} {
-		e, err := Load(st, "buffalo_l", o)
+		e, err := Load(context.Background(), st, "buffalo_l", o)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +214,7 @@ func TestFiltersAndCrops(t *testing.T) {
 		}
 	}
 	// Faces in an all-white image: none, and no error.
-	e, _ := Load(st, "buffalo_l", Options{})
+	e, _ := Load(context.Background(), st, "buffalo_l", Options{})
 	defer e.Close()
 	white := image.NewRGBA(image.Rect(0, 0, 400, 300))
 	for i := range white.Pix {

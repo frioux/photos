@@ -93,3 +93,16 @@ func TestRegistry(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestDownloadErrorWithoutCause(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	body := []byte("abc")
+	sum := sha256.Sum256(body)
+	set := Set{Name: "t", Files: []File{{"f.bin", url, int64(len(body)), hex.EncodeToString(sum[:])}}}
+	st := &Store{Dir: t.TempDir(), Client: &http.Client{}}
+	if err := st.Ensure(context.Background(), set); err == nil {
+		t.Fatal("expected an error from a closed port")
+	}
+}

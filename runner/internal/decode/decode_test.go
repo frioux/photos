@@ -252,3 +252,26 @@ func TestHEICExifOfTheFixtureSurvivesTruncation(t *testing.T) {
 		heicExif(data[:n])
 	}
 }
+
+func TestPNGAndWebPExifChunks(t *testing.T) {
+	// A big-endian TIFF with Orientation 6 and DateTime in IFD0.
+	date := "2021:07:04 13:05:09\x00"
+	tiff := []byte("MM\x00*\x00\x00\x00\x08\x00\x02")
+	tiff = append(tiff, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0)     // Orientation = 6
+	tiff = append(tiff, 0x01, 0x32, 0, 2, 0, 0, 0, 20, 0, 0, 0, 0x26) // DateTime at offset 38
+	tiff = append(tiff, 0, 0, 0, 0)
+	tiff = append(tiff, date...)
+	be32 := func(v int) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
+	// PNG: length, type, data, CRC.
+	png := append([]byte("\x89PNG\r\n\x1a\n"), be32(len(tiff))...)
+	png = append(append(append(png, "eXIf"...), tiff...), 0, 0, 0, 0)
+	if got := tiffBlock(png); !bytes.HasPrefix(got, tiff) {
+		t.Fatalf("png: got %q", got)
+	}
+	// WebP: fourcc, little-endian size, data.
+	webp := append([]byte("RIFF\x00\x00\x00\x00WEBPEXIF"), binary.LittleEndian.AppendUint32(nil, uint32(len(tiff)))...)
+	webp = append(webp, tiff...)
+	if got := tiffBlock(webp); !bytes.HasPrefix(got, tiff) {
+		t.Fatalf("webp: got %q", got)
+	}
+}

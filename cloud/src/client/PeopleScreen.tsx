@@ -313,10 +313,11 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
         setVersion((v) => v + 1);
         return;
       }
-      const { keep } = await mergePair(person, other);
+      const { keep, offerUndo: offer } = await mergePair(person, other);
       if (keep.id !== id) navigate(`/people/${keep.id}`, true);
       else setListed((v) => v + 1);
       setVersion((v) => v + 1);
+      offer();
     } catch (e) {
       setError(errorMessage(e));
     }

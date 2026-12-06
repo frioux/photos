@@ -167,6 +167,8 @@ export function Lightbox(props: {
   photos: PhotoRow[];
   hasMore: boolean;
   loadMore: () => void;
+  // Told after a face correction, so that the grid behind can show who the faces are now.
+  onChanged?: () => void;
   onMove: (id: number) => void;
   onSearch: (q: string) => void;
   // Where the grid tile of the photo that was tapped is, for the picture to grow out of.
@@ -175,7 +177,7 @@ export function Lightbox(props: {
   face?: number;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onMove, onSearch, from, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onChanged, onMove, onSearch, from, onClose } = props;
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
   const next = at >= 0 && at < photos.length - 1 ? photos[at + 1] : null;
@@ -202,8 +204,8 @@ export function Lightbox(props: {
 
   // The grid may have more pages when the last loaded photo is reached.
   useEffect(() => {
-    if (!next && hasMore) loadMore();
-  }, [next, hasMore, photos.length]);
+    if (at >= 0 && at === photos.length - 1 && hasMore) loadMore();
+  }, [at, hasMore, photos.length]);
 
   // Warm the neighbours' large images.
   useEffect(() => {
@@ -334,7 +336,7 @@ export function Lightbox(props: {
                 key={pickedFace}
                 face={detail.faces.find((f) => f.id === pickedFace)!}
                 edit={user.role !== "viewer"}
-                onChanged={() => setReload((n) => n + 1)}
+                onChanged={() => (setReload((n) => n + 1), onChanged?.())}
                 onClose={() => setPickedFace(null)}
               />
             )}

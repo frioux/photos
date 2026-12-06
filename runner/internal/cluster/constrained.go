@@ -464,7 +464,9 @@ type MergeScoreOptions struct {
 	Best   int // best this-many cosines averaged (default 3)
 }
 
-// MergeScore is how alike two people are when only faces within the window and not of one photo are compared.
+// MergeScore is how alike two people are when only faces within the window are compared. Faces of one photo are
+// compared too (they are different people there), which is the shared-photo count's business; only a person's
+// cohesion leaves out faces of one photo.
 // A < B.
 type MergeScore struct {
 	A, B  int64
@@ -630,8 +632,8 @@ func (o *MergeScoreOptions) bestMean(v []float32, stamp, photo int64, tv [][]flo
 }
 
 // direction is the mean over the faces of s that have a counterpart in t, with how many did and did not. Faces of
-// one photo are not compared here either: that is the shared-photo count's business, and a person's face is never
-// its own counterpart.
+// one photo are compared here (photo 0 turns that skip off), unlike in Cohesion: that is the shared-photo count's
+// business, and a person's face is never its own counterpart.
 func (o *MergeScoreOptions) direction(s, t *preparedPerson) (mean float32, used, left int) {
 	var total float32
 	for i := range s.vecs {
@@ -791,7 +793,8 @@ func IsSeed(byUser, sure bool, held int) bool {
 
 // CapSeeds keeps at most limit of n seed faces, given in a fixed order, and returns the indexes kept. The faces
 // that are not user placed (few: each person holds under SeedMaxFaces) are all kept first; the user-placed ones are
-// thinned to evenly spaced ones, deterministically, to fill what is left. capped is true when any were left out.
+// thinned to evenly spaced ones, deterministically, to fill what is left. If the others alone exceed limit, they are
+// thinned the same way. capped is true when any were left out.
 func CapSeeds(n, limit int, byUser func(i int) bool) (kept []int, capped bool) {
 	var users []int
 	for i := 0; i < n; i++ {
@@ -801,8 +804,14 @@ func CapSeeds(n, limit int, byUser func(i int) bool) (kept []int, capped bool) {
 			kept = append(kept, i)
 		}
 	}
-	room := max(0, limit-len(kept))
-	if len(users) > room {
+	if len(kept) > limit {
+		capped = true
+		thin := make([]int, 0, limit)
+		for k := 0; k < limit; k++ {
+			thin = append(thin, kept[k*len(kept)/limit])
+		}
+		kept = thin
+	} else if room := limit - len(kept); len(users) > room {
 		capped = true
 		for k := 0; k < room; k++ {
 			kept = append(kept, users[k*len(users)/room])

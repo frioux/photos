@@ -475,6 +475,11 @@ func TestCapSeeds(t *testing.T) {
 	if again, _ := CapSeeds(10, 8, user); !slices.Equal(again, kept) {
 		t.Error("the cap is not deterministic")
 	}
+	// Guessed seeds alone over the limit are thinned evenly too: the result never exceeds the limit.
+	kept, capped = CapSeeds(10, 3, func(int) bool { return false })
+	if !capped || !slices.Equal(kept, []int{0, 3, 6}) {
+		t.Errorf("guessed seeds over the limit: kept %v capped %v", kept, capped)
+	}
 }
 
 // splitSeeds runs SplitBySeeds with seeds giving the person and whether a user placed it, by index (absent: unassigned).

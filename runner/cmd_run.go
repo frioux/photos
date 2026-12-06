@@ -132,7 +132,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			if err := c.initORT(); err != nil {
 				return err
 			}
-			eng, err := faces.Load(c.store(), *faceModel, faces.Options{})
+			eng, err := faces.Load(ctx, c.store(), *faceModel, faces.Options{})
 			if err != nil {
 				return err
 			}
@@ -140,7 +140,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			d := &detector{model: eng.Model + "@" + eng.Version, e: eng}
 			d.load = func() (*faces.Engine, error) {
 				log.Info("loading the face model again")
-				return faces.Load(c.store(), *faceModel, faces.Options{})
+				return faces.Load(ctx, c.store(), *faceModel, faces.Options{})
 			}
 			defer d.Unload()
 			det = d

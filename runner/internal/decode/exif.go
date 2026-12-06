@@ -37,10 +37,15 @@ func tiffBlock(data []byte) []byte {
 		}
 		from = i
 	}
-	// WebP "EXIF" and PNG "eXIf" chunks hold the bare TIFF structure.
-	for _, tag := range []string{"EXIF", "eXIf"} {
-		if i := bytes.Index(data, []byte(tag)); i >= 0 && i+8 < len(data) && isTIFF(data[i+8:]) {
-			return data[i+8:]
+	// WebP "EXIF" and PNG "eXIf" chunks hold the bare TIFF structure. A WebP
+	// chunk is the fourcc then a 4-byte size, so the TIFF starts 8 bytes in;
+	// a PNG chunk is the length before the type, so it starts 4 bytes in.
+	for _, c := range []struct {
+		tag  string
+		skip int
+	}{{"EXIF", 8}, {"eXIf", 4}} {
+		if i := bytes.Index(data, []byte(c.tag)); i >= 0 && i+c.skip < len(data) && isTIFF(data[i+c.skip:]) {
+			return data[i+c.skip:]
 		}
 	}
 	return nil

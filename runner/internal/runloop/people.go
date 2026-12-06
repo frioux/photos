@@ -175,7 +175,7 @@ func (r *Runner) mergeAllowed() bool {
 }
 
 // mergeCandidates picks the pairs worth proposing, best first and each person once (cluster.PickMerges):
-//   - the score under the rules (faces within the window, not of one photo) reaches the threshold and both people
+//   - the score under the rules (faces within the window; faces of one photo are compared, only cohesion skips them) reaches the threshold and both people
 //     have at least cluster.DefaultMergeMinFaces faces that took part;
 //   - they share at most cluster.DefaultMergeMaxShared photos (different people in one photo), and at most
 //     cluster.DefaultMergeSharedFrac of the smaller one's photos;
