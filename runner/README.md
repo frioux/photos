@@ -41,36 +41,30 @@ Tested with Homebrew onnxruntime 1.32.0 and `github.com/yalue/onnxruntime_go` v1
 HEIC decoding is `github.com/gen2brain/heic` (libheif compiled to WebAssembly, run by wazero), so no
 libheif install is needed.
 
-### Linux (not run here; see "Unverified")
+### Linux (CUDA; run on an RTX 3070, driver 620.70)
 
-You need Go with cgo (`gcc`), and:
+`service/deploy-linux.sh [user@host]` does all of this from the Mac, with no root and nothing outside
+`~/photos-runner` on the box: `service/linux-setup.sh` (run there over ssh) installs Go 1.26.5, the
+ONNX Runtime GPU build and the CUDA/cuDNN runtime; the source is rsynced to `~/photos-runner/src` and built
+there with cgo (a Mac cross-build would need a glibc cross-compiler); the unit and, if the box has none,
+`~/.config/photos/env` are copied. Run it again after any change. It never enables or starts the unit
+(a running one is restarted). Versions, pinned in `linux-setup.sh`:
 
-1. **A GPU build of `libonnxruntime.so`.** Download the `onnxruntime-linux-x64-gpu-<version>.tgz`
-   archive for the version you pick from the
-   [onnxruntime GitHub releases](https://github.com/microsoft/onnxruntime/releases), and point
-   `-ort-lib` or `$ORT_LIB` at the real versioned file in its `lib/` directory (e.g.
-   `libonnxruntime.so.1.31.0`, *not* the `libonnxruntime.so` symlink, and keep the
-   `libonnxruntime_providers_cuda.so` and `libonnxruntime_providers_shared.so` files beside it).
-2. **The CUDA and cuDNN that build was made for.** From the
-   [CUDA execution provider page](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html):
-   ONNX Runtime 1.27.x to 1.30.x GPU packages are built for **CUDA 13.0 + cuDNN 9.x** by default (they
-   need CUDA 13.0 or newer), with separate **CUDA 12.x** packages built with **CUDA 12.8** (need CUDA
-   12.8 or newer); 1.21.x to 1.26.x are CUDA 12.8 + cuDNN 9.x. cuDNN 8.x and 9.x are not
-   interchangeable. Per the
-   [install page](https://onnxruntime.ai/docs/install/): add the CUDA `lib64` and cuDNN `lib`
-   directories to `LD_LIBRARY_PATH`; cuDNN 9.x needs zlib; use an `en_US.UTF-8` locale.
-3. **Match the ONNX Runtime version to `onnxruntime_go`.** Its README says v1.38.0 is built on the
-   1.31.0 C API headers and "will probably only work with version 1.31.0 of the onnxruntime shared
-   libraries" (the Mac build here ran fine on 1.32.0, so a nearby version may work). It also says CUDA
-   needs a CUDA-enabled shared library and a CUDA version that library supports. The docs table above
-   stops at 1.30.x; I did not find a 1.31 row, so check the page for the 1.31 build you download.
-4. **llama.cpp for captions:** build `llama-server` with CUDA (`-DGGML_CUDA=on`) and pass
-   `-llama-server /path/to/llama-server`.
+- `github.com/yalue/onnxruntime_go` v1.38.0 is built on the ONNX Runtime **1.31.0** C headers, so
+  ONNX Runtime 1.31.0. GitHub's release downloads were not reachable from here; the `onnxruntime-gpu`
+  1.31.0 wheel on PyPI (CUDA 13.0 build) carries the same `libonnxruntime.so.1.31.0`,
+  `libonnxruntime_providers_cuda.so` and `libonnxruntime_providers_shared.so`, and is unpacked as a zip
+  (Python is used only at install time).
+- That provider needs `libcublas(Lt).so.13`, `libcurand.so.10`, `libcudart.so.13` (CUDA 13.x) and cuDNN 9,
+  taken from NVIDIA's PyPI wheels `nvidia-cuda-runtime`, `nvidia-cublas`, `nvidia-curand`,
+  `nvidia-cuda-nvrtc` and `nvidia-cudnn-cu13`, flattened into `~/photos-runner/cuda` (1.7 GB). The driver
+  reports CUDA 13.5, so CUDA 13.x libraries run.
+- The unit sets `ORT_LIB`, `LD_LIBRARY_PATH` (`ort` and `cuda` directories) and `PHOTOS_RUNNER_DATA`;
+  by hand, export the same.
+- Captions need a CUDA `llama-server` (`-DGGML_CUDA=on`, `-llama-server /path`); not installed there.
 
 The runner picks CUDA on Linux and falls back to CPU if the CUDA provider fails to initialise
-(`internal/ep`). `PHOTOS_RUNNER_EP=cpu|coreml|cuda` overrides it. The code cross-builds and vets
-clean for linux/amd64 (`CC=x86_64-linux-musl-gcc CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go vet ./...`,
-using Homebrew's `musl-cross`); it has never been executed on Linux or on a GPU.
+(`internal/ep`); every result names the provider used. `PHOTOS_RUNNER_EP=cpu|coreml|cuda` overrides it.
 
 ## Models
 
@@ -221,11 +215,11 @@ service/install.sh restart    # after rebuilding the binary
 service/install.sh remove
 ```
 
-Linux, a systemd user unit (`service/photos-runner.service`, the commands are at its top): build for
-the machine, put the binary at `~/photos-runner/runner`, copy the unit to `~/.config/systemd/user/`,
-write the same `~/.config/photos/env` (add `ORT_LIB=/path/to/libonnxruntime.so.X.Y.Z` and the CUDA
-`LD_LIBRARY_PATH` there, see "Linux"), then `systemctl --user enable --now photos-runner` and
-`sudo loginctl enable-linger "$USER"`. Models download on first use into the data dir.
+Linux, a systemd user unit (`service/photos-runner.service`): `service/deploy-linux.sh` installs it and
+leaves it stopped and disabled. On the machine: `systemctl --user enable --now photos-runner`, logs with
+`journalctl --user -u photos-runner -f`, and `sudo loginctl enable-linger "$USER"` to run without a login.
+Stopping sends SIGTERM to the runner itself (`exec`), which finishes what is in flight within `-grace`;
+`TimeoutStopSec=90` is above that. Models download on first use into `~/photos-runner/data`.
 
 ## Protocol gaps found while building `run`
 
@@ -302,9 +296,7 @@ bake-off.
 
 ## Unverified
 
-- Linux and CUDA: never executed. Build and vet are clean for linux/amd64 only.
-- CUDA/cuDNN versions above come from the docs; the exact 1.31 row and the GPU archive file name
-  were not confirmable from this machine (the GitHub releases API returned 404 here).
+- The runner on Linux has not been run with captions (no CUDA `llama-server` installed) or `render` with a large HEIC load.
 - Real-world accuracy and the 0.5 / 0.6 thresholds: only the 12-photo public-figure mini-set was run.
 - AdaFace channel order (see above) follows its code, not a measurement.
 - CoreML MLProgram is not used: it fails on the SigLIP vision model, and the NeuralNetwork format

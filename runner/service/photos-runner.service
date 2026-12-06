@@ -1,18 +1,21 @@
 # The photos runner on the machine with the GPU. A user unit, so that it may hold off the
 # machine's sleep while it works: systemd refuses that to a plain login.
 #
-#   mkdir -p ~/.config/systemd/user ~/.config/photos ~/photos-runner
-#   cp photos-runner.service ~/.config/systemd/user/
-#   $EDITOR ~/.config/photos/env          # see the README, "Service"
-#   systemctl --user daemon-reload
+# service/deploy-linux.sh installs this (and the binary, libraries and env file) from the Mac and
+# leaves it stopped and disabled. Then, on the machine:
 #   systemctl --user enable --now photos-runner
-#   sudo loginctl enable-linger "$USER"   # run without anyone logged in
+#   journalctl --user -u photos-runner -f
+#   sudo loginctl enable-linger "$USER"   # run without anyone logged in (already on there)
 [Unit]
 Description=photos runner
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# The GPU build of ONNX Runtime and the CUDA 13 / cuDNN 9 libraries live under the runner's tree.
+Environment=ORT_LIB=%h/photos-runner/ort/libonnxruntime.so.1.31.0
+Environment=LD_LIBRARY_PATH=%h/photos-runner/ort:%h/photos-runner/cuda
+Environment=PHOTOS_RUNNER_DATA=%h/photos-runner/data
 EnvironmentFile=%h/.config/photos/env
 WorkingDirectory=%h/photos-runner
 ExecStart=/bin/sh -c 'exec %h/photos-runner/runner run $PHOTOS_RUNNER_FLAGS'
