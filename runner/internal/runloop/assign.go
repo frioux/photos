@@ -80,6 +80,15 @@ func (r *Runner) afterBatch(soft, hard context.Context) error {
 		if err := r.assignNew(hard, ids); err != nil {
 			return err
 		}
+		// Suggestions should appear while a long backfill runs, not only once the queue drains. A pass
+		// compares every unassigned face with every other, so it comes less often as the library grows.
+		last := r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter
+		if r.newSinceCluster > 0 && (last || r.newSinceCluster >= max(r.cfg.ClusterAfter, r.mir.Len()/20)) {
+			r.setPhase(hard, "clustering")
+			if err := r.clusterUnassigned(hard); err != nil {
+				return err
+			}
+		}
 	}
 	r.saveMirror(false)
 	return nil
