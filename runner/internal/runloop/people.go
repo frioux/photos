@@ -96,6 +96,7 @@ func (r *Runner) similarityPass(ctx context.Context, why string) error {
 	if err != nil {
 		return err
 	}
+	r.sendRepresentatives(ctx)
 	r.simDuration = time.Since(t0)
 	r.log.Info("people compared", "why", why, "people", len(people), "pairs", sent, "merged", applied, "score_ms", scored.Milliseconds(), "ms", r.simDuration.Milliseconds(),
 		"scores", histogram(pairs))

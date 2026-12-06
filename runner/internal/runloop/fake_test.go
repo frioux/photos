@@ -36,6 +36,7 @@ type fakeWorker struct {
 	named                map[int64]bool
 	hidden               map[int64]bool
 	different            [][2]int64 // decisions in the order they were made, low id first
+	noRepresentatives    bool       // the Worker does not know Representatives
 	noMerge              bool       // automatic merging is switched off
 	hasPeople            bool       // the Worker answers PullPeople
 	simGen               int64      // the live generation
@@ -526,6 +527,20 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 			errv = fail("invalid", "unknown method PullPeople")
 		} else {
 			res = f.pullPeople(a)
+		}
+	case "Representatives":
+		if f.noRepresentatives {
+			errv = fail("invalid", "unknown method Representatives")
+		} else {
+			stored := 0
+			for _, raw := range a["people"].([]any) {
+				p := raw.(map[string]any)
+				if len(p["faces"].([]any)) > 12 || len(p["core"].([]any)) > 5 {
+					errv = fail("invalid", "too many faces")
+				}
+				stored++
+			}
+			res = map[string]any{"stored": stored, "skipped": 0}
 		}
 	case "PullDifferent":
 		res = f.pullDifferent(a)

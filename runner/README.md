@@ -105,7 +105,7 @@ A GGUF already on disk can be used without downloading, e.g. podpipes' copy of G
 go run . models download buffalo_l siglip2_base      # fetch what tests and commands need
 go run . index photos/ [-faces buffalo_l] [-caption] [-embeddings] [-crops dir] [-render dir]
 go run . faces-eval people/ -models buffalo_l,antelopev2,auraface,adaface_ir101 [-json out.json]
-go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json out.json] [-top 40] [-pairs 2000000]
+go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json out.json] [-top 40] [-pairs 2000000] [-representatives 10]
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
@@ -390,6 +390,24 @@ of a backfill (see `-similarity-after`), the runner pulls the "different people"
 every pair of people (above) and replaces the Worker's list with `SimilarityReplace`: a new generation (the
 millisecond clock, never lower than the last), 500 pairs a call, `final` on the last. Pairs a user decided are
 different are never sent. A person known to be hidden (see "Protocol gaps") is left out.
+
+**Suggested pictures and cores: `Representatives`.** At the end of the same pass, after the merges and the
+similarity list, the runner computes `cluster.Typical` for every person that is not hidden and sends
+`{"people": [{"person_id", "faces", "core"}]}`, at most 500 people a call (the Worker answers `stored` and
+`skipped`). Only people whose faces changed since this process last sent them go (a count and a hash of
+the face ids and of which a user placed; a restart sends everyone once). A failed call is logged and does not
+fail the pass; a Worker that answers `unknown method` is asked once per process. `faces` (at most 12, best
+first) are the faces to offer as the person's picture; `core` (at most 5) are faces that are certainly one
+individual, the seeds of a rebuild. A face's typicality is the mean of its best half of cosines to a
+deterministic sample of at most 300 of the person's faces (hash of the face id), so a mixed person
+gives the dominant individual and a person of 13,000 faces costs 300 comparisons a face. `faces` take the most
+typical first, never two of one photo, none within cosine 0.95 of one taken, at most 2 a calendar year while
+there are enough years (undated faces count in no year; the newer first among equals). `core` starts from the
+most typical face a user placed in the person, else the most typical, and adds up to four faces that are the
+most like it (at least 0.5), each from another photo and under 0.95 to every one taken. A person of fewer than
+3 faces gets them as they are. All 920 people of the real library (76,000 faces) take under a second;
+`faces-audit -representatives n` times the computation on the cached mirror and prints the lists of
+the n biggest people, the years of the suggestions and the lowest cosine inside each core.
 
 When the Worker's `auto_merge` is on, the same pass proposes merges with `ProposeMerges`, a pair at a time
 where all of these hold: the rescored pair (see "Same-photo and same-time rules") reaches `-merge-threshold`, with at most 2 photos in which they are different people; both people have at least 5 faces; not

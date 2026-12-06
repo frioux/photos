@@ -124,22 +124,24 @@ type Runner struct {
 	gpu sync.Mutex    // one detection at a time
 	cpu chan struct{} // decoding and rendering, which are heavy in memory
 
-	claimed         int
-	pending         []int64 // faces stored and not yet assigned
-	newSinceCluster int
-	clusterCursor   int64 // the last face id of the clustering window before
-	clusterMore     bool  // the sweep of the unassigned faces has windows left
-	newSinceSim     int
-	lastSimilarity  time.Time
-	simDuration     time.Duration
-	lastGeneration  int64
-	lastSave        time.Time
-	noPeople        bool // the Worker answered that it has no PullPeople
-	drained         bool // the last Claim of work found nothing waiting for anything
-	pendingReassign bool // faces of two models were held: place everything again once the old ones are gone
-	rep             reporter
-	phase           atomic.Value // string
-	working         sync.Map     // kind -> *atomic.Int64
+	claimed           int
+	pending           []int64 // faces stored and not yet assigned
+	newSinceCluster   int
+	clusterCursor     int64 // the last face id of the clustering window before
+	clusterMore       bool  // the sweep of the unassigned faces has windows left
+	newSinceSim       int
+	lastSimilarity    time.Time
+	simDuration       time.Duration
+	lastGeneration    int64
+	lastSave          time.Time
+	repSent           map[int64]uint64 // person -> fingerprint of the faces last sent with Representatives
+	noRepresentatives bool             // the Worker answered that it has no Representatives
+	noPeople          bool             // the Worker answered that it has no PullPeople
+	drained           bool             // the last Claim of work found nothing waiting for anything
+	pendingReassign   bool             // faces of two models were held: place everything again once the old ones are gone
+	rep               reporter
+	phase             atomic.Value // string
+	working           sync.Map     // kind -> *atomic.Int64
 
 	hintMu     sync.Mutex
 	reassignOK bool // the Worker's reassign_ready of the latest Claim or Report

@@ -2,6 +2,7 @@ package runloop
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -626,5 +627,94 @@ func TestUserPlacedFacesSeparateMingledSiblingsAtAReassignPass(t *testing.T) {
 		if got := fw.face(f.id); got.person != 2 || got.by != "auto" {
 			t.Errorf("a sibling's face stayed: %+v", got)
 		}
+	}
+}
+
+func representativesRig(t *testing.T, mutate func(fw *fakeWorker)) (*fakeWorker, *rig) {
+	t.Helper()
+	fw := newFake(t)
+	fw.mutate(func() { fw.hasPeople = true })
+	// Faces of one person are alike (cosine about 0.7) but not frames of one moment.
+	vec := func(dir, seed int) []float32 {
+		v := vec(dir, 0)
+		v[300+seed] = 0.8
+		var s float64
+		for _, x := range v {
+			s += float64(x * x)
+		}
+		for i := range v {
+			v[i] /= float32(math.Sqrt(s))
+		}
+		return v
+	}
+	for p, first := range map[int64]int{1: 0, 2: 10, 3: 20} {
+		fw.addPerson(p)
+		for i := 0; i < 6; i++ {
+			fw.addFace(p*10+int64(i), p, "auto", vec(int(p)*40, first+i))
+		}
+	}
+	fw.addPerson(4) // hidden: nothing is sent for it
+	for i := 0; i < 6; i++ {
+		fw.addFace(40+int64(i), 4, "auto", vec(200, i))
+	}
+	fw.mutate(func() { fw.hidden[4] = true })
+	if mutate != nil {
+		fw.mutate(func() { mutate(fw) })
+	}
+	return fw, directRig(t, fw)
+}
+
+func TestRepresentativesAreSentForEachPersonOnceUntilTheirFacesChange(t *testing.T) {
+	fw, g := representativesRig(t, nil)
+	if err := g.r.similarityPass(context.Background(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	calls := fw.callsOf("Representatives")
+	if len(calls) != 1 {
+		t.Fatalf("%d Representatives calls", len(calls))
+	}
+	got := map[int64]int{}
+	for _, raw := range calls[0].args["people"].([]any) {
+		p := raw.(map[string]any)
+		got[int64(p["person_id"].(float64))] = len(p["faces"].([]any))
+		if n := len(p["core"].([]any)); n == 0 || n > 5 {
+			t.Errorf("person %v has a core of %d", p["person_id"], n)
+		}
+	}
+	if len(got) != 3 || got[1] != 6 || got[2] != 6 || got[3] != 6 {
+		t.Errorf("people sent: %v, want 1, 2 and 3 with 6 faces each (4 is hidden)", got)
+	}
+	// Nothing changed: nothing is sent again.
+	if err := g.r.similarityPass(context.Background(), "again"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(fw.callsOf("Representatives")); n != 1 {
+		t.Errorf("%d calls after a pass with no change", n)
+	}
+	// A face that moves changes two people, and only they are sent.
+	g.r.mir.MergePerson(3, 2)
+	g.r.sendRepresentatives(context.Background())
+	calls = fw.callsOf("Representatives")
+	if len(calls) != 2 {
+		t.Fatalf("%d calls after a merge", len(calls))
+	}
+	people := calls[1].args["people"].([]any)
+	if len(people) != 1 || people[0].(map[string]any)["person_id"] != 2.0 {
+		t.Errorf("sent after the merge: %v", people)
+	}
+}
+
+func TestAWorkerWithoutRepresentativesIsAskedOnce(t *testing.T) {
+	fw, g := representativesRig(t, func(fw *fakeWorker) { fw.noRepresentatives = true })
+	for _, why := range []string{"first", "second"} {
+		if err := g.r.similarityPass(context.Background(), why); err != nil {
+			t.Fatalf("%s pass: %v", why, err)
+		}
+	}
+	if n := len(fw.callsOf("Representatives")); n != 1 {
+		t.Errorf("%d Representatives calls, want 1", n)
+	}
+	if n := len(fw.callsOf("SimilarityReplace")); n != 2 {
+		t.Errorf("%d SimilarityReplace calls: the pass should not be affected", n)
 	}
 }
