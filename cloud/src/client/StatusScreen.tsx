@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { Status, User, WorkState } from "../shared/types";
+import type { QueueDepth, Status, User, WorkState } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -24,6 +24,19 @@ function Counts({ title, counts }: { title: string; counts: Partial<Record<WorkS
   );
 }
 
+function Queue({ title, q }: { title: string; q: QueueDepth }) {
+  return (
+    <li>
+      <span>{title}</span>
+      <b>
+        {count(q.ready)} ready, {count(q.leased)} with the runner
+        {q.waiting > 0 && `, ${count(q.waiting)} waiting to retry`}
+        {q.failed > 0 && `, ${count(q.failed)} failed`}
+      </b>
+    </li>
+  );
+}
+
 export function StatusScreen({ user }: { user: User }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
@@ -38,7 +51,7 @@ export function StatusScreen({ user }: { user: User }) {
 
   useEffect(() => void load(), []);
   // Work in progress is worth watching (while the page is on screen); otherwise the refresh button will do.
-  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) > 0);
+  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) + status.queues.render.leased + status.queues.faces.leased > 0);
   useEffect(() => {
     if (!working) return;
     const t = setInterval(() => document.visibilityState === "visible" && void load(), 10_000);
@@ -49,7 +62,7 @@ export function StatusScreen({ user }: { user: User }) {
     await api("POST", "/api/status/retry");
     await load();
   });
-  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0);
+  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.faces.failed ?? 0);
 
   return (
     <div class="screen">
@@ -125,7 +138,68 @@ export function StatusScreen({ user }: { user: User }) {
                 )}
               </section>
             )}
+            <section class="card">
+              <h2>Runner</h2>
+              <ul class="kv">
+                <li>
+                  <span>State</span>
+                  <b class={status.runner.online ? "" : "muted"}>{status.runner.online ? "online" : status.runner.seenAt === null ? "never seen" : `offline, last seen ${relativeTime(status.runner.seenAt)}`}</b>
+                </li>
+                {status.runner.report && status.runner.report.kinds.length > 0 && (
+                  <li>
+                    <span>Does</span>
+                    <b>{status.runner.report.kinds.join(", ")}</b>
+                  </li>
+                )}
+                {Object.entries(status.runner.report?.models ?? {}).map(([k, m]) => (
+                  <li key={k}>
+                    <span>Model for {k}</span>
+                    <b>{m}</b>
+                  </li>
+                ))}
+                {Object.entries(status.runner.report?.working ?? {}).map(([k, n]) => (
+                  <li key={k}>
+                    <span>Working on {k}</span>
+                    <b>
+                      {count(n)}
+                      {status.runner.report?.rate[k] ? `, ${status.runner.report.rate[k]}/min` : ""}
+                    </b>
+                  </li>
+                ))}
+              </ul>
+              {status.runner.report?.status && <p class="muted">{status.runner.report.status}</p>}
+              <h3>Queues</h3>
+              <ul class="kv">
+                <Queue title="Rendering" q={status.queues.render} />
+                <Queue title="Faces" q={status.queues.faces} />
+                <li>
+                  <span>Reassign pass</span>
+                  <b>{status.queues.reassign.ready + status.queues.reassign.leased + status.queues.reassign.waiting > 0 ? "wanted" : "none"}</b>
+                </li>
+              </ul>
+            </section>
             <Counts title="Faces" counts={status.faces} />
+            <section class="card">
+              <h2>People</h2>
+              <ul class="kv">
+                <li>
+                  <span>Named</span>
+                  <b>{count(status.people.named)}</b>
+                </li>
+                <li>
+                  <span>Suggestions</span>
+                  <b>{count(status.people.suggested)}</b>
+                </li>
+                <li>
+                  <span>Faces found</span>
+                  <b>{count(status.people.faces)}</b>
+                </li>
+                <li>
+                  <span>Faces with no person</span>
+                  <b>{count(status.people.unassigned)}</b>
+                </li>
+              </ul>
+            </section>
             <button class="btn" onClick={() => void load()}>
               Refresh
             </button>

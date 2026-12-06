@@ -151,9 +151,9 @@ describe("thumbnails", () => {
     const at = (await alarmAt())!;
     expect(at - t0).toBeGreaterThan(100_000);
     expect(at - t0).toBeLessThan(130_000);
-    expect(await row("a")).toMatchObject({ thumb_state: "pending", meta_state: "pending" }); // metadata waited too
+    // Metadata runs beside thumbnails, so it may already be done; only the thumbnails wait for Retry-After.
+    expect(await row("a")).toMatchObject({ thumb_state: "pending" });
     expect((await status()).lastError).toContain("rate limit");
-    expect(fake.all.filter((c) => c.route === "get_metadata")).toHaveLength(0);
     fake.on.thumbs = allThumbs();
     await fire();
     expect(await row("a")).toMatchObject({ thumb_state: "done", meta_state: "done" });
@@ -238,6 +238,46 @@ describe("one alarm", () => {
     expect(fake.all.filter((c) => c.route === "list_folder")).toHaveLength(1);
     expect(fake.all.filter((c) => c.route === "list_folder/continue")).toHaveLength(1);
     expect(await status()).toMatchObject({ photos: 21, thumbs: { done: 21 }, meta: { done: 21 } });
+  });
+});
+
+describe("the work budget", () => {
+  const entries = Array.from({ length: 10 }, (_, i) => file(`p${i}`, `/p/${i}.jpg`));
+  const setup = () => {
+    const fake = fakeDropbox(page(entries, "c1"));
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    return fake;
+  };
+
+  it("does one unit of each per alarm when the budget is spent at once, and many units when it is not", async () => {
+    const fake = setup();
+    await runInDurableObject(libraryStub(), async (l: Library, state) => {
+      l.workBudgetMs = 0;
+      await l.requestSync();
+      await state.storage.deleteAlarm();
+      await l.alarm(); // the listing, then one unit of each
+      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(1);
+      expect(fake.all.filter((c) => c.route === "get_metadata")).toHaveLength(10);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      await state.storage.deleteAlarm();
+      l.workBudgetMs = 20_000;
+      await l.alarm(); // everything that is left, in one alarm
+      expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(3);
+      expect(l.status()).toMatchObject({ thumbs: { done: 10 }, meta: { done: 10 } });
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("stops the loop on a rate limit and re-arms for later, for thumbnails and metadata alike", async () => {
+    const fake = setup();
+    fake.on.thumbs = () => new Response("{}", { status: 429, headers: { "Retry-After": "90" } });
+    fake.on.metadata = () => new Response("{}", { status: 429, headers: { "Retry-After": "90" } });
+    await sync();
+    const at = (await alarmAt())!;
+    expect(at - Date.now()).toBeGreaterThan(60_000);
+    expect(fake.all.filter((c) => c.route === "get_thumbnail_batch")).toHaveLength(1);
+    expect(await status()).toMatchObject({ thumbs: { pending: 10 }, meta: { pending: 10 } });
   });
 });
 

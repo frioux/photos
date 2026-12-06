@@ -12,6 +12,7 @@ export default defineConfig({
           TOKEN_KEY: "test-token-key",
           DROPBOX_APP_KEY: "test-app-key",
           DROPBOX_APP_SECRET: "test-app-secret",
+          RUNNER_TOKEN: "test-runner-token",
         },
       },
     }),

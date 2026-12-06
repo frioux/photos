@@ -1,13 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
-import type { FolderEntry, FoldersResponse, PhotoDetail, PhotoRow, PhotosResponse, Status, WorkState } from "../shared/types";
+import type {
+  FaceCorrectionResult, FolderEntry, FoldersResponse, PeopleResponse, PersonFacesResponse, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  RpcResponse, RunnerReport, RunnerStatus, Status, WorkState,
+} from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
   ResponseTooLarge,
 } from "./dropbox";
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { base64url, type Env } from "./http";
+import { dateFromName, DAY, plausible, rank } from "./capture";
+import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
+import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
+import { thumbVersion, Work, WORK_INDEXES } from "./work";
 
-const DAY = 86_400_000;
 // A deleted row is kept this long, so a move that arrives as delete-then-add finds its row again.
 const PURGE_AFTER = 7 * DAY;
 const OAUTH_TTL = 10 * 60_000;
@@ -33,6 +39,15 @@ const META_WAIT = 10 * 60_000;
 const TRASH_UNIT = 100;
 const FAILED_LISTED = 50;
 const MAX_FOLDERS = 1000;
+// A runner with no socket that has not reported for this long (s) is taken to be asleep; one with a socket is live
+// while it has given a sign of life (a ping, or the socket's opening) within LIVE ms.
+const FRESH = 30;
+const LIVE = 45_000;
+const PEOPLE_UNNAMED = 300;
+const FACES_PAGE = 100;
+const invalidArg = (name: string): never => {
+  throw invalid(`${name}: wrong type`);
+};
 
 // Only media is kept; every other file is dropped at sync time. Video is indexed by date and path only.
 const VIDEO = new Set(["mov", "mp4", "m4v", "avi"]);
@@ -67,49 +82,9 @@ const folderRange = (p: string) => [p + "/", p + "0"];
 
 const SORT_AT = "COALESCE(taken_at, server_modified)";
 
-// Names the content of a photo in thumbnail URLs and in the R2 object's metadata: it changes when the content does.
-export const thumbVersion = (contentHash: unknown, rev: unknown): string => String(contentHash ?? rev).slice(0, 16);
-
 type Stage = "sync" | "trash" | "thumb" | "meta";
 
 const thumbKeys = (dropboxId: string) => [`thumbs/${dropboxId}/lg.jpg`, `thumbs/${dropboxId}/sm.jpg`];
-
-// ---- capture time ----
-// A stamp as "2019-07-04T12:34:56Z", or null when it is not a plausible capture time. Dropbox gives
-// time_taken as an ISO timestamp with a Z; cameras store local time without a zone, so it is the wall-clock
-// time of the shot, not necessarily true UTC. The same goes for times read from file names.
-function plausible(t: number): string | null {
-  if (!Number.isFinite(t) || t < Date.UTC(1990, 0, 1) || t > Date.now() + DAY) return null;
-  return new Date(t).toISOString().replace(".000Z", "Z");
-}
-
-function fromParts(y: number, mo: number, d: number, h: number, mi: number, sec: number): string | null {
-  const t = Date.UTC(y, mo - 1, d, h, mi, sec);
-  const check = new Date(t);
-  if (h > 23 || mi > 59 || sec > 59 || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
-  return plausible(t);
-}
-
-// "2019-07-04 12.34.56.jpg" (Dropbox Camera Uploads), "Screenshot 2019-07-04 at 1.34.56 PM.png", "IMG_20190704_123456.jpg",
-// "PXL_20190704_123456789.jpg", "20190704_123456.jpg". A date alone is taken as midnight.
-const NAME_DATES: RegExp[] = [
-  /(?<!\d)((?:19|20)\d\d)-(\d\d)-(\d\d)(?:[ _T]+(?:at[ _]+)?(\d{1,2})[.:-](\d\d)[.:-](\d\d)(?:\s*([AP])M)?)?(?!\d)/i,
-  /(?<!\d)((?:19|20)\d\d)(\d\d)(\d\d)[_-]?(\d\d)(\d\d)(\d\d)\d{0,3}(?!\d)/,
-];
-
-function dateFromName(path: string): string | null {
-  const name = path.slice(path.lastIndexOf("/") + 1);
-  for (const re of NAME_DATES) {
-    const m = re.exec(name);
-    if (!m) continue;
-    let hour = Number(m[4] ?? 0);
-    const meridiem = m[7]?.toUpperCase();
-    if (meridiem) hour = (hour % 12) + (meridiem === "P" ? 12 : 0);
-    const stamp = fromParts(Number(m[1]), Number(m[2]), Number(m[3]), hour, Number(m[5] ?? 0), Number(m[6] ?? 0));
-    if (stamp) return stamp;
-  }
-  return null;
-}
 
 const toPhoto = (r: Row): PhotoRow => ({
   id: r.id as number,
@@ -135,9 +110,24 @@ const toPhoto = (r: Row): PhotoRow => ({
 export class Library extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
   private client: { sealed: string; dropbox: Dropbox } | null = null;
+  private faces = new FaceStore(this.db());
+  private work = new Work(this.db(), this.env.BUCKET, this.faces);
+  // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
+  private runnerWork = false;
+
+  private db(): Db {
+    return {
+      rows: (q, ...a) => this.rows(q, ...a),
+      getState: (k) => this.getState(k),
+      setState: (k, v) => this.setState(k, v),
+      tx: (f) => this.ctx.storage.transactionSync(f),
+    };
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // Keepalives from the runner are answered without waking the object.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -164,7 +154,15 @@ export class Library extends DurableObject<Env> {
           meta_error TEXT,
           meta_tries INTEGER NOT NULL DEFAULT 0,
           meta_after INTEGER NOT NULL DEFAULT 0,
-          seen_gen INTEGER NOT NULL DEFAULT 0
+          seen_gen INTEGER NOT NULL DEFAULT 0,
+          render_state TEXT NOT NULL DEFAULT 'pending',
+          render_tries INTEGER NOT NULL DEFAULT 0,
+          render_after INTEGER NOT NULL DEFAULT 0,
+          render_error TEXT,
+          face_tries INTEGER NOT NULL DEFAULT 0,
+          face_after INTEGER NOT NULL DEFAULT 0,
+          face_error TEXT,
+          face_model TEXT
         );
         -- Photos whose R2 thumbnails are to be deleted (purged, or under a new exclude prefix).
         CREATE TABLE IF NOT EXISTS r2_trash (dropbox_id TEXT PRIMARY KEY);
@@ -176,7 +174,13 @@ export class Library extends DurableObject<Env> {
       `);
       // A table made before these columns existed gets them.
       const have = new Set(this.rows("SELECT name FROM pragma_table_info('photos')").map((r) => r.name));
-      for (const [col, ddl] of [["meta_error", "TEXT"], ["meta_tries", "INTEGER NOT NULL DEFAULT 0"], ["meta_after", "INTEGER NOT NULL DEFAULT 0"]]) {
+      for (const [col, ddl] of [
+        ["meta_error", "TEXT"], ["meta_tries", "INTEGER NOT NULL DEFAULT 0"], ["meta_after", "INTEGER NOT NULL DEFAULT 0"],
+        // The runner's work (see work.ts): the state, tries, wait and error of each kind.
+        ["render_state", "TEXT NOT NULL DEFAULT 'pending'"], ["render_tries", "INTEGER NOT NULL DEFAULT 0"],
+        ["render_after", "INTEGER NOT NULL DEFAULT 0"], ["render_error", "TEXT"],
+        ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
+      ]) {
         if (!have.has(col)) this.sql.exec(`ALTER TABLE photos ADD COLUMN ${col} ${ddl}`);
       }
       if (!have.has("meta_after")) {
@@ -189,8 +193,13 @@ export class Library extends DurableObject<Env> {
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
-        CREATE INDEX IF NOT EXISTS photos_failed ON photos (id) WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed');
+        DROP INDEX IF EXISTS photos_failed;
+        CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
+          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed');
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
+        ${WORK_INDEXES}
+        ${FACE_SCHEMA}
+        CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
     });
   }
@@ -270,29 +279,50 @@ export class Library extends DurableObject<Env> {
     return this.client.dropbox;
   }
 
+  // How long an alarm keeps taking thumbnail and metadata units before it re-arms (tests make it tiny).
+  workBudgetMs = 20_000;
+
   async alarm(): Promise<void> {
     let delay = 0;
     try {
       const dropbox = await this.dropbox();
-      const steps: [stage: Stage, run: () => Promise<void>][] = [];
-      if (dropbox && this.getState("want_sync")) steps.push(["sync", () => this.syncStep(dropbox)]);
-      steps.push(["trash", () => this.trashStep()]);
-      if (dropbox && !this.getState("work_stopped")) {
-        steps.push(["thumb", () => this.thumbStep(dropbox)], ["meta", () => this.metaStep(dropbox)]);
-      }
-      for (const [stage, run] of steps) {
+      let halt = false;
+      let lastError: string | null = null;
+      const stopped = (stage: Stage, e: unknown) => {
+        const w = this.failed(stage, e);
+        lastError = this.getState("last_error") ?? lastError;
+        delay = Math.max(delay, w.ms);
+        if (w.stop) halt = true;
+      };
+      const once = async (stage: Stage, run: () => Promise<unknown>) => {
         try {
           await run();
         } catch (e) {
-          const w = this.failed(stage, e);
-          delay = Math.max(delay, w.ms);
-          if (w.stop) break;
+          stopped(stage, e);
         }
+      };
+      if (dropbox && this.getState("want_sync")) await once("sync", () => this.syncStep(dropbox));
+      if (!halt) await once("trash", () => this.trashStep());
+      if (dropbox && !halt && !this.getState("work_stopped")) {
+        // Thumbnails (one batch in flight, for memory) and metadata (its lanes) hit different Dropbox hosts, so
+        // they run side by side, each unit after unit until the budget is spent, nothing is left or something fails.
+        const deadline = Date.now() + this.workBudgetMs;
+        const loop = async (stage: "thumb" | "meta", unit: () => Promise<boolean>) => {
+          try {
+            while (!halt && (await unit()) && Date.now() < deadline);
+          } catch (e) {
+            stopped(stage, e);
+          }
+        };
+        await Promise.all([loop("thumb", () => this.thumbStep(dropbox)), loop("meta", () => this.metaStep(dropbox))]);
+        // A step that succeeded beside one that failed must not wipe the failure from the status.
+        if (lastError !== null) this.setState("last_error", lastError);
       }
     } catch (e) {
       console.error(e);
       delay = 60_000;
     }
+    this.flushWake();
     // An alarm handler that throws is retried a few times and then dropped: always finish by arming it.
     const next = this.nextWorkAt();
     if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + delay));
@@ -302,7 +332,7 @@ export class Library extends DurableObject<Env> {
   // the only work is media info Dropbox asked to be re-requested; null when nothing is left.
   private nextWorkAt(): number | null {
     const now = Date.now();
-    if (this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length) return now;
+    if (this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
     if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
     if (this.rows("SELECT 1 FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL LIMIT 1").length) return now;
     const meta = this.rows("SELECT meta_after FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL ORDER BY meta_after LIMIT 1")[0];
@@ -340,6 +370,8 @@ export class Library extends DurableObject<Env> {
       this.setState("listing_gen", null);
     }
     const purgeBefore = new Date(Date.now() - PURGE_AFTER).toISOString();
+    this.faces.dropPhotos("deleted_at IS NOT NULL AND deleted_at < ?", Date.now(), purgeBefore);
+    this.faces.purgeGone(Date.now());
     this.sql.exec("INSERT OR IGNORE INTO r2_trash SELECT dropbox_id FROM photos WHERE deleted_at IS NOT NULL AND deleted_at < ?", purgeBefore);
     this.sql.exec("DELETE FROM photos WHERE deleted_at IS NOT NULL AND deleted_at < ?", purgeBefore);
     this.setState("last_sync_at", Date.now());
@@ -369,8 +401,9 @@ export class Library extends DurableObject<Env> {
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, seen_gen)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "lat", "lon", "width", "height", "error", "meta_error"].map(keep).join(", ")},
-         ${["meta_state", "face_state"].map(redo).join(", ")}, ${["meta_tries", "meta_after"].map(zero).join(", ")},
+         ${["taken_at", "taken_source", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error"].map(keep).join(", ")},
+         ${["meta_state", "face_state", "render_state"].map(redo).join(", ")},
+         ${["meta_tries", "meta_after", "render_tries", "render_after", "face_tries", "face_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
@@ -453,7 +486,7 @@ export class Library extends DurableObject<Env> {
 
   // ---- thumbnails ----
   // Up to THUMB_BATCH pending photos in one Dropbox call: a 2048 px and a 640 px JPEG each, written to R2.
-  private async thumbStep(dropbox: Dropbox): Promise<void> {
+  private async thumbStep(dropbox: Dropbox): Promise<boolean> {
     const rows = this.rows(
       "SELECT id, dropbox_id, size, content_hash, rev FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL ORDER BY id LIMIT ?",
       THUMB_BATCH,
@@ -468,6 +501,7 @@ export class Library extends DurableObject<Env> {
       this.setState("last_error", null);
       this.setState("work_failures", null);
     }
+    return rows.length > 0;
   }
 
   // A batch that fails (other than by rate limit or a revoked link) is retried one photo at a time: the photos
@@ -530,16 +564,19 @@ export class Library extends DurableObject<Env> {
       "UPDATE photos SET thumb_state = ?, error = ? WHERE id = ? AND content_hash IS ? AND thumb_state = 'pending'",
       state, error, r.id as number, (r.content_hash as string | null) ?? null,
     );
+    // A thumbnail makes faces claimable, and a file Dropbox cannot convert is the runner's to render.
+    if (state === "done" || state === "unsupported") this.runnerWork = true;
   }
 
   // ---- metadata: capture time, place and size ----
-  private async metaStep(dropbox: Dropbox): Promise<void> {
+  private async metaStep(dropbox: Dropbox): Promise<boolean> {
     const now = Date.now();
     const queue = this.rows(
-      "SELECT id, dropbox_id, path_lower, server_modified, content_hash, meta_tries FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
+      "SELECT id, dropbox_id, path_lower, server_modified, content_hash, meta_tries, taken_source FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
       now, META_UNIT,
     );
-    if (!queue.length) return;
+    if (!queue.length) return false;
+    const unit = queue.length;
     // A file's own failure marks that file. When nothing at all succeeded the trouble is global and is rethrown.
     let stop: unknown = null;
     let worked = 0;
@@ -562,6 +599,7 @@ export class Library extends DurableObject<Env> {
     for (const [r, e] of bad) this.metaFailed(r, (e instanceof Error ? e.message : String(e)).slice(0, 300));
     this.setState("last_error", null);
     this.setState("work_failures", null);
+    return unit > 0;
   }
 
   private metaFailed(r: Row, error: string): void {
@@ -590,10 +628,14 @@ export class Library extends DurableObject<Env> {
     const lon = media?.location?.longitude;
     // 0,0 is what a missing fix is often written as; unknown stays NULL.
     const place = typeof lat === "number" && typeof lon === "number" && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat !== 0 || lon !== 0);
+    // What the runner already reported (EXIF) stays unless this source is better; a missing value keeps what is there.
+    const better = takenAt !== null && rank(source) >= rank(r.taken_source);
     this.sql.exec(
-      `UPDATE photos SET meta_state = 'done', meta_error = NULL, taken_at = ?, taken_source = ?, lat = ?, lon = ?, width = ?, height = ?
+      `UPDATE photos SET meta_state = 'done', meta_error = NULL,
+         taken_at = CASE WHEN ? THEN ? ELSE taken_at END, taken_source = CASE WHEN ? THEN ? ELSE taken_source END,
+         lat = COALESCE(?, lat), lon = COALESCE(?, lon), width = COALESCE(?, width), height = COALESCE(?, height)
        WHERE id = ? AND content_hash IS ?`,
-      takenAt, takenAt ? source : null, place ? lat : null, place ? lon : null,
+      better ? 1 : 0, takenAt, better ? 1 : 0, source, place ? lat : null, place ? lon : null,
       positive(media?.dimensions?.width), positive(media?.dimensions?.height),
       r.id as number, (r.content_hash as string | null) ?? null,
     );
@@ -601,6 +643,11 @@ export class Library extends DurableObject<Env> {
 
   // ---- R2 clean-up ----
   private async trashStep(): Promise<void> {
+    const crops = this.rows("SELECT face_id FROM face_trash LIMIT ?", TRASH_UNIT).map((r) => r.face_id as number);
+    if (crops.length) {
+      await this.env.BUCKET.delete(crops.map((id) => `faces/${id}.jpg`));
+      this.sql.exec("DELETE FROM face_trash WHERE face_id IN (SELECT value FROM json_each(?))", JSON.stringify(crops));
+    }
     const ids = this.rows("SELECT dropbox_id FROM r2_trash LIMIT ?", TRASH_UNIT / 2).map((r) => r.dropbox_id as string);
     if (!ids.length) return;
     const marks = ids.map(() => "?").join(",");
@@ -627,6 +674,7 @@ export class Library extends DurableObject<Env> {
       this.sql.exec("DELETE FROM exclude_prefixes");
       for (const p of next) this.sql.exec("INSERT INTO exclude_prefixes (prefix) VALUES (?)", p);
       for (const p of next.filter((p) => !before.includes(p))) {
+        this.faces.dropPhotos(`path_lower = ? OR (${FOLDER_RANGE})`, Date.now(), p, ...folderRange(p));
         this.sql.exec(`INSERT OR IGNORE INTO r2_trash SELECT dropbox_id FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
         this.sql.exec(`DELETE FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
       }
@@ -637,15 +685,215 @@ export class Library extends DurableObject<Env> {
     return next;
   }
 
+  // ---- the runner (RUNNER.md) ----
+  private methods: Record<string, (a: Args) => unknown> = {
+    Claim: (a) => this.work.claim(a),
+    Finish: async (a) => {
+      const r = await this.work.finish(a);
+      if (a.kind === "render") this.runnerWork = true; // faces can be claimed now
+      return r;
+    },
+    Fail: (a) => this.work.fail(a),
+    StoreFaces: (a) => this.work.storeFaces(a),
+    RequeueFaces: (a) => {
+      const n = this.work.requeueFaces(str(a.model, "model", 100));
+      if (n) this.runnerWork = true;
+      return { requeued: n };
+    },
+    OriginalLink: async (a) => {
+      const r = await this.originalLink(int(a.photo_id, "photo_id"));
+      if ("error" in r) throw new RpcError(r.status === 404 ? "not_found" : "unavailable", r.error);
+      return { url: r.link };
+    },
+    PullFaces: (a) => {
+      const since = a.since === undefined || a.since === null ? "" : typeof a.since === "string" ? a.since : invalidArg("since");
+      const limit = a.limit === undefined ? PULL_DEFAULT : int(a.limit, "limit", 1, PULL_MAX);
+      return this.faces.pull(since, limit, a.embeddings !== false);
+    },
+    Assign: (a) => this.faces.assign(list(a.assignments, "assignments", MAX_ASSIGNMENTS)),
+    Clusters: (a) => this.faces.clusters(list(a.groups, "groups", MAX_GROUPS) as unknown[][]),
+    Report: (a) => this.report(a),
+  };
+
+  // One runner call, from /runner/rpc or the socket: `{result}` or `{error: {code, message}}`.
+  async runnerCall(method: unknown, args: unknown): Promise<RpcResponse> {
+    try {
+      const f = typeof method === "string" && Object.hasOwn(this.methods, method) ? this.methods[method] : null;
+      if (!f) throw new RpcError("invalid", `unknown method ${String(method)}`);
+      return { result: await f(obj(args ?? {}, "args")) };
+    } catch (e) {
+      if (e instanceof RpcError) return { error: { code: e.code, message: e.message } };
+      const message = e instanceof Error ? e.message : String(e);
+      if (message.startsWith("invalid")) return { error: { code: "invalid", message } };
+      if (message.startsWith("not found")) return { error: { code: "not_found", message } };
+      console.error(e);
+      return { error: { code: /constraint/i.test(message) ? "conflict" : "internal", message: "internal error" } };
+    } finally {
+      this.flushWake();
+    }
+  }
+
+  private report(a: Args): Record<string, never> {
+    const kinds = list(a.kinds, "kinds", 10).map((k) => str(k, "kinds[]", 20));
+    const numbers = (v: unknown, name: string) => Object.fromEntries(Object.entries(obj(v ?? {}, name)).slice(0, 10).map(([k, n]) => [k, typeof n === "number" && Number.isFinite(n) ? n : 0]));
+    const models = Object.fromEntries(Object.entries(obj(a.models ?? {}, "models")).slice(0, 10).map(([k, m]) => [k, str(m, `models.${k}`, 100)]));
+    const report: RunnerReport = {
+      kinds, models, working: numbers(a.working, "working"), rate: numbers(a.rate, "rate"),
+      status: a.status === undefined ? "" : typeof a.status === "string" ? a.status.slice(0, 200) : invalidArg("status"),
+    };
+    this.sql.exec(
+      "INSERT INTO runner_report (id, report, reported_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET report = excluded.report, reported_at = excluded.reported_at",
+      JSON.stringify(report), Date.now(),
+    );
+    return {};
+  }
+
+  // The runner's socket: GET /runner/ws, authenticated by the Worker, which says so in X-Socket.
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("X-Socket") !== "runner" || request.headers.get("Upgrade") !== "websocket") {
+      return new Response("expected a WebSocket", { status: 426 });
+    }
+    const { 0: client, 1: server } = new WebSocketPair();
+    // A runner back from suspension leaves a dead socket behind.
+    for (const old of this.ctx.getWebSockets("runner")) old.close(1000, "replaced");
+    this.ctx.acceptWebSocket(server, ["runner"]);
+    server.serializeAttachment({ at: Date.now() });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  // `{id, method, args}` from the runner, answered `{id, result}` or `{id, error}`.
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    let id: unknown;
+    let reply: RpcResponse;
+    try {
+      const frame = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message));
+      id = frame?.id;
+      if (!frame || typeof frame.method !== "string" || typeof id !== "number") throw new Error();
+      if (frame.args != null && (typeof frame.args !== "object" || Array.isArray(frame.args))) throw new Error();
+      reply = await this.runnerCall(frame.method, frame.args);
+    } catch {
+      reply = { error: { code: "invalid", message: "expected {id, method, args}" } };
+    }
+    try {
+      ws.send(JSON.stringify({ ...(typeof id === "number" && { id }), ...reply }));
+    } catch {
+      // The runner went away before the answer; it asks again when it is back.
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    try {
+      ws.close(1000, "closing");
+    } catch {
+      // Already closed.
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    await this.webSocketClose(ws);
+  }
+
+  private lastSocket(): number | null {
+    let best: number | null = null;
+    for (const ws of this.ctx.getWebSockets("runner")) {
+      if (ws.readyState !== 1) continue;
+      const at = Math.max(ws.deserializeAttachment()?.at ?? 0, this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0);
+      if (best === null || at > best) best = at;
+    }
+    return best;
+  }
+
+  private runnerStatus(): RunnerStatus {
+    const r = this.rows("SELECT report, reported_at FROM runner_report")[0];
+    const socket = this.lastSocket();
+    const reportedAt = r ? (r.reported_at as number) : 0;
+    const live = socket !== null && Date.now() - socket <= LIVE;
+    const seen = Math.max(socket ?? 0, reportedAt);
+    return {
+      online: live || (reportedAt > 0 && Date.now() - reportedAt <= FRESH * 1000),
+      seenAt: seen || null,
+      report: r ? (JSON.parse(r.report as string) as RunnerReport) : null,
+    };
+  }
+
+  // Tells the runner's socket there may be work. Pings never wake the object; this is the only way work reaches the runner
+  // without it asking.
+  private nudgeRunner(): void {
+    this.runnerWork = true;
+    this.flushWake();
+  }
+
+  private flushWake(): void {
+    if (!this.runnerWork) return;
+    this.runnerWork = false;
+    for (const ws of this.ctx.getWebSockets("runner")) {
+      try {
+        ws.send('{"wake":true}');
+      } catch {
+        // Closing.
+      }
+    }
+  }
+
+  // For the Worker's upload routes: the version a rendered thumbnail must carry, and whether a face wants a crop.
+  renderTarget(dropboxId: string): string | null {
+    return this.work.renderTarget(dropboxId);
+  }
+
+  faceLive(id: number): boolean {
+    return this.work.faceLive(id);
+  }
+
+  // ---- people ----
+  listPeople(includeHidden: boolean): PeopleResponse {
+    return this.faces.people(includeHidden, PEOPLE_UNNAMED);
+  }
+
+  personFaces(id: number, cursor: string | null): PersonFacesResponse | null {
+    return this.faces.personFaces(id, cursor, FACES_PAGE);
+  }
+
+  patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
+    return this.faces.patchPerson(id, name, hidden);
+  }
+
+  mergePeople(target: number, from: number[]): PersonSummary {
+    const merged = this.faces.merge(target, from, Date.now());
+    this.nudgeRunner();
+    return merged;
+  }
+
+  correctFaces(body: Record<string, unknown>): FaceCorrectionResult {
+    const faceIds = Array.isArray(body.ids) ? body.ids : [];
+    if (!faceIds.length || faceIds.length > MAX_CORRECTION || faceIds.some((i) => !Number.isInteger(i) || i < 1)) throw new Error(`invalid ids: 1 to ${MAX_CORRECTION} face ids`);
+    const modes = ["personId", "newPerson", "reject"].filter((k) => body[k] !== undefined);
+    if (modes.length !== 1) throw new Error("invalid: give exactly one of personId, newPerson, reject");
+    const change: { personId?: number; newPerson?: string; reject?: boolean } = {};
+    if (body.personId !== undefined) {
+      if (!Number.isInteger(body.personId) || (body.personId as number) < 1) throw new Error("invalid personId");
+      change.personId = body.personId as number;
+    } else if (body.newPerson !== undefined) {
+      const name = typeof body.newPerson === "string" ? body.newPerson.trim().replace(/\s+/g, " ") : "";
+      if (!name || name.length > 100) throw new Error("invalid newPerson: a name of 1 to 100 characters");
+      change.newPerson = name;
+    } else if (body.reject === true) change.reject = true;
+    else throw new Error("invalid reject");
+    const r = this.faces.correct(faceIds as number[], change, Date.now());
+    if (r.changed) this.nudgeRunner();
+    return { changed: r.changed, person: r.personId === null ? null : this.faces.person(r.personId) };
+  }
+
   // ---- reading ----
   status(): Status {
     const counts = { thumbs: {}, meta: {}, faces: {} } as Record<string, Partial<Record<WorkState, number>>>;
     let photos = 0;
+    let renderFailed = 0;
     for (const r of this.rows(
-      "SELECT thumb_state, meta_state, face_state, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3",
+      "SELECT thumb_state, meta_state, face_state, render_state, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4",
     )) {
       const n = r.n as number;
       photos += n;
+      if (r.render_state === "failed") renderFailed += n;
       for (const [key, col] of [["thumbs", "thumb_state"], ["meta", "meta_state"], ["faces", "face_state"]] as const) {
         const s = r[col] as WorkState;
         counts[key][s] = (counts[key][s] ?? 0) + n;
@@ -662,13 +910,19 @@ export class Library extends DurableObject<Env> {
       faces: counts.faces,
       lastSyncAt: last === null ? null : Number(last),
       lastError: this.getState("last_error"),
+      runner: this.runnerStatus(),
+      queues: this.work.depths({ render: renderFailed, faces: counts.faces.failed ?? 0 }),
+      people: this.faces.stats(),
       failed: this.rows(
-        `SELECT id, path_display, thumb_state, meta_state, error, meta_error FROM photos
-         WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed') ORDER BY id LIMIT ?`,
+        `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, error, meta_error, render_error, face_error FROM photos
+         WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed')
+         ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
         ...(r.thumb_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "thumbnail" as const, error: (r.error as string | null) ?? "failed" }] : []),
         ...(r.meta_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "metadata" as const, error: (r.meta_error as string | null) ?? "failed" }] : []),
+        ...(r.render_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "render" as const, error: (r.render_error as string | null) ?? "failed" }] : []),
+        ...(r.face_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "faces" as const, error: (r.face_error as string | null) ?? "failed" }] : []),
       ]).slice(0, FAILED_LISTED),
     };
   }
@@ -682,9 +936,18 @@ export class Library extends DurableObject<Env> {
          meta_error = CASE WHEN meta_state = 'failed' THEN NULL ELSE meta_error END,
          meta_tries = CASE WHEN meta_state = 'failed' THEN 0 ELSE meta_tries END,
          meta_after = CASE WHEN meta_state = 'failed' THEN 0 ELSE meta_after END,
-         meta_state = CASE WHEN meta_state = 'failed' THEN 'pending' ELSE meta_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed') RETURNING id`,
+         meta_state = CASE WHEN meta_state = 'failed' THEN 'pending' ELSE meta_state END,
+         render_error = CASE WHEN render_state = 'failed' THEN NULL ELSE render_error END,
+         render_tries = CASE WHEN render_state = 'failed' THEN 0 ELSE render_tries END,
+         render_after = CASE WHEN render_state = 'failed' THEN 0 ELSE render_after END,
+         render_state = CASE WHEN render_state = 'failed' THEN 'pending' ELSE render_state END,
+         face_error = CASE WHEN face_state = 'failed' THEN NULL ELSE face_error END,
+         face_tries = CASE WHEN face_state = 'failed' THEN 0 ELSE face_tries END,
+         face_after = CASE WHEN face_state = 'failed' THEN 0 ELSE face_after END,
+         face_state = CASE WHEN face_state = 'failed' THEN 'pending' ELSE face_state END
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed') RETURNING id`,
     ).length;
+    if (changed) this.nudgeRunner();
     this.setState("work_failures", null);
     this.setState("work_stopped", null);
     if (this.getState("refresh_token")) await this.ctx.storage.setAlarm(Date.now());
@@ -693,9 +956,21 @@ export class Library extends DurableObject<Env> {
 
   // The plain timeline: newest first by (taken_at, else server_modified), then id, in keyset pages.
   // `from` (inclusive) and `to` (exclusive) bound the sort date; each is a date or a UTC time as ISO 8601.
-  listPhotos(opts: { prefix: string | null; from?: string | null; to?: string | null; cursor: string | null; limit: number }): PhotosResponse {
+  // `people` (person ids) keeps the photos with every one of them in it (`mode` "all") or any (`mode` "any").
+  listPhotos(opts: {
+    prefix: string | null; from?: string | null; to?: string | null; cursor: string | null; limit: number; people?: number[]; mode?: string | null;
+  }): PhotosResponse {
     const where = ["deleted_at IS NULL"];
     const args: SqlStorageValue[] = [];
+    if (opts.people?.length) {
+      const mode = opts.mode ?? "all";
+      if (mode !== "all" && mode !== "any") throw new Error("invalid mode");
+      const people = [...new Set(opts.people)];
+      if (people.length > 10 || people.some((p) => !Number.isInteger(p) || p < 1)) throw new Error("invalid people");
+      const c = FaceStore.searchCondition(people, mode);
+      where.push(c.sql);
+      args.push(...c.args);
+    }
     for (const [name, op, value] of [["from", ">=", opts.from], ["to", "<", opts.to]] as const) {
       if (!value) continue;
       if (!/^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d)?Z?)?$/.test(value)) throw new Error(`invalid ${name}`);
@@ -733,6 +1008,7 @@ export class Library extends DurableObject<Env> {
       serverModified: r.server_modified as string,
       thumbError: (r.error as string | null) ?? null,
       metaError: (r.meta_error as string | null) ?? null,
+      faces: this.faces.photoFaces(id),
     };
   }
 

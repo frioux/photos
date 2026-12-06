@@ -3,3 +3,4 @@ ORIGIN=http://localhost:5173
 TOKEN_KEY=any-long-random-string-for-local-dev
 DROPBOX_APP_KEY=
 DROPBOX_APP_SECRET=
+RUNNER_TOKEN=any-long-random-string

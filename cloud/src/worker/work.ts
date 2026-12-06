@@ -1,0 +1,294 @@
+import type { QueueDepth, WorkKind } from "../shared/types";
+import { plausible, rank, SOURCE_RANK } from "./capture";
+import { FaceStore, parseNewFaces, type Db } from "./faces";
+import { int, invalid, num, RpcError, str, type Args } from "./rpc";
+
+// Names the content of a photo in thumbnail URLs and in the R2 object's metadata: it changes when the content does.
+export const thumbVersion = (contentHash: unknown, rev: unknown): string => String(contentHash ?? rev).slice(0, 16);
+
+export const MAX_TRIES = 5;
+export const LEASE_DEFAULT = 10 * 60_000;
+export const LEASE_MIN = 60_000;
+export const LEASE_MAX = 60 * 60_000;
+export const MAX_CLAIM = 100;
+const REASSIGN_WAIT_MAX = 60 * 60_000;
+
+// 1, 5, 25 and 125 minutes after the first four failures.
+export const waitAfter = (tries: number): number => 60_000 * 5 ** (tries - 1);
+
+// Per-photo work. A kind owns four columns of `photos`: `<state>` (pending | done | failed), `<prefix>_tries` (claims
+// in this round), `<prefix>_after` (not claimable before this time, ms: a lease while the runner holds the photo, a
+// wait after a failure) and `<prefix>_error`. The photo is in the queue when `where` holds and the state is pending.
+// A later kind (`embed`, `caption`) is one more entry here and the same four columns.
+interface Kind {
+  state: string;
+  tries: string;
+  after: string;
+  error: string;
+  where: string;
+}
+
+export const KINDS: Record<"render" | "faces", Kind> = {
+  render: { state: "render_state", tries: "render_tries", after: "render_after", error: "render_error", where: "thumb_state = 'unsupported' AND kind = 'photo'" },
+  faces: { state: "face_state", tries: "face_tries", after: "face_after", error: "face_error", where: "thumb_state = 'done' AND kind = 'photo'" },
+};
+
+const queued = (k: Kind) => `${k.state} = 'pending' AND ${k.where} AND deleted_at IS NULL`;
+
+// What each queue scan reads, built from the same text as the queries so SQLite can use it.
+export const WORK_INDEXES = Object.entries(KINDS)
+  .map(([name, k]) => `CREATE INDEX IF NOT EXISTS photos_${name}_todo ON photos (${k.after}, id) WHERE ${queued(k)};`)
+  .join("\n");
+
+const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
+
+const exifTime = (v: unknown): string => {
+  const s = str(v, "taken_at", 40);
+  if (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?$/.test(s)) throw invalid("taken_at: expected the camera's local time, like 2019-07-04T12:34:56");
+  const stamp = plausible(Date.parse(s.replace(" ", "T").replace(/Z?$/, "Z")));
+  if (!stamp) throw invalid("taken_at: not a plausible capture time");
+  return stamp;
+};
+
+type Row = Record<string, SqlStorageValue>;
+
+export class Work {
+  constructor(
+    private db: Db,
+    private bucket: R2Bucket,
+    private faces: FaceStore,
+    private now: () => number = Date.now,
+  ) {}
+
+  // ---- claiming ----
+
+  // Leases up to `limit` items of the given kinds, in the order named. `next_at` is when, with nobody doing anything,
+  // something more becomes claimable (a lease runs out, a wait ends); null when nothing is waiting for time.
+  claim(a: Args): { items: unknown[]; next_at: number | null } {
+    if (!Array.isArray(a.kinds) || !a.kinds.length) throw invalid("kinds: expected a non-empty array of render, faces, reassign");
+    const kinds = [...new Set(a.kinds.map((k) => str(k, "kinds[]", 20)))];
+    for (const k of kinds) if (k !== "reassign" && !isKind(k)) throw invalid(`kinds: unknown kind ${k}`);
+    const limit = a.limit === undefined ? 1 : int(a.limit, "limit", 1, MAX_CLAIM);
+    const lease = a.lease_s === undefined ? LEASE_DEFAULT : int(a.lease_s, "lease_s", LEASE_MIN / 1000, LEASE_MAX / 1000) * 1000;
+    const t = this.now();
+    const items: unknown[] = [];
+    let next: number | null = null;
+    const soonest = (at: number | null) => {
+      if (at !== null && (next === null || at < next)) next = at;
+    };
+    for (const kind of kinds) {
+      if (kind === "reassign") {
+        if (items.length < limit) {
+          const item = this.claimReassign(t, lease);
+          if (item) items.push(item);
+        }
+        soonest(this.reassignAt(t));
+        continue;
+      }
+      if (!isKind(kind)) continue;
+      const k = KINDS[kind];
+      while (items.length < limit) {
+        const rows = this.db.rows(
+          `SELECT id, dropbox_id, path_display, size, content_hash, rev, width, height, ${k.tries} AS tries FROM photos
+           WHERE ${queued(k)} AND ${k.after} <= ? ORDER BY ${k.after}, id LIMIT ?`,
+          t, limit - items.length,
+        );
+        if (!rows.length) break;
+        for (const r of rows) {
+          const tries = r.tries as number;
+          if (tries >= MAX_TRIES) {
+            // Leased again and again and never finished: the runner crashes on it.
+            this.db.rows(`UPDATE photos SET ${k.state} = 'failed', ${k.error} = ? WHERE id = ?`, `leased ${tries} times without a result`, r.id as number);
+            continue;
+          }
+          this.db.rows(`UPDATE photos SET ${k.tries} = ?, ${k.after} = ?, ${k.error} = NULL WHERE id = ?`, tries + 1, t + lease, r.id as number);
+          const base = { kind, photo_id: r.id, dropbox_id: r.dropbox_id, version: thumbVersion(r.content_hash, r.rev), attempt: tries + 1, lease_until: t + lease };
+          items.push(kind === "render" ? { ...base, path: r.path_display, size: r.size } : { ...base, width: r.width ?? null, height: r.height ?? null });
+        }
+      }
+      const later = this.db.rows(`SELECT MIN(${k.after}) AS at FROM photos WHERE ${queued(k)} AND ${k.after} > ?`, t)[0].at;
+      soonest((later as number | null) ?? null);
+    }
+    return { items, next_at: next };
+  }
+
+  private claimReassign(t: number, lease: number): unknown | null {
+    const seq = Number(this.db.getState("reassign_seq")) || 0;
+    if (seq <= (Number(this.db.getState("reassign_done")) || 0) || (Number(this.db.getState("reassign_after")) || 0) > t) return null;
+    const tries = (Number(this.db.getState("reassign_tries")) || 0) + 1;
+    this.db.setState("reassign_tries", tries);
+    this.db.setState("reassign_after", t + lease);
+    this.db.setState("reassign_claimed", seq);
+    this.db.setState("reassign_error", null);
+    return { kind: "reassign", attempt: tries, lease_until: t + lease };
+  }
+
+  private reassignAt(t: number): number | null {
+    const seq = Number(this.db.getState("reassign_seq")) || 0;
+    if (seq <= (Number(this.db.getState("reassign_done")) || 0)) return null;
+    const after = Number(this.db.getState("reassign_after")) || 0;
+    return after > t ? after : null;
+  }
+
+  // ---- results ----
+
+  // The photo a result is about, if the result is still wanted: the same content, and the same claim.
+  private current(kind: keyof typeof KINDS, a: Args): Row {
+    const k = KINDS[kind];
+    const id = int(a.photo_id, "photo_id");
+    const attempt = int(a.attempt, "attempt");
+    const version = str(a.version, "version", 64);
+    const r = this.db.rows(
+      `SELECT id, dropbox_id, content_hash, rev, taken_at, taken_source, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${queued(k)}`, id,
+    )[0];
+    if (!r) throw new RpcError("conflict", `photo ${id} is not waiting for ${kind} any more`);
+    if (thumbVersion(r.content_hash, r.rev) !== version) throw new RpcError("conflict", `photo ${id} has new content since it was claimed`);
+    if (r.tries !== attempt) throw new RpcError("conflict", `photo ${id} has been claimed again (attempt ${String(r.tries)})`);
+    return r;
+  }
+
+  async finish(a: Args): Promise<Record<string, never>> {
+    const kind = str(a.kind, "kind", 20);
+    if (kind === "reassign") return this.finishReassign(a);
+    if (kind === "render") return this.finishRender(a);
+    if (kind === "faces") return this.finishFaces(a);
+    throw invalid(`kind: unknown kind ${kind}`);
+  }
+
+  private async finishRender(a: Args): Promise<Record<string, never>> {
+    const r = this.current("render", a);
+    const version = thumbVersion(r.content_hash, r.rev);
+    for (const size of ["lg", "sm"]) {
+      const o = await this.bucket.head(`thumbs/${r.dropbox_id}/${size}.jpg`);
+      if (o?.customMetadata?.version !== version) throw invalid(`the ${size} thumbnail is not uploaded for this version: PUT /runner/thumb/${r.dropbox_id}/${size}?version=${version}`);
+    }
+    const takenAt = a.taken_at == null ? null : exifTime(a.taken_at);
+    let place: [number, number] | null = null;
+    if (a.lat != null || a.lon != null) {
+      const lat = num(a.lat, "lat", -90, 90);
+      const lon = num(a.lon, "lon", -180, 180);
+      if (lat !== 0 || lon !== 0) place = [lat, lon];
+    }
+    let size: [number, number] | null = null;
+    if (a.width != null || a.height != null) size = [int(a.width, "width", 1, 200_000), int(a.height, "height", 1, 200_000)];
+    const cur = this.current("render", a); // nothing changed while the thumbnails were being looked at
+    const useTime = takenAt !== null && rank(cur.taken_source) < SOURCE_RANK.exif;
+    const noPlace = cur.lat === null && cur.lon === null;
+    this.db.rows(
+      `UPDATE photos SET thumb_state = 'done', error = NULL, render_state = 'done', render_error = NULL, render_after = 0,
+         taken_at = ?, taken_source = ?, lat = ?, lon = ?, width = ?, height = ? WHERE id = ?`,
+      useTime ? takenAt : (cur.taken_at as string | null), useTime ? "exif" : (cur.taken_source as string | null),
+      noPlace && place ? place[0] : (cur.lat as number | null), noPlace && place ? place[1] : (cur.lon as number | null),
+      cur.width === null && size ? size[0] : (cur.width as number | null), cur.height === null && size ? size[1] : (cur.height as number | null),
+      cur.id as number,
+    );
+    return {};
+  }
+
+  // Keeps the faces of one photo for this claim: the old ones are replaced (see FaceStore.store). The crops are
+  // uploaded next, and `finish` checks that they all are.
+  async storeFaces(a: Args): Promise<{ faces: { id: number; person_id: number | null; assigned_by: "user" | null }[] }> {
+    const r = this.current("faces", a);
+    str(a.model, "model", 100);
+    const faces = parseNewFaces(a.faces);
+    return { faces: this.faces.store(r.id as number, faces, this.now()).map((f) => ({ id: f.id, person_id: f.personId, assigned_by: f.assignedBy })) };
+  }
+
+  private async finishFaces(a: Args): Promise<Record<string, never>> {
+    const model = str(a.model, "model", 100);
+    const r = this.current("faces", a);
+    const live = this.db.rows("SELECT id FROM faces WHERE photo_id = ? AND gone = 0", r.id as number).map((f) => f.id as number);
+    const heads = await Promise.all(live.map((id) => this.bucket.head(`faces/${id}.jpg`)));
+    const missing = live.filter((_, i) => !heads[i]);
+    if (missing.length) throw invalid(`no crop uploaded for face ${missing.join(", ")}: PUT /runner/face/<id>`);
+    const cur = this.current("faces", a);
+    this.db.rows("UPDATE photos SET face_state = 'done', face_model = ?, face_error = NULL, face_after = 0 WHERE id = ?", model, cur.id as number);
+    return {};
+  }
+
+  private finishReassign(a: Args): Record<string, never> {
+    this.reassignCurrent(a);
+    this.db.setState("reassign_done", this.db.getState("reassign_claimed"));
+    this.db.setState("reassign_tries", null);
+    this.db.setState("reassign_error", null);
+    // Corrections made during the pass keep their quiet period.
+    if ((Number(this.db.getState("reassign_seq")) || 0) <= (Number(this.db.getState("reassign_done")) || 0)) this.db.setState("reassign_after", 0);
+    return {};
+  }
+
+  private reassignCurrent(a: Args): void {
+    const attempt = int(a.attempt, "attempt");
+    if (attempt !== Number(this.db.getState("reassign_tries")) || (Number(this.db.getState("reassign_claimed")) || 0) <= (Number(this.db.getState("reassign_done")) || 0)) {
+      throw new RpcError("conflict", "the reassign pass was claimed again, or is already finished");
+    }
+  }
+
+  // A failed try: it waits and is tried again, until MAX_TRIES (or `permanent`) leaves it failed until someone retries it.
+  fail(a: Args): { state: "pending" | "failed"; retry_at: number | null } {
+    const kind = str(a.kind, "kind", 20);
+    const error = str(a.error, "error", 2000).slice(0, 300);
+    const t = this.now();
+    if (kind === "reassign") {
+      this.reassignCurrent(a);
+      const tries = Number(this.db.getState("reassign_tries"));
+      const at = t + Math.min(waitAfter(tries), REASSIGN_WAIT_MAX);
+      this.db.setState("reassign_after", at);
+      this.db.setState("reassign_error", error);
+      return { state: "pending", retry_at: at };
+    }
+    if (!isKind(kind)) throw invalid(`kind: unknown kind ${kind}`);
+    const k = KINDS[kind];
+    const r = this.current(kind, a);
+    const tries = r.tries as number;
+    if (a.permanent === true || tries >= MAX_TRIES) {
+      this.db.rows(`UPDATE photos SET ${k.state} = 'failed', ${k.error} = ?, ${k.after} = 0 WHERE id = ?`, error, r.id as number);
+      return { state: "failed", retry_at: null };
+    }
+    const at = t + waitAfter(tries);
+    this.db.rows(`UPDATE photos SET ${k.after} = ?, ${k.error} = ? WHERE id = ?`, at, error, r.id as number);
+    return { state: "pending", retry_at: at };
+  }
+
+  // Photos whose faces were found by another model go back in the queue. Returns how many.
+  requeueFaces(model: string): number {
+    return this.db.rows(
+      `UPDATE photos SET face_state = 'pending', face_tries = 0, face_after = 0, face_error = NULL
+       WHERE face_state = 'done' AND face_model IS NOT ? AND kind = 'photo' AND deleted_at IS NULL RETURNING id`, model,
+    ).length;
+  }
+
+  // ---- reading ----
+
+  // The version a render upload must carry, for a photo whose thumbnails the runner is making; null if none is wanted.
+  renderTarget(dropboxId: string): string | null {
+    const r = this.db.rows(`SELECT content_hash, rev FROM photos WHERE dropbox_id = ? AND ${queued(KINDS.render)}`, dropboxId)[0];
+    return r ? thumbVersion(r.content_hash, r.rev) : null;
+  }
+
+  faceLive(id: number): boolean {
+    return this.db.rows("SELECT 1 FROM faces WHERE id = ? AND gone = 0", id).length > 0;
+  }
+
+  depths(failed: { render: number; faces: number }): Record<WorkKind, QueueDepth> {
+    const t = this.now();
+    const count = (kind: keyof typeof KINDS, extra: string) => {
+      const k = KINDS[kind];
+      return this.db.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${queued(k)} AND ${extra.replaceAll("AFTER", k.after).replaceAll("ERROR", k.error)}`, t)[0].n as number;
+    };
+    const one = (kind: keyof typeof KINDS, f: number): QueueDepth => ({
+      ready: count(kind, "AFTER <= ?"),
+      leased: count(kind, "AFTER > ? AND ERROR IS NULL"),
+      waiting: count(kind, "AFTER > ? AND ERROR IS NOT NULL"),
+      failed: f,
+    });
+    const seq = Number(this.db.getState("reassign_seq")) || 0;
+    const wanted = seq > (Number(this.db.getState("reassign_done")) || 0);
+    const after = Number(this.db.getState("reassign_after")) || 0;
+    const error = this.db.getState("reassign_error");
+    return {
+      render: one("render", failed.render),
+      faces: one("faces", failed.faces),
+      reassign: { ready: wanted && after <= t ? 1 : 0, leased: wanted && after > t && !error ? 1 : 0, waiting: wanted && after > t && error ? 1 : 0, failed: 0 },
+    };
+  }
+}

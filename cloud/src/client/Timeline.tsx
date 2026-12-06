@@ -6,6 +6,7 @@ import { apiQuery, hasFilters, parseSearch, timelineUrl } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout } from "./layout";
 import { Lightbox } from "./Lightbox";
+import { SelectedPeople } from "./PeoplePicker";
 import { go, navigate, useLocation } from "./router";
 
 // Rows are drawn this far (px) above and below the viewport; the next page is asked for this far from the end.
@@ -95,6 +96,9 @@ export function Timeline({ user }: { user: User }) {
       <header class="bar">
         <h1>Photos</h1>
         <FilterPanel filters={filters} onChange={setFilters} />
+        <a class="btn small" href="/people" onClick={go("/people")}>
+          People
+        </a>
         <a class="btn small" href="/status" onClick={go("/status")}>
           Status
         </a>
@@ -102,6 +106,7 @@ export function Timeline({ user }: { user: User }) {
           {user.name}
         </a>
       </header>
+      <SelectedPeople filters={filters} onChange={setFilters} />
       <div
         class="scroll grid"
         ref={box}
@@ -142,6 +147,7 @@ export function Timeline({ user }: { user: User }) {
       </div>
       {openId !== null && (
         <Lightbox
+          user={user}
           id={openId}
           photos={data.photos}
           hasMore={data.next !== null}

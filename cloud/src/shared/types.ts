@@ -45,12 +45,39 @@ export interface Passkey {
 
 export type WorkState = "pending" | "done" | "failed" | "unsupported";
 
-// A photo whose thumbnail or metadata could not be had, for the status screen.
+// A photo whose thumbnail, metadata, rendering or faces could not be had, for the status screen.
 export interface FailedItem {
   id: number;
   path: string;
-  stage: "thumbnail" | "metadata";
+  stage: "thumbnail" | "metadata" | "render" | "faces";
   error: string;
+}
+
+// The work the runner claims. `reassign` is library-wide; the others are per photo.
+export type WorkKind = "render" | "faces" | "reassign";
+
+// Photos of one kind of work: ready to be claimed, leased to the runner, waiting for a retry, and failed for good.
+export interface QueueDepth {
+  ready: number;
+  leased: number;
+  waiting: number;
+  failed: number;
+}
+
+// What the runner says about itself (RUNNER.md, `Report`).
+export interface RunnerReport {
+  kinds: string[];
+  models: Record<string, string>;
+  working: Record<string, number>;
+  rate: Record<string, number>;
+  status: string;
+}
+
+export interface RunnerStatus {
+  // A live socket, or a report within the last 30 seconds when there is none.
+  online: boolean;
+  seenAt: number | null;
+  report: RunnerReport | null;
 }
 
 export interface Status {
@@ -67,6 +94,9 @@ export interface Status {
   lastError: string | null;
   // At most the first 50 failures; the counts above hold the totals.
   failed: FailedItem[];
+  runner: RunnerStatus;
+  queues: Record<WorkKind, QueueDepth>;
+  people: { named: number; suggested: number; hidden: number; faces: number; unassigned: number };
 }
 
 export interface PhotoRow {
@@ -88,6 +118,18 @@ export interface PhotoRow {
   faceState: WorkState;
 }
 
+// A face on a photo, with its box (0..1 of the image) and who it is.
+export interface PhotoFace {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  personId: number | null;
+  personName: string | null;
+  assignedBy: "auto" | "user" | null;
+}
+
 export interface PhotosResponse {
   photos: PhotoRow[];
   nextCursor: string | null;
@@ -100,6 +142,50 @@ export interface PhotoDetail extends PhotoRow {
   serverModified: string;
   thumbError: string | null;
   metaError: string | null;
+  faces: PhotoFace[];
+}
+
+export interface PersonSummary {
+  id: number;
+  name: string | null;
+  hidden: boolean;
+  faces: number;
+  // /face/<coverFaceId> is the crop that stands for the person; null while they have no face.
+  coverFaceId: number | null;
+}
+
+export interface PeopleResponse {
+  // Named people (by name), then unnamed ones by size.
+  people: PersonSummary[];
+  // More unnamed people exist than were listed.
+  truncated: boolean;
+}
+
+export interface PersonFace {
+  id: number;
+  photoId: number;
+  assignedBy: "auto" | "user" | null;
+  // Similarity at which the runner assigned it; null for a user's choice.
+  score: number | null;
+}
+
+export interface PersonFacesResponse {
+  person: PersonSummary;
+  faces: PersonFace[];
+  nextCursor: string | null;
+}
+
+// PATCH /api/faces: who the faces are. One of `personId`, `newPerson` (a name) or `reject`.
+export interface FaceCorrection {
+  ids: number[];
+  personId?: number;
+  newPerson?: string;
+  reject?: boolean;
+}
+
+export interface FaceCorrectionResult {
+  changed: number;
+  person: PersonSummary | null;
 }
 
 export interface FolderEntry {
@@ -114,3 +200,8 @@ export interface FoldersResponse {
   prefix: string;
   folders: FolderEntry[];
 }
+
+// ---- the runner's RPC (RUNNER.md) ----
+export type RpcErrorCode = "invalid" | "not_found" | "conflict" | "unavailable" | "internal";
+
+export type RpcResponse = { result: unknown } | { error: { code: RpcErrorCode; message: string } };

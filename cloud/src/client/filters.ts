@@ -1,9 +1,12 @@
-// The timeline's filters live in the URL (`/?from=2019-01-01&to=2019-12-31&prefix=/trips&photo=12`), so a search can be
+// The timeline's filters live in the URL (`/?from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a search can be
 // bookmarked and the back button closes the lightbox. Dates are inclusive days here; the API's `to` is exclusive.
 export interface Filters {
   from: string;
   to: string;
   prefix: string;
+  // Person ids; `mode` says whether a photo needs all of them or any.
+  people: number[];
+  mode: "all" | "any";
 }
 
 const DAY = /^\d{4}-\d\d-\d\d$/;
@@ -13,7 +16,11 @@ export function parseSearch(search: string): { filters: Filters; photo: number |
   const day = (k: string) => (DAY.test(q.get(k) ?? "") ? q.get(k)! : "");
   const photo = Number(q.get("photo"));
   return {
-    filters: { from: day("from"), to: day("to"), prefix: q.get("prefix") ?? "" },
+    filters: {
+      from: day("from"), to: day("to"), prefix: q.get("prefix") ?? "",
+      people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
+      mode: q.get("mode") === "any" ? "any" : "all",
+    },
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
   };
 }
@@ -23,6 +30,8 @@ export function timelineUrl(f: Filters, photo: number | null = null): string {
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", f.to);
   if (f.prefix) q.set("prefix", f.prefix);
+  if (f.people.length) q.set("people", f.people.join(","));
+  if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
   return s ? `/?${s}` : "/";
@@ -41,6 +50,8 @@ export function apiQuery(f: Filters): string {
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", nextDay(f.to));
   if (f.prefix) q.set("prefix", f.prefix);
+  if (f.people.length) q.set("people", f.people.join(","));
+  if (f.people.length > 1) q.set("mode", f.mode);
   return q.toString();
 }
 
@@ -64,4 +75,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
   return { year: null, month: null };
 }
 
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix);
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length);
+export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all" };

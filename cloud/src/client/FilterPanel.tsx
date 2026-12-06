@@ -3,6 +3,8 @@ import type { FoldersResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { hasFilters, shortcut, span } from "./filters";
 import type { Filters } from "./filters";
+import { noFilters } from "./filters";
+import { PeoplePicker } from "./PeoplePicker";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 
@@ -99,9 +101,10 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
               <input class="input" type="date" value={filters.to} onChange={(e) => set({ to: (e.target as HTMLInputElement).value })} />
             </label>
           </div>
+          <PeoplePicker filters={filters} onChange={onChange} />
           <Folders prefix={filters.prefix} onPick={(prefix) => set({ prefix })} />
           <div class="row">
-            <button class="btn" disabled={!active} onClick={() => onChange({ from: "", to: "", prefix: "" })}>
+            <button class="btn" disabled={!active} onClick={() => onChange(noFilters)}>
               Clear filters
             </button>
             <button class="btn primary" onClick={() => setOpen(false)}>

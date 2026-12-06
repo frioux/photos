@@ -28,6 +28,7 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 | `TOKEN_KEY` | Any long random string (`openssl rand -base64 32`). AES-GCM key material for the stored Dropbox refresh token. Changing it unlinks Dropbox: link again. |
 | `DROPBOX_APP_KEY` | The app key from the Dropbox app console. |
 | `DROPBOX_APP_SECRET` | The app secret. Also verifies webhook signatures. |
+| `RUNNER_TOKEN` | Any long random string. The home runner's bearer token for `/runner/*`; unset, those routes refuse everything. See `RUNNER.md`. |
 
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
@@ -52,7 +53,7 @@ Object alarm and saves the cursor after every page.
 ## Thumbnails, dates and the one alarm
 
 The `Library` object has a single alarm. Each time it runs it does, in order: one Dropbox listing page (when a sync is
-due), R2 clean-up, one bounded unit of thumbnails, one bounded unit of metadata, then re-arms while anything is left. A
+due), R2 clean-up, then thumbnail and metadata units (side by side, unit after unit, for up to about 20 seconds), then re-arms while anything is left. A
 429 sets the next alarm to `Retry-After` for everything (the object never sleeps); other errors back off and, after five
 in a row, stop until the next webhook, cron or retry.
 
@@ -77,3 +78,14 @@ in a row, stop until the next webhook, cron or retry.
 - No setup beyond the existing bucket: the scopes `files.metadata.read` and `files.content.read` already cover these calls.
   A Library created by the listing-only version is upgraded when the object starts (columns, indexes, pending videos
   set to `unsupported`, a crawl in progress continues); test/upgrade.test.ts runs that path.
+
+## Faces and people (the runner)
+
+Model work is done by a home runner that dials out: see `RUNNER.md` for the whole protocol (`/runner/rpc`, the
+`/runner/ws` WebSocket, thumbnail and crop uploads). The Library keeps the queue in the `photos` columns (`render_*`,
+`face_*`: state, tries, a not-before time that is a lease or a retry wait, error), `people`, `faces` (with the 512 float32
+embedding), `face_rejections`. A Library made before faces existed gets the columns, tables and indexes when it starts;
+test/upgrade.test.ts runs that path. `GET /api/people`, `PATCH /api/people/{id}`, `POST /api/people/{id}/merge`,
+`GET /api/people/{id}/faces`, `PATCH /api/faces[/{id}]` (editor or owner), `GET /face/<id>` (crops), `GET /api/photos?people=1,2&mode=all|any`.
+The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (one thumbnail
+batch in flight, four metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.

@@ -5,6 +5,7 @@ import {
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library } from "./library";
+import { faceCrop, runnerAuthorized, runnerFacePut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut } from "./runner";
 import { dropboxWebhook } from "./webhook";
 
 export { Directory, Library };
@@ -97,6 +98,12 @@ route("POST", "/api/status/retry", async (request, env) => {
   return json({ retried: await library(env).retryFailed() });
 });
 
+function peopleParam(value: string | null): number[] {
+  if (!value) return [];
+  if (!/^\d+(,\d+)*$/.test(value)) throw fail(400, "people must be person ids separated by commas");
+  return value.split(",").map(Number);
+}
+
 route("GET", "/api/photos", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
@@ -106,6 +113,7 @@ route("GET", "/api/photos", async (request, env) => {
     return json(
       await library(env).listPhotos({
         prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
+        people: peopleParam(q.get("people")), mode: q.get("mode"),
       }),
     );
   } catch (e) {
@@ -153,6 +161,78 @@ route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/(sm|lg)", async (request, env, 
   }
   return new Response(object.body, { headers: { ...headers, "Content-Type": "image/jpeg", "Content-Length": String(object.size) } });
 });
+
+// Face crops, like thumbnails, come from R2 for any signed-in user.
+route("GET", "/face/(\\d{1,15})", async (request, env, params) => {
+  await requireUser(request, env);
+  return faceCrop(request, env, params);
+});
+
+// ---- people and faces: anyone signed in reads, an editor or owner writes ----
+route("GET", "/api/people", async (request, env) => {
+  await requireUser(request, env);
+  return json(await library(env).listPeople(new URL(request.url).searchParams.get("hidden") === "1"));
+});
+
+route("PATCH", "/api/people/(\\d+)", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const body = await readJson(request);
+  try {
+    return json(await library(env).patchPerson(Number(id), body.name, body.hidden));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// Body: { from: id | [ids] }. Each of `from` is merged into this person and deleted.
+route("POST", "/api/people/(\\d+)/merge", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const { from } = await readJson(request);
+  const sources = Array.isArray(from) ? from : [from];
+  if (!sources.length || sources.length > 100 || sources.some((s) => !Number.isInteger(s) || (s as number) < 1)) throw fail(400, "from must be a person id or a list of them");
+  try {
+    return json(await library(env).mergePeople(Number(id), sources as number[]));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+route("GET", "/api/people/(\\d+)/faces", async (request, env, [id]) => {
+  await requireUser(request, env);
+  try {
+    const page = await library(env).personFaces(Number(id), new URL(request.url).searchParams.get("cursor") || null);
+    if (!page) throw fail(404, "person not found");
+    return json(page);
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// Body: { ids: [faceIds], personId | newPerson: "Name" | reject: true }.
+route("PATCH", "/api/faces", async (request, env) => {
+  await requireUser(request, env, "editor");
+  try {
+    return json(await library(env).correctFaces(await readJson(request)));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+route("PATCH", "/api/faces/(\\d+)", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  try {
+    return json(await library(env).correctFaces({ ...(await readJson(request)), ids: [Number(id)] }));
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// ---- the runner: bearer token only (see RUNNER.md) ----
+route("POST", "/runner/rpc", runnerRpc);
+route("GET", "/runner/ws", runnerSocket);
+route("GET", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbGet);
+route("PUT", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbPut);
+route("PUT", "/runner/face/(\\d{1,15})", runnerFacePut);
 
 route("GET", "/api/exclude-prefixes", async (request, env) => {
   await requireUser(request, env, "owner");
@@ -212,6 +292,8 @@ export default {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/webhook/dropbox") return await dropboxWebhook(request, env);
+      // The runner's token, and only it, opens /runner; a cookie never does, and the token opens nothing else.
+      if (url.pathname.startsWith("/runner/") && !(await runnerAuthorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
       if (csrfBlocked(request, env, url.pathname)) throw fail(403, "cross-origin request refused");
       for (const [method, pattern, handler] of routes) {
         const m = request.method === method ? pattern.exec(url.pathname) : null;

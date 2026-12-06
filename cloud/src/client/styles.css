@@ -131,3 +131,41 @@ select.input { appearance: auto; }
 .tag { margin-left: 8px; padding: 1px 8px; border-radius: 8px; font-size: 12px; background: #2a2d34; color: #ccc; }
 .tag.warn { background: #5a4300; color: #ffd36b; }
 @media (hover: none) { .lightbox .nav { display: none; } }
+
+/* ---- people and faces ---- */
+.crop { border-radius: 50%; object-fit: cover; background: var(--card); flex: none; }
+.crop.empty { display: inline-block; }
+.crop.big { width: 100%; max-width: 96px; aspect-ratio: 1; height: auto; }
+.people { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px; }
+.person { display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; color: inherit; text-decoration: none; min-width: 0; }
+.person.dim { opacity: 0.55; }
+.person .name { font-weight: 600; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.row.wrap { flex-wrap: wrap; }
+.row .btn.small { flex: none; }
+.center-y { align-items: center; }
+.sticky { position: sticky; top: -16px; z-index: 2; background: var(--bg); padding: 8px 0; align-items: center; }
+.faces-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
+.facetile { position: relative; padding: 0; border: 3px solid transparent; border-radius: 8px; background: var(--card); aspect-ratio: 1; cursor: pointer; overflow: hidden; }
+.facetile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.facetile.on { border-color: var(--accent); }
+.facetile .badge { position: absolute; right: 3px; bottom: 3px; padding: 0 5px; border-radius: 6px; font-size: 11px; background: rgba(0, 0, 0, 0.65); color: #fff; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); flex: none; }
+.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px 0 6px; border-radius: 18px; border: 1px solid var(--border); background: var(--card); color: inherit; font: inherit; cursor: pointer; }
+.seg { display: inline-flex; gap: 4px; margin-left: auto; }
+.list .item.folder .crop { margin-right: 4px; }
+
+.lightbox .faceboxes { position: absolute; pointer-events: none; }
+.lightbox .facebox { position: absolute; padding: 0; border: 2px solid #fff; border-radius: 4px; background: transparent; opacity: 0; cursor: pointer; pointer-events: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); }
+.lightbox .faceboxes.show .facebox { opacity: 1; pointer-events: auto; }
+.lightbox .facebox.on { border-color: #6db3ff; }
+.lightbox .facebox .label { position: absolute; left: -2px; top: 100%; margin-top: 2px; padding: 0 6px; border-radius: 6px; font-size: 12px; white-space: nowrap; background: rgba(0, 0, 0, 0.7); color: #fff; }
+@media (hover: hover) {
+  .lightbox .stage:hover .facebox { opacity: 1; pointer-events: auto; }
+}
+.lightbox .who { display: flex; flex-wrap: wrap; gap: 12px; }
+.lightbox .facepanel { background: #1b1d22; border-radius: 10px; padding: 10px; }
+.lightbox .facepanel .input { background: #0d0e11; color: #fff; border-color: #343843; }
+.lightbox .facepanel .btn, .lightbox .facepanel .item { color: #fff; background: #2a2d34; border-color: #343843; }
+.lightbox .facepanel .item.folder { background: none; }
+.lightbox .link { color: #6db3ff; }

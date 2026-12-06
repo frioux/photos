@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { PhotoDetail, PhotoRow } from "../shared/types";
+import type { FaceCorrectionResult, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { Crop, PersonList, usePeople } from "./PeoplePicker";
+import { forgetPeople } from "./people";
+import { go } from "./router";
 
 const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
 
@@ -17,7 +20,60 @@ function when(detail: PhotoDetail): string {
   return at.toLocaleString(undefined, { timeZone: "UTC", dateStyle: "full", ...(dateOnly ? {} : { timeStyle: "medium" }) });
 }
 
+// The face the viewer picked: who it is, and (for editors) a way to say who it should be.
+function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: boolean; onChanged: () => void; onClose: () => void }) {
+  const people = usePeople();
+  const [choosing, setChoosing] = useState(false);
+  const [error, setError] = useState("");
+  const change = async (body: Record<string, unknown>) => {
+    setError("");
+    try {
+      await api<FaceCorrectionResult>("PATCH", `/api/faces/${face.id}`, body);
+      forgetPeople();
+      setChoosing(false);
+      onChanged();
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+  return (
+    <div class="facepanel stack">
+      <div class="row center-y">
+        <Crop id={face.id} size={48} />
+        <div class="grow">
+          {face.personId === null ? <span class="muted">Not identified</span> : <a href={`/people/${face.personId}`} onClick={go(`/people/${face.personId}`)}>{face.personName ?? "Unnamed"}</a>}
+        </div>
+        <button class="btn small" onClick={onClose}>
+          Done
+        </button>
+      </div>
+      {edit && !choosing && (
+        <div class="row wrap">
+          <button class="btn small" onClick={() => setChoosing(true)}>
+            {face.personId === null ? "Who is this?" : "Someone else"}
+          </button>
+          {face.personId !== null && (
+            <button class="btn small danger" onClick={() => void change({ reject: true })}>
+              Not {face.personName ?? "this person"}
+            </button>
+          )}
+        </div>
+      )}
+      {edit && choosing && (
+        <>
+          <PersonList people={people ?? []} exclude={face.personId === null ? [] : [face.personId]} onPick={(p) => void change({ personId: p.id })} onNew={(name) => void change({ newPerson: name })} />
+          <button class="btn small" onClick={() => setChoosing(false)}>
+            Cancel
+          </button>
+        </>
+      )}
+      {error && <p class="error">{error}</p>}
+    </div>
+  );
+}
+
 export function Lightbox(props: {
+  user: User;
   id: number;
   photos: PhotoRow[];
   hasMore: boolean;
@@ -25,23 +81,44 @@ export function Lightbox(props: {
   onMove: (id: number) => void;
   onClose: () => void;
 }) {
-  const { id, photos, hasMore, loadMore, onMove, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onMove, onClose } = props;
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
   const next = at >= 0 && at < photos.length - 1 ? photos[at + 1] : null;
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
   const [error, setError] = useState("");
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const image = useRef<HTMLImageElement>(null);
+  const [rect, setRect] = useState<{ l: number; t: number; w: number; h: number } | null>(null);
+  const [showFaces, setShowFaces] = useState(false);
+  const [pickedFace, setPickedFace] = useState<number | null>(null);
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
-    setDetail(null);
     setError("");
+    setPickedFace(null);
     let live = true;
     api<PhotoDetail>("GET", `/api/photos/${id}`)
       .then((d) => live && setDetail(d))
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
-  }, [id]);
+  }, [id, reload]);
+  useEffect(() => setDetail(null), [id]);
+
+  // The faces' boxes are laid over the image where it is drawn: the <img> is as big as the picture (max-width and
+  // max-height only), so its own box is the picture's.
+  const measure = () => {
+    const i = image.current;
+    setRect(i ? { l: i.offsetLeft, t: i.offsetTop, w: i.offsetWidth, h: i.offsetHeight } : null);
+  };
+  useEffect(() => {
+    const i = image.current;
+    if (!i) return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(i);
+    ro.observe(i.parentElement!);
+    return () => ro.disconnect();
+  }, [id, detail === null]);
 
   // The grid may have more pages when the last loaded photo is reached.
   useEffect(() => {
@@ -84,8 +161,23 @@ export function Lightbox(props: {
           }
         }}
       >
-        {showsImage ? <img key={id} src={thumbUrl(row, "lg")} alt={detail?.path ?? ""} draggable={false} /> : (
+        {showsImage ? <img key={id} ref={image} src={thumbUrl(row, "lg")} alt={detail?.path ?? ""} draggable={false} onLoad={measure} /> : (
           <p class="muted">{row?.kind === "video" ? "Video: no preview. Open the original to play it." : "No preview available."}</p>
+        )}
+        {rect && detail && detail.faces.length > 0 && (
+          <div class={`faceboxes${showFaces ? " show" : ""}`} style={{ left: `${rect.l}px`, top: `${rect.t}px`, width: `${rect.w}px`, height: `${rect.h}px` }}>
+            {detail.faces.map((f) => (
+              <button
+                key={f.id}
+                class={`facebox${pickedFace === f.id ? " on" : ""}`}
+                style={{ left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` }}
+                aria-label={f.personName ?? "Unidentified face"}
+                onClick={() => (setPickedFace(f.id), setShowFaces(true))}
+              >
+                {f.personName && <span class="label">{f.personName}</span>}
+              </button>
+            ))}
+          </div>
         )}
         {prev && (
           <button class="nav left" aria-label="Previous" onClick={() => onMove(prev.id)}>
@@ -121,7 +213,30 @@ export function Lightbox(props: {
                 </a>
               )}
               {detail.width && detail.height && <span class="muted">{detail.width} x {detail.height}</span>}
+              {detail.faces.length > 0 && (
+                <button class="link" aria-pressed={showFaces} onClick={() => setShowFaces(!showFaces)}>
+                  {showFaces ? "Hide faces" : `Show faces (${detail.faces.length})`}
+                </button>
+              )}
             </div>
+            {detail.faces.some((f) => f.personName) && (
+              <div class="who">
+                {[...new Map(detail.faces.filter((f) => f.personId !== null).map((f) => [f.personId, f])).values()].map((f) => (
+                  <a key={f.personId} href={`/?people=${f.personId}`} onClick={go(`/?people=${f.personId}`)}>
+                    {f.personName ?? "Unnamed"}
+                  </a>
+                ))}
+              </div>
+            )}
+            {pickedFace !== null && detail.faces.find((f) => f.id === pickedFace) && (
+              <FacePanel
+                key={pickedFace}
+                face={detail.faces.find((f) => f.id === pickedFace)!}
+                edit={user.role !== "viewer"}
+                onChanged={() => setReload((n) => n + 1)}
+                onClose={() => setPickedFace(null)}
+              />
+            )}
           </>
         )}
       </div>

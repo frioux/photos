@@ -4,7 +4,7 @@ import type { Library } from "./library";
 export interface Env {
   DIRECTORY: DurableObjectNamespace<Directory>;
   LIBRARY: DurableObjectNamespace<Library>;
-  // Thumbnails (thumbs/<dropbox id>/lg.jpg and sm.jpg) and, later, face crops.
+  // Thumbnails (thumbs/<dropbox id>/lg.jpg and sm.jpg) and face crops (faces/<face id>.jpg).
   BUCKET: R2Bucket;
   ASSETS: Fetcher;
   RP_ID: string;
@@ -13,6 +13,8 @@ export interface Env {
   TOKEN_KEY?: string;
   DROPBOX_APP_KEY?: string;
   DROPBOX_APP_SECRET?: string;
+  // Bearer token of the home runner (/runner/*). Unset: every /runner route refuses.
+  RUNNER_TOKEN?: string;
 }
 
 export type Handler = (request: Request, env: Env, params: string[]) => Promise<Response>;
@@ -32,11 +34,11 @@ export const oneLine = (s: string) => s.trim().replace(/\s+/g, " ");
 // What a JSON body may weigh; every body of this API is far smaller.
 export const JSON_LIMIT = 64_000;
 
-// The body as text, refusing (413) one over `max` bytes. A chunked body declares no length, so what is
+// The body as bytes, refusing (413) one over `max`. A chunked body declares no length, so what is
 // actually read is counted and the stream is dropped at the limit.
-export async function readText(request: Request, max: number): Promise<string> {
+export async function readBytes(request: Request, max: number): Promise<Uint8Array> {
   if (Number(request.headers.get("Content-Length") ?? 0) > max) throw fail(413, "request body too large");
-  if (!request.body) return "";
+  if (!request.body) return new Uint8Array();
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -56,7 +58,11 @@ export async function readText(request: Request, max: number): Promise<string> {
     all.set(c, at);
     at += c.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return all;
+}
+
+export async function readText(request: Request, max: number): Promise<string> {
+  return new TextDecoder().decode(await readBytes(request, max));
 }
 
 export async function readJson(request: Request): Promise<Record<string, unknown>> {
@@ -82,7 +88,8 @@ export function library(env: Env) {
 // Library methods signal a bad argument by throwing an Error whose message starts with "invalid".
 export function libraryFailure(e: unknown): unknown {
   const message = e instanceof Error ? e.message : "";
-  return message.startsWith("invalid") ? fail(400, message) : e;
+  if (message.startsWith("invalid")) return fail(400, message);
+  return message.startsWith("not found") ? fail(404, message) : e;
 }
 
 export async function sha256Hex(text: string): Promise<string> {

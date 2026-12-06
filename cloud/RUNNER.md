@@ -1,0 +1,276 @@
+# The runner protocol
+
+The runner is a process on a home machine that does the model work: it renders thumbnails for files Dropbox cannot
+convert, finds faces and embeds them, and decides which person a face belongs to. It keeps no store of its own. The
+Worker's `Library` object owns every state machine; the runner claims work, does it, and says what it found.
+This file is everything the runner's author needs. Anything not in it is not part of the protocol.
+
+The runner only dials out. Two transports carry the same calls:
+
+| | |
+| --- | --- |
+| `POST /runner/rpc` | One call per request. |
+| `GET /runner/ws` | A WebSocket for the same calls, which also lets the Worker push `{"wake":true}`. Use this one; keep the HTTP form for tools and tests. |
+
+Bytes (thumbnails, crops) never travel in a call: they go over plain HTTP routes below.
+
+## Authentication
+
+Every `/runner/*` request carries `Authorization: Bearer <RUNNER_TOKEN>`, the Worker secret of that name (set with
+`wrangler secret put RUNNER_TOKEN`). It is compared in constant time. With the secret unset **every** `/runner/*` route
+answers 401, so does a wrong or missing token, and a session cookie never counts. The token opens nothing under
+`/api/*`, `/thumb/*` or `/face/*`. Unauthenticated answers are `401 {"error":"unauthorized"}`.
+
+## Calls
+
+Request: `{"method": "Claim", "args": {...}}`. `args` is a JSON object (omit it for none) whose fields are named in the
+tables below; unknown fields are ignored.
+
+Reply, always HTTP 200 once authenticated (also for a body that is not JSON):
+
+```json
+{"result": {...}}
+{"error": {"code": "conflict", "message": "photo 12 has been claimed again (attempt 2)"}}
+```
+
+| code | meaning | what to do |
+| --- | --- | --- |
+| `invalid` | An argument is missing, the wrong type or out of range; or an upload the call needs is not there yet. | A bug in the runner; the message says which field. |
+| `not_found` | The thing does not exist (a photo, a Dropbox file that is gone). | Drop it. |
+| `conflict` | The result is stale: the photo was claimed again, its content changed, or it is no longer waiting for this work. | Throw the result away; do not retry. |
+| `unavailable` | Dropbox is rate limiting or unreachable (`OriginalLink`). | Try again later. |
+| `internal` | The Worker failed. | Try again with a delay. |
+
+Over the WebSocket the frame is `{"id": 7, "method": "Claim", "args": {...}}` and the answer is
+`{"id": 7, "result": {...}}` or `{"id": 7, "error": {...}}`; calls may overlap and are matched by `id` (a number). A frame
+of any other shape is answered `{"error": {"code": "invalid", ...}}`, with the `id` if it had one. The request body of
+`/runner/rpc` is limited to 4 MiB (the largest legitimate call, the faces of one photo, is about 0.6 MiB).
+
+### The WebSocket
+
+- Send the text `ping` every 15 seconds. The Worker answers `pong` without waking the object, so an idle socket costs
+  nothing. The runner is shown **online** while its socket has had a ping (or its opening) within 45 seconds. Every other
+  frame you send is a billed request at 1/20 of a call, so do not chatter.
+- The Worker sends only `{"wake":true}`, when work you could do may have appeared (a render finished and so made faces
+  claimable, a thumbnail Dropbox could not make, a user's correction, a retry from the status screen, `RequeueFaces`).
+  Answer it with `Claim`. Wakes are cheap and may be spurious. They are not repeated for work already there.
+- A new runner socket closes the old one (close code 1000, reason `replaced`): a machine back from suspension leaves a
+  dead socket behind. Reconnect with backoff (1 s doubling to a minute), and `Claim` once after every connect.
+- Never poll `Claim` on a timer. After an empty `Claim`, sleep until a wake or `next_at`.
+
+## Work: `Claim`, `Finish`, `Fail`
+
+Per-photo work is not a row per job. A photo is in a kind's queue when it is in the right state, and it is leased to the
+runner when claimed. Kinds:
+
+| kind | in the queue when | the runner does |
+| --- | --- | --- |
+| `render` | the photo is an image whose Dropbox thumbnail is `unsupported` (HEIC, RAW, over 20 MB, ...) | downloads the original, uploads `lg` and `sm` JPEGs, may report EXIF |
+| `faces` | the photo has a thumbnail (`done`) and its faces are `pending` | reads the `lg` thumbnail, detects and embeds faces, uploads crops |
+| `reassign` | not a photo: library-wide, wanted after users correct faces | recomputes automatic assignments over everything it holds (below) |
+
+Videos are in no queue. Later kinds (`embed`, `caption`) will be more entries of the same shape.
+
+### `Claim`
+
+Args: `kinds` (array of `render`, `faces`, `reassign`; required, in the order you want them filled), `limit` (1 to 100,
+default 1: the total across kinds), `lease_s` (60 to 3600, default 600).
+
+Result: `{"items": [...], "next_at": 1767225600000 | null}`.
+
+Each item is leased for `lease_s` seconds. Claim only what you can finish within the lease; a photo whose lease runs out
+without a result is handed out again, with the attempt number one higher. `next_at` is the time (ms since the epoch) at
+which, with nobody doing anything, something more becomes claimable (a lease runs out, a retry wait ends, the quiet
+period before a reassign pass ends); `null` when nothing is waiting for time. Sleep until then or the next wake.
+
+```json
+{"kind": "render", "photo_id": 12, "dropbox_id": "id:AbC", "path": "/Camera/IMG_1.HEIC", "size": 3145728,
+ "version": "9f2c...", "attempt": 1, "lease_until": 1767225600000}
+{"kind": "faces", "photo_id": 13, "dropbox_id": "id:DeF", "width": 4032, "height": 3024,
+ "version": "77aa...", "attempt": 1, "lease_until": 1767225600000}
+{"kind": "reassign", "attempt": 1, "lease_until": 1767225600000}
+```
+
+`version` names the content (a hash). Every later call about the photo must repeat `photo_id`, `attempt` and `version`;
+if the file has changed, or the photo was claimed again, the answer is `conflict` and the result is discarded.
+`width` and `height` may be `null`.
+
+A photo that was leased five times without ever getting a result or a `Fail` is marked failed.
+
+### `Fail`
+
+Args: `kind`, `photo_id`, `attempt`, `version`, `error` (string, kept to 300 characters), `permanent` (bool, optional); for
+`reassign`: `kind`, `attempt`, `error`.
+
+Result: `{"state": "pending", "retry_at": 1767225600000}` or `{"state": "failed", "retry_at": null}`.
+
+A failure counts the try and puts the photo back for a later try: after the 1st, 2nd, 3rd and 4th failure it waits 1, 5, 25
+and 125 minutes. The 5th failure, or `permanent: true` (the file is not an image, say), leaves it `failed`: it stays so,
+listed with its error on the status screen, until an editor or owner presses Retry (which resets the tries). A failed
+`reassign` waits the same way, capped at an hour, and is never given up.
+
+### `Finish` for `render`
+
+First upload both JPEGs (see Bytes), then call `Finish` with `kind: "render"`, `photo_id`, `attempt`, `version` and,
+optionally, what you read from the file:
+
+| field | |
+| --- | --- |
+| `taken_at` | The camera's local wall-clock time, `YYYY-MM-DDTHH:MM:SS` (a `Z` or a fraction is tolerated, an offset is refused), as Dropbox's `time_taken` is. Between 1990 and tomorrow. |
+| `lat`, `lon` | Degrees; both or neither. 0,0 is taken as no fix. |
+| `width`, `height` | Pixels of the picture **as displayed** (orientation applied). Both or neither. |
+
+The call fails with `invalid` if either thumbnail is not in place for this `version`. On success the photo's thumbnail is
+`done`, so it shows in the grid at once and its faces become claimable.
+
+Precedence of the capture time, highest first: Dropbox `media_info` (`taken_source` `media_info`), your EXIF (`exif`), a
+date in the file name (`filename`), the upload time (`modified`). Your `taken_at` therefore replaces a file-name or upload
+date and never a `media_info` time; and a lower source arriving later (Dropbox's metadata pass) never replaces yours.
+`lat`, `lon`, `width` and `height` only fill what is empty (Dropbox's own values win).
+
+Render the two sizes with orientation applied and the colour profile converted to sRGB: `lg` is 2048 px on the long edge
+and `sm` 640 px (never upscale a smaller original), JPEG.
+
+### `Finish` for `faces`: `StoreFaces`, crops, `Finish`
+
+1. Download `GET /runner/thumb/<dropbox_id>/lg` (orientation is already applied; coordinates below are fractions of this
+   image, so they are also fractions of the displayed photo).
+2. `StoreFaces` with `photo_id`, `attempt`, `version`, `model` (name and version of the model that produced these, such as
+   `buffalo_l@1`, at most 100 characters) and `faces`, a list of at most 200:
+
+```json
+{"box": {"x": 0.12, "y": 0.2, "w": 0.18, "h": 0.25}, "det_score": 0.93, "embedding": "<base64>"}
+```
+
+   `box` is the top-left corner and size, each between 0 and 1, not extending past the image. `det_score` is 0 to 1. The
+   runner applies the library's own cut (the sketch: score under 0.6, or a short side under 40 px, is dropped) before
+   sending; the Worker only validates. `embedding` is **512 float32, little-endian, L2-normalized, as standard base64**
+   (2048 bytes, 2732 characters). The Worker refuses anything of another length, a NaN or infinity, or a norm outside
+   1 +/- 0.02. An empty `faces` list is a result (a photo without faces).
+
+   Result: `{"faces": [{"id": 501, "person_id": null, "assigned_by": null}, ...]}`, in the order sent. `person_id` and
+   `assigned_by` (`"user"`) are set when this face took over a decision a user had made about an overlapping face of an
+   earlier run (below); put them in the in-memory index like any face. Face ids are never reused.
+3. For each returned id, `PUT /runner/face/<id>` with the crop (see Bytes).
+4. `Finish` with `kind: "faces"`, `photo_id`, `attempt`, `version`, `model`. It fails with `invalid`, naming the face, if a
+   crop is missing. On success the photo's `face_state` is `done` and `face_model` the model. A crash between 2 and 4 loses
+   nothing: the lease runs out, the photo is claimed again and `StoreFaces` replaces the half-stored faces.
+
+**Re-running a photo.** `StoreFaces` replaces whatever faces the photo had (a re-run with a new model, a retry, or a
+changed file). A new face takes over an old face's *user* decision, a person or "not this person" with its rejections, when
+the boxes overlap: intersection over union at least **0.4**, matched greedily by largest overlap, each old face used once.
+Automatic assignments are not carried over (their embeddings are gone); assign the new faces again. An old user-assigned
+face with no overlapping new face loses its assignment.
+
+**Changing models.** Embeddings of different models are not comparable. `RequeueFaces` with `{"model": "buffalo_l@2"}`
+puts every photo whose faces were found by another model back in the `faces` queue (`{"requeued": 1234}`), and wakes you.
+Call it at startup if the runner's model changed; it is a no-op otherwise.
+
+### `Finish` for `reassign`
+
+Args: `kind: "reassign"`, `attempt`. Marks the pass done unless users corrected something since you claimed it (then it
+stays wanted). See `Assign` and `Clusters`.
+
+## `OriginalLink`
+
+Args: `{"photo_id": 12}`. Result: `{"url": "https://..."}`, a Dropbox temporary link valid about four hours; download the
+original with a plain GET (give it a deadline and a size cap). Errors: `not_found` (the file is gone from Dropbox; `Fail`
+it with `permanent`), `unavailable` (Dropbox is rate limiting; wait).
+
+## Bytes
+
+| Route | |
+| --- | --- |
+| `GET /runner/thumb/<dropbox_id>/<sm\|lg>` | The stored thumbnail, `image/jpeg`; 404 if none. `<dropbox_id>` is the id as it came in the claim, `id:...`. |
+| `PUT /runner/thumb/<dropbox_id>/<sm\|lg>?version=<version>` | Stores a rendered thumbnail. Body is the JPEG. Only while the photo is claimed for `render` and `version` is its current one (else 409). `lg` at most 8 MiB, `sm` 2 MiB (413). |
+| `PUT /runner/face/<face_id>` | Stores a face crop (about 160 px square, JPEG, at most 256 KiB), for a face `StoreFaces` returned (else 404). Stored as `faces/<face_id>.jpg`. |
+
+A PUT body must start with the JPEG magic `FF D8 FF` (else 400). Answers are `{"ok": true}`. Face crops are shown to
+users at `/face/<face_id>`.
+
+## The embedding index: `PullFaces`
+
+The runner holds every face's embedding in memory to find nearest neighbours and cluster. It builds that index with
+`PullFaces`, and keeps it current with the same call.
+
+Args: `since` (watermark; `""` for everything), `limit` (1 to 1000, default 500), `embeddings` (default true).
+Result: `{"faces": [...], "next": "<watermark>", "more": true | false}`.
+
+Faces come oldest change first. Pass `next` as the next `since` until `more` is false; afterwards keep the watermark and
+ask again whenever you want to learn of changes (after a wake, or before a reassign pass). A face that changed (a user
+moved it, rejected it, a merge, an assignment of yours, a re-run) is sent again in full; the watermark is opaque, store
+nothing but the string. A face entry:
+
+```json
+{"id": 501, "photo_id": 13, "person_id": 7, "assigned_by": "user", "rejected": [4, 9], "embedding": "<base64>"}
+{"id": 502, "gone": true}
+```
+
+`person_id` is null when unassigned; `assigned_by` is `"auto"`, `"user"` or null (null with a `person_id` never happens; a
+face the user said is not its person has `person_id` null, `assigned_by` `"user"` and the person in `rejected`).
+`rejected` lists the people the user said it is not. `gone` marks a face that was replaced or whose photo left the
+index: drop it. Gone markers are kept seven days, so a runner away longer should start again from `since: ""`.
+With `embeddings: false` the field is left out (use it for incremental pulls: you already hold the vectors, because you
+produced them; you need them again only after a restart).
+
+Sizes: one face is 2048 bytes of embedding, 2732 as base64 and about 2.9 KB as JSON. A page of 500 is about 1.5 MB of
+JSON (the object holds roughly three copies of it at once), 1000 about 3 MB, far inside the Worker's 128 MB. A library of
+120,000 faces is 240 pages of 500 (about 350 MB over the wire once, on each restart). Pages are read by an index in
+(change, id) order and cost the same however far in you are.
+
+## Deciding who a face is: `Assign`, `Clusters`
+
+The runner computes, the Worker applies under the rules. Nothing the runner sends can override a person.
+
+**`Assign`**: args `{"assignments": [{"face_id": 501, "person_id": 7, "score": 0.62}, ...]}` (at most 1000; `score` is the
+cosine similarity, -1 to 1). The Worker sets `person_id` with `assigned_by = 'auto'` (and keeps `score`) only where the
+face exists, is unassigned or already auto-assigned, the person exists, and the pairing was not rejected by a user. Result:
+
+```json
+{"applied": 12, "skipped": [{"face_id": 3, "reason": "user_assigned"}]}
+```
+
+Reasons: `no_such_face`, `no_such_person`, `user_assigned` (a user decided, including "not this person"), `rejected`,
+`unchanged`. The sketch's rule: match each new face against its nearest *assigned* faces (not a centroid), take the 5
+nearest, and assign when they agree on one person and the best similarity is above the threshold (start at 0.5).
+
+**`Clusters`**: args `{"groups": [[501, 502, ...], ...]}` (at most 200 groups of 5000 ids). Each group is faces you think
+are one person. For each, the Worker takes the faces that are still unassigned (no person, not decided by a user) and, if
+**at least 5** remain (enforced here, whatever you send), makes one unnamed person of them, assigned `auto`, with the
+best-scoring face as their cover. A group with fewer is skipped. Faces assigned meanwhile are left out, so sending the
+same groups again (after a lost answer, or a second pass) makes nothing new and never an empty person. Result:
+
+```json
+{"created": [{"person_id": 31, "face_ids": [501, 502, 503, 504, 505]}], "skipped": [{"index": 1, "eligible": 4}]}
+```
+
+An unnamed person that loses all its faces (a user moves them, or an `Assign` moves them to a named person) is deleted.
+
+**The reassign pass.** Every user correction (naming, moving, rejecting, merging) marks that one is wanted, wakes the
+runner, and becomes claimable `reassign` work once corrections have been quiet for 30 seconds (so a burst of edits makes
+one pass). To do it: `PullFaces` from your watermark so you have the corrections, re-run the assignment above for every
+unassigned and auto-assigned face (more labelled examples now exist), send the `Assign`s, then `Clusters` for what is
+still unassigned, then `Finish`. Also run `Clusters` after the `faces` queue drains. Corrections that arrive during the
+pass keep it wanted.
+
+## `Report`
+
+Args (all fields optional except `kinds`):
+
+```json
+{"kinds": ["render", "faces"], "models": {"faces": "buffalo_l@1"}, "working": {"faces": 4}, "rate": {"faces": 38.5}, "status": "busy"}
+```
+
+`kinds` the kinds this runner does, `models` the model name+version per kind, `working` how many items of each kind it
+holds now, `rate` items per minute, `status` a short line for people (at most 200 characters). The status screen shows
+them with whether the runner is online (a live socket; without one, a `Report` in the last 30 seconds). Send a `Report`
+**only when something changed**, and every few minutes while idle is plenty: each one is a billed request.
+
+## Limits to keep in mind
+
+- Durable Object SQLite: a row or blob is at most 2 MB (a face row is about 2.2 KB), a query takes at most 100 bound
+  parameters (the Worker passes id lists as JSON for this reason, so you may send up to the call limits above), and the
+  database is at most 10 GB. 120,000 faces are about 270 MB with their indexes, plus the photos.
+- A Worker invocation has 128 MB of memory and a call a bounded CPU time: that is why pages and calls are capped.
+- `StoreFaces` is one transaction; a call that returns an error changed nothing.
+- Every download the runner makes needs a deadline and a size cap.

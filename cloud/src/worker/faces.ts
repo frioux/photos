@@ -1,0 +1,507 @@
+import type { PeopleResponse, PersonFace, PersonFacesResponse, PersonSummary, PhotoFace } from "../shared/types";
+import { int, invalid, list, num, obj, str } from "./rpc";
+
+type Row = Record<string, SqlStorageValue>;
+
+// What the face store needs of the Library: SQL, its key/value state and a transaction.
+export interface Db {
+  rows(query: string, ...args: SqlStorageValue[]): Row[];
+  getState(key: string): string | null;
+  setState(key: string, value: string | number | null): void;
+  tx<T>(f: () => T): T;
+}
+
+const DAY = 86_400_000;
+// A face replaced or dropped stays as a marker this long, so a runner that was away still hears of it.
+const GONE_KEEP = 7 * DAY;
+const GONE_PURGE_UNIT = 500;
+// A person made by clustering needs this many unassigned faces; the Worker enforces it.
+export const MIN_CLUSTER = 5;
+// Boxes of a re-run photo that overlap at least this much (intersection over union) are the same face.
+export const IOU_MATCH = 0.4;
+export const EMBEDDING_BYTES = 512 * 4;
+export const MAX_FACES_PER_PHOTO = 200;
+// Pulling faces: a page of 500 is about 1.4 MB of blobs, 2 MB with base64 and 3 MB as JSON text.
+export const PULL_DEFAULT = 500;
+export const PULL_MAX = 1000;
+export const MAX_ASSIGNMENTS = 1000;
+export const MAX_GROUPS = 200;
+export const MAX_GROUP_FACES = 5000;
+export const MAX_CORRECTION = 500;
+// A pass over the library is wanted this long after the last correction, so a burst of corrections makes one.
+export const REASSIGN_QUIET = 30_000;
+
+export const FACE_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    cover_face_id INTEGER
+  );
+  -- No foreign keys: the Library removes things in order, and a removed face stays as a marker (gone = 1, no
+  -- embedding) until the runner has had time to hear of it.
+  CREATE TABLE IF NOT EXISTS faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id INTEGER NOT NULL,
+    x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL,
+    det_score REAL NOT NULL,
+    embedding BLOB NOT NULL,
+    person_id INTEGER,
+    assigned_by TEXT,
+    assign_score REAL,
+    rev INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0,
+    gone_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS face_rejections (
+    face_id INTEGER NOT NULL,
+    person_id INTEGER NOT NULL,
+    PRIMARY KEY (face_id, person_id)
+  ) WITHOUT ROWID;
+  -- Crops in R2 whose face row has been purged.
+  CREATE TABLE IF NOT EXISTS face_trash (face_id INTEGER PRIMARY KEY);
+  -- What the people search and the people counts read (covering: they never touch the 2 KB embedding rows).
+  CREATE INDEX IF NOT EXISTS faces_person ON faces (person_id, photo_id) WHERE gone = 0;
+  -- The best face of a person, for their cover.
+  CREATE INDEX IF NOT EXISTS faces_cover ON faces (person_id, det_score DESC) WHERE gone = 0;
+  CREATE INDEX IF NOT EXISTS faces_photo ON faces (photo_id) WHERE gone = 0;
+  -- The runner's embedding sync reads in (rev, id) order.
+  CREATE INDEX IF NOT EXISTS faces_rev ON faces (rev, id);
+  CREATE INDEX IF NOT EXISTS faces_gone ON faces (gone_at) WHERE gone = 1;
+  CREATE INDEX IF NOT EXISTS face_rejections_person ON face_rejections (person_id);
+`;
+
+export interface NewFace {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  detScore: number;
+  embedding: Uint8Array;
+}
+
+export interface StoredFace {
+  id: number;
+  personId: number | null;
+  assignedBy: "user" | null;
+}
+
+export interface FaceChange {
+  personId?: number;
+  newPerson?: string;
+  reject?: boolean;
+}
+
+export const toBase64 = (buf: ArrayBuffer): string => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x2000) s += String.fromCharCode(...bytes.subarray(i, i + 0x2000));
+  return btoa(s);
+};
+
+// 512 little-endian float32, L2-normalized, as base64: anything else is refused.
+export function decodeEmbedding(v: unknown, name: string): Uint8Array {
+  const text = str(v, name, 4000);
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+  } catch {
+    throw invalid(`${name}: not base64`);
+  }
+  if (bytes.length !== EMBEDDING_BYTES) throw invalid(`${name}: expected ${EMBEDDING_BYTES} bytes (512 float32), got ${bytes.length}`);
+  const floats = new Float32Array(bytes.buffer);
+  let sum = 0;
+  for (const f of floats) {
+    if (!Number.isFinite(f)) throw invalid(`${name}: contains a NaN or infinity`);
+    sum += f * f;
+  }
+  if (Math.abs(Math.sqrt(sum) - 1) > 0.02) throw invalid(`${name}: not L2-normalized (norm ${Math.sqrt(sum).toFixed(3)})`);
+  return bytes;
+}
+
+export function parseNewFaces(v: unknown): NewFace[] {
+  return list(v, "faces", MAX_FACES_PER_PHOTO).map((raw, i) => {
+    const f = obj(raw, `faces[${i}]`);
+    const box = obj(f.box, `faces[${i}].box`);
+    const x = num(box.x, "box.x", 0, 1);
+    const y = num(box.y, "box.y", 0, 1);
+    const w = num(box.w, "box.w", 1e-6, 1);
+    const h = num(box.h, "box.h", 1e-6, 1);
+    if (x + w > 1.001 || y + h > 1.001) throw invalid(`faces[${i}].box: extends past the image`);
+    return { x, y, w, h, detScore: num(f.det_score, "det_score", 0, 1), embedding: decodeEmbedding(f.embedding, `faces[${i}].embedding`) };
+  });
+}
+
+type Box = { x: number; y: number; w: number; h: number };
+
+export function iou(a: Box, b: Box): number {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  if (w <= 0 || h <= 0) return 0;
+  const inter = w * h;
+  return inter / (a.w * a.h + b.w * b.h - inter);
+}
+
+const ids = (list: number[]) => JSON.stringify(list);
+const IN_LIST = "IN (SELECT value FROM json_each(?))";
+// Faces of photos that have not been removed from Dropbox.
+const LIVE_PHOTO = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = f.photo_id AND ph.deleted_at IS NULL)";
+
+export class FaceStore {
+  constructor(private db: Db) {}
+
+  private nextRev(): number {
+    const n = (Number(this.db.getState("face_rev")) || 0) + 1;
+    this.db.setState("face_rev", n);
+    return n;
+  }
+
+  // Asks for a reassign pass once the corrections stop for a while (see `Work`).
+  markReassign(now: number): void {
+    this.db.setState("reassign_seq", (Number(this.db.getState("reassign_seq")) || 0) + 1);
+    this.db.setState("reassign_after", now + REASSIGN_QUIET);
+  }
+
+  // ---- storing what the runner found ----
+
+  // Replaces the faces of a photo: the old rows become markers, and a new face that overlaps an old one the user
+  // had decided about (a person, or "not this person") takes the decision, with its rejections. Auto assignments
+  // are not carried: their embeddings are gone, so the runner assigns the new faces again.
+  store(photoId: number, faces: NewFace[], now: number): StoredFace[] {
+    return this.db.tx(() => {
+      const old = this.db.rows("SELECT id, x, y, w, h, person_id, assigned_by FROM faces WHERE photo_id = ? AND gone = 0", photoId);
+      const rev = this.nextRev();
+      const pairs: { i: number; j: number; v: number }[] = [];
+      old.forEach((o, i) =>
+        faces.forEach((f, j) => {
+          const v = iou(o as unknown as Box, f);
+          if (v >= IOU_MATCH) pairs.push({ i, j, v });
+        }),
+      );
+      pairs.sort((a, b) => b.v - a.v);
+      const match = new Map<number, number>();
+      const used = new Set<number>();
+      for (const p of pairs) {
+        if (match.has(p.j) || used.has(p.i)) continue;
+        match.set(p.j, p.i);
+        used.add(p.i);
+      }
+      this.db.rows("UPDATE faces SET gone = 1, gone_at = ?, rev = ?, embedding = x'' WHERE photo_id = ? AND gone = 0", now, rev, photoId);
+      const touched = new Set<number>(old.flatMap((o) => (o.person_id === null ? [] : [o.person_id as number])));
+      const out = faces.map((f, j): StoredFace => {
+        const o = match.has(j) ? old[match.get(j)!] : null;
+        const keep = o !== null && o.assigned_by === "user";
+        const personId = keep ? (o.person_id as number | null) : null;
+        const id = this.db.rows(
+          `INSERT INTO faces (photo_id, x, y, w, h, det_score, embedding, person_id, assigned_by, rev) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          photoId, f.x, f.y, f.w, f.h, f.detScore, f.embedding.buffer as ArrayBuffer, personId, keep ? "user" : null, rev,
+        )[0].id as number;
+        if (keep) this.db.rows("INSERT INTO face_rejections SELECT ?, person_id FROM face_rejections WHERE face_id = ?", id, o.id as number);
+        if (personId !== null) touched.add(personId);
+        return { id, personId, assignedBy: keep ? "user" : null };
+      });
+      for (const o of old) this.db.rows("DELETE FROM face_rejections WHERE face_id = ?", o.id as number);
+      this.touch(touched);
+      this.purgeGone(now);
+      return out;
+    });
+  }
+
+  // Marks the faces of the photos a `WHERE` picks (on `photos`) as gone, ahead of the photos' deletion.
+  dropPhotos(where: string, now: number, ...args: SqlStorageValue[]): void {
+    const hit = this.db.rows(`SELECT 1 FROM faces WHERE gone = 0 AND photo_id IN (SELECT id FROM photos WHERE ${where}) LIMIT 1`, ...args);
+    if (!hit.length) return;
+    const rev = this.nextRev();
+    const people = this.db.rows(
+      `SELECT DISTINCT person_id FROM faces WHERE gone = 0 AND person_id IS NOT NULL AND photo_id IN (SELECT id FROM photos WHERE ${where})`, ...args,
+    );
+    this.db.rows(`UPDATE faces SET gone = 1, gone_at = ?, rev = ?, embedding = x'' WHERE gone = 0 AND photo_id IN (SELECT id FROM photos WHERE ${where})`, now, rev, ...args);
+    this.touch(new Set(people.map((r) => r.person_id as number)));
+  }
+
+  // Markers older than GONE_KEEP go, and their crops are queued for deletion from R2.
+  purgeGone(now: number): void {
+    const old = this.db.rows("SELECT id FROM faces WHERE gone = 1 AND gone_at < ? LIMIT ?", now - GONE_KEEP, GONE_PURGE_UNIT).map((r) => r.id as number);
+    if (!old.length) return;
+    this.db.rows(`INSERT OR IGNORE INTO face_trash SELECT value FROM json_each(?)`, ids(old));
+    this.db.rows(`DELETE FROM face_rejections WHERE face_id ${IN_LIST}`, ids(old));
+    this.db.rows(`DELETE FROM faces WHERE id ${IN_LIST}`, ids(old));
+  }
+
+  // ---- the runner's embedding sync ----
+
+  // Faces changed since the watermark "<rev>:<id>" ("" for everything), oldest change first. A page ends at the
+  // last face it holds; `next` is where to ask again, `more` says whether to.
+  pull(since: string, limit: number, embeddings: boolean): { faces: unknown[]; next: string; more: boolean } {
+    const m = since === "" ? ["0", "0"] : /^(\d+):(\d+)$/.exec(since)?.slice(1);
+    if (!m) throw invalid("since: expected \"\" or \"<rev>:<id>\" as returned by `next`");
+    const rows = this.db.rows(
+      `SELECT f.id, f.photo_id, f.person_id, f.assigned_by, f.gone, f.rev, ${embeddings ? "f.embedding" : "NULL"} AS embedding,
+         (SELECT group_concat(r.person_id) FROM face_rejections r WHERE r.face_id = f.id) AS rejected
+       FROM faces f WHERE (f.rev, f.id) > (?, ?) ORDER BY f.rev, f.id LIMIT ?`,
+      Number(m[0]), Number(m[1]), limit + 1,
+    );
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      faces: page.map((r) =>
+        r.gone
+          ? { id: r.id, gone: true }
+          : {
+              id: r.id,
+              photo_id: r.photo_id,
+              person_id: r.person_id,
+              assigned_by: r.assigned_by,
+              rejected: r.rejected ? String(r.rejected).split(",").map(Number) : [],
+              ...(embeddings ? { embedding: toBase64(r.embedding as ArrayBuffer) } : {}),
+            },
+      ),
+      next: last ? `${last.rev}:${last.id}` : since,
+      more: rows.length > limit,
+    };
+  }
+
+  // ---- what the runner decides ----
+
+  // Applies (face, person, score) triples as automatic assignments. A user's decision is never overridden, nor is
+  // a person a face was rejected from.
+  assign(raw: unknown[]): { applied: number; skipped: { face_id: number; reason: string }[] } {
+    const pairs = raw.map((r, i) => {
+      const a = obj(r, `assignments[${i}]`);
+      return { face: int(a.face_id, "face_id"), person: int(a.person_id, "person_id"), score: num(a.score, "score", -1, 1) };
+    });
+    return this.db.tx(() => {
+      const skipped: { face_id: number; reason: string }[] = [];
+      const touched = new Set<number>();
+      let rev = 0;
+      let applied = 0;
+      for (const p of pairs) {
+        const f = this.db.rows("SELECT person_id, assigned_by FROM faces WHERE id = ? AND gone = 0", p.face)[0];
+        const reason = !f
+          ? "no_such_face"
+          : f.assigned_by === "user"
+            ? "user_assigned"
+            : !this.db.rows("SELECT 1 FROM people WHERE id = ?", p.person).length
+              ? "no_such_person"
+              : this.db.rows("SELECT 1 FROM face_rejections WHERE face_id = ? AND person_id = ?", p.face, p.person).length
+                ? "rejected"
+                : f.person_id === p.person
+                  ? "unchanged"
+                  : null;
+        if (reason) {
+          skipped.push({ face_id: p.face, reason });
+          continue;
+        }
+        rev ||= this.nextRev();
+        this.db.rows("UPDATE faces SET person_id = ?, assigned_by = 'auto', assign_score = ?, rev = ? WHERE id = ?", p.person, p.score, rev, p.face);
+        if (f!.person_id !== null) touched.add(f!.person_id as number);
+        touched.add(p.person);
+        applied++;
+      }
+      this.touch(touched);
+      return { applied, skipped };
+    });
+  }
+
+  // Makes an unnamed person of each group that still holds MIN_CLUSTER unassigned faces. Faces assigned in the
+  // meantime (by an earlier run of the same call, say) are left out, so a repeat makes nothing new.
+  clusters(groups: unknown[][]): { created: { person_id: number; face_ids: number[] }[]; skipped: { index: number; eligible: number }[] } {
+    const parsed = groups.map((g, i) => [...new Set(list(g, `groups[${i}]`, MAX_GROUP_FACES).map((v) => int(v, `groups[${i}][]`)))]);
+    return this.db.tx(() => {
+      const created: { person_id: number; face_ids: number[] }[] = [];
+      const skipped: { index: number; eligible: number }[] = [];
+      parsed.forEach((group, index) => {
+        const eligible = this.db
+          .rows(`SELECT id FROM faces WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL AND id ${IN_LIST} ORDER BY id`, ids(group))
+          .map((r) => r.id as number);
+        if (eligible.length < MIN_CLUSTER) {
+          skipped.push({ index, eligible: eligible.length });
+          return;
+        }
+        const person = this.db.rows("INSERT INTO people (name) VALUES (NULL) RETURNING id")[0].id as number;
+        this.db.rows(`UPDATE faces SET person_id = ?, assigned_by = 'auto', assign_score = NULL, rev = ? WHERE id ${IN_LIST}`, person, this.nextRev(), ids(eligible));
+        this.touch(new Set([person]));
+        created.push({ person_id: person, face_ids: eligible });
+      });
+      return { created, skipped };
+    });
+  }
+
+  // ---- people ----
+
+  // Gives each person a valid cover (their best face), and removes an unnamed person left with no faces.
+  private touch(people: Set<number>): void {
+    for (const id of people) {
+      const p = this.db.rows("SELECT name, cover_face_id FROM people WHERE id = ?", id)[0];
+      if (!p) continue;
+      const ok = p.cover_face_id !== null && this.db.rows("SELECT 1 FROM faces WHERE id = ? AND person_id = ? AND gone = 0", p.cover_face_id as number, id).length > 0;
+      if (ok) continue;
+      const best = this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id)[0];
+      if (best) this.db.rows("UPDATE people SET cover_face_id = ? WHERE id = ?", best.id as number, id);
+      else if (p.name === null) {
+        this.db.rows("DELETE FROM people WHERE id = ?", id);
+        this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
+      } else this.db.rows("UPDATE people SET cover_face_id = NULL WHERE id = ?", id);
+    }
+  }
+
+  private summary(r: Row): PersonSummary {
+    return { id: r.id as number, name: (r.name as string | null) ?? null, hidden: r.hidden === 1, faces: r.n as number, coverFaceId: (r.cover_face_id as number | null) ?? null };
+  }
+
+  private static COUNT = `(SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id AND f.gone = 0 AND ${LIVE_PHOTO})`;
+
+  // Named people (all), then unnamed ones by size (at most `limit`). Hidden people only when asked for.
+  people(includeHidden: boolean, limit: number): PeopleResponse {
+    const hidden = includeHidden ? "" : " AND p.hidden = 0";
+    const select = `SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.COUNT} AS n FROM people p`;
+    const named = this.db.rows(`${select} WHERE p.name IS NOT NULL${hidden} ORDER BY p.name COLLATE NOCASE, p.id`);
+    const unnamed = this.db.rows(`${select} WHERE p.name IS NULL${hidden} ORDER BY n DESC, p.id LIMIT ?`, limit + 1);
+    return { people: [...named, ...unnamed.slice(0, limit)].map((r) => this.summary(r)), truncated: unnamed.length > limit };
+  }
+
+  person(id: number): PersonSummary | null {
+    const r = this.db.rows(`SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.COUNT} AS n FROM people p WHERE p.id = ?`, id)[0];
+    return r ? this.summary(r) : null;
+  }
+
+  // One page of a person's faces, in (photo, face) order; the cursor is "<photo>.<face>".
+  personFaces(id: number, cursor: string | null, limit: number): PersonFacesResponse | null {
+    const person = this.person(id);
+    if (!person) return null;
+    const m = cursor === null ? ["0", "0"] : /^(\d+)\.(\d+)$/.exec(cursor)?.slice(1);
+    if (!m) throw new Error("invalid cursor");
+    const rows = this.db.rows(
+      `SELECT f.id, f.photo_id, f.assigned_by, f.assign_score FROM faces f
+       WHERE f.person_id = ? AND f.gone = 0 AND (f.photo_id, f.id) > (?, ?) AND ${LIVE_PHOTO} ORDER BY f.photo_id, f.id LIMIT ?`,
+      id, Number(m[0]), Number(m[1]), limit + 1,
+    );
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      person,
+      faces: page.map((r): PersonFace => ({ id: r.id as number, photoId: r.photo_id as number, assignedBy: (r.assigned_by as PersonFace["assignedBy"]) ?? null, score: (r.assign_score as number | null) ?? null })),
+      nextCursor: rows.length > limit && last ? `${last.photo_id}.${last.id}` : null,
+    };
+  }
+
+  photoFaces(photoId: number): PhotoFace[] {
+    return this.db
+      .rows(
+        `SELECT f.id, f.x, f.y, f.w, f.h, f.person_id, f.assigned_by, p.name FROM faces f LEFT JOIN people p ON p.id = f.person_id
+         WHERE f.photo_id = ? AND f.gone = 0 ORDER BY f.x, f.id`,
+        photoId,
+      )
+      .map((r) => ({
+        id: r.id as number, x: r.x as number, y: r.y as number, w: r.w as number, h: r.h as number,
+        personId: (r.person_id as number | null) ?? null, personName: (r.name as string | null) ?? null,
+        assignedBy: (r.assigned_by as PhotoFace["assignedBy"]) ?? null,
+      }));
+  }
+
+  // Renames (an empty name clears it) and hides or shows.
+  patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
+    return this.db.tx(() => {
+      if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", id).length) throw new Error("not found: person");
+      if (name !== undefined) {
+        if (name !== null && typeof name !== "string") throw new Error("invalid name");
+        const n = name === null ? "" : name.trim().replace(/\s+/g, " ");
+        if (n.length > 100) throw new Error("invalid name: at most 100 characters");
+        this.db.rows("UPDATE people SET name = ? WHERE id = ?", n || null, id);
+      }
+      if (hidden !== undefined) {
+        if (typeof hidden !== "boolean") throw new Error("invalid hidden");
+        this.db.rows("UPDATE people SET hidden = ? WHERE id = ?", hidden ? 1 : 0, id);
+      }
+      return this.person(id)!;
+    });
+  }
+
+  // Merges each of `from` into `target`: their faces move (keeping who decided), the names of rejections follow,
+  // and an unnamed target takes the first named source's name. The sources are deleted.
+  merge(target: number, from: number[], now: number): PersonSummary {
+    return this.db.tx(() => {
+      const t = this.db.rows("SELECT name FROM people WHERE id = ?", target)[0];
+      if (!t) throw new Error("not found: person");
+      const sources = [...new Set(from)].filter((f) => f !== target);
+      for (const f of sources) if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", f).length) throw new Error("not found: person");
+      if (!sources.length) throw new Error("invalid: nothing to merge");
+      let name = t.name as string | null;
+      for (const f of sources) {
+        const s = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", f)[0];
+        if (name === null && s.name !== null) {
+          name = s.name as string;
+          this.db.rows("UPDATE people SET name = ?, hidden = ? WHERE id = ?", name, s.hidden as number, target);
+        }
+        const rev = this.nextRev();
+        // Faces rejected from the source are now rejected from the target; their embeddings sync again.
+        this.db.rows("UPDATE faces SET rev = ? WHERE gone = 0 AND id IN (SELECT face_id FROM face_rejections WHERE person_id = ?)", rev, f);
+        this.db.rows("INSERT OR IGNORE INTO face_rejections SELECT face_id, ? FROM face_rejections WHERE person_id = ?", target, f);
+        this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", f);
+        this.db.rows("UPDATE faces SET person_id = ?, rev = ? WHERE person_id = ? AND gone = 0", target, rev, f);
+        this.db.rows("DELETE FROM people WHERE id = ?", f);
+      }
+      this.db.rows("DELETE FROM face_rejections WHERE person_id = ? AND face_id IN (SELECT id FROM faces WHERE person_id = ?)", target, target);
+      this.touch(new Set([target]));
+      this.markReassign(now);
+      return this.person(target)!;
+    });
+  }
+
+  // A user's decision about faces: they are person `personId`, or a new person called `newPerson`, or not the person
+  // they are now. User decisions are final for the automatic jobs.
+  correct(faceIds: number[], change: FaceChange, now: number): { changed: number; personId: number | null } {
+    return this.db.tx(() => {
+      const found = this.db.rows(`SELECT id, person_id, assigned_by FROM faces WHERE gone = 0 AND id ${IN_LIST}`, ids(faceIds));
+      const touched = new Set<number>();
+      let target: number | null = null;
+      let todo: Row[];
+      if (change.reject) {
+        todo = found.filter((f) => f.person_id !== null);
+      } else {
+        if (change.newPerson !== undefined) {
+          target = this.db.rows("INSERT INTO people (name) VALUES (?) RETURNING id", change.newPerson)[0].id as number;
+        } else {
+          target = change.personId!;
+          if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", target).length) throw new Error("not found: person");
+        }
+        touched.add(target);
+        todo = found.filter((f) => f.person_id !== target || f.assigned_by !== "user");
+      }
+      if (todo.length) {
+        const list = todo.map((f) => f.id as number);
+        const rev = this.nextRev();
+        for (const f of todo) if (f.person_id !== null) touched.add(f.person_id as number);
+        if (change.reject) {
+          this.db.rows("INSERT OR IGNORE INTO face_rejections SELECT id, person_id FROM faces WHERE person_id IS NOT NULL AND id " + IN_LIST, ids(list));
+          this.db.rows(`UPDATE faces SET person_id = NULL, assigned_by = 'user', assign_score = NULL, rev = ? WHERE id ${IN_LIST}`, rev, ids(list));
+        } else {
+          this.db.rows(`DELETE FROM face_rejections WHERE person_id = ? AND face_id ${IN_LIST}`, target!, ids(list));
+          this.db.rows(`UPDATE faces SET person_id = ?, assigned_by = 'user', assign_score = NULL, rev = ? WHERE id ${IN_LIST}`, target!, rev, ids(list));
+        }
+        this.markReassign(now);
+      }
+      this.touch(touched);
+      return { changed: todo.length, personId: target };
+    });
+  }
+
+  // ---- reading for the status screen and the search ----
+  stats(): { named: number; suggested: number; hidden: number; faces: number; unassigned: number } {
+    const one = (q: string) => this.db.rows(q)[0].n as number;
+    return {
+      named: one("SELECT COUNT(*) AS n FROM people WHERE name IS NOT NULL AND hidden = 0"),
+      suggested: one("SELECT COUNT(*) AS n FROM people WHERE name IS NULL AND hidden = 0"),
+      hidden: one("SELECT COUNT(*) AS n FROM people WHERE hidden = 1"),
+      faces: one("SELECT COUNT(*) AS n FROM faces WHERE gone = 0"),
+      unassigned: one("SELECT COUNT(*) AS n FROM faces WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL"),
+    };
+  }
+
+  // The photos with every one of `people` (or any of them) in them, as a condition on `photos`' own `id`.
+  static searchCondition(people: number[], mode: "all" | "any"): { sql: string; args: string[] } {
+    const list = JSON.stringify(people);
+    const having = mode === "all" ? ` GROUP BY photo_id HAVING COUNT(DISTINCT person_id) = ${people.length}` : "";
+    return { sql: `id IN (SELECT photo_id FROM faces WHERE gone = 0 AND person_id ${IN_LIST}${having})`, args: [list] };
+  }
+}
