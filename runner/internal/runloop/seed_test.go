@@ -162,3 +162,98 @@ func TestASeedClusterKeepsFacesOfOnePhotoApart(t *testing.T) {
 		t.Errorf("person 1 holds %d faces: the rest should have come", n)
 	}
 }
+
+// addBig adds a person of n automatic faces around axis dir, one of them placed by a user, starting at photo first.
+func addBig(fw *fakeWorker, person int64, dir, n int, first int64) {
+	fw.addNamed(person)
+	for i := 0; i < n; i++ {
+		by := "auto"
+		if i == 0 {
+			by = "user"
+		}
+		fw.addFace(first+int64(i), person, by, vec(dir, i))
+	}
+}
+
+// A face a user placed is a seed whatever the size of its person: a big person gets the unassigned faces of its cluster.
+func TestAUserPlacedFaceOfABigPersonIsASeed(t *testing.T) {
+	fw := newFake(t)
+	addBig(fw, 1, 0, 100, 1000)
+	for i := 0; i < 20; i++ {
+		fw.addFace(10+int64(i), 0, "", vec(0, 200+i))
+	}
+	g := seedRig(t, fw)
+	clusterOnce(t, g)
+	if n := faceCount(fw, 1); n != 120 {
+		t.Errorf("person 1 holds %d faces, want 120", n)
+	}
+	if n := len(fw.callsOf("Clusters")); n != 0 {
+		t.Errorf("%d Clusters calls: a new group was made", n)
+	}
+}
+
+// The case of a mixed person rebuilt: two identities are unassigned, a user placed one face of each, of a small
+// person and of a big one. Each cluster goes to its own person.
+func TestEachClusterGoesToThePersonWhoseUserPlacedFaceItHolds(t *testing.T) {
+	fw := newFake(t)
+	fw.addNamed(1)
+	fw.addFace(1, 1, "user", vec(0, 0))
+	addBig(fw, 2, 5, 100, 1000)
+	var a, b []*fFace
+	for i := 0; i < 20; i++ {
+		a = append(a, fw.addFace(10+int64(i), 0, "", vec(0, 1+i)))
+		b = append(b, fw.addFace(40+int64(i), 0, "", vec(5, 300+i)))
+	}
+	g := seedRig(t, fw)
+	clusterOnce(t, g)
+	for i := range a {
+		if a[i].person != 1 || b[i].person != 2 {
+			t.Fatalf("face %d went to %d and %d, want 1 and 2", i, a[i].person, b[i].person)
+		}
+	}
+	if len(fw.callsOf("Clusters")) != 0 {
+		t.Error("a new group was made")
+	}
+}
+
+// User-placed faces of two people in one cluster: nobody is guessed, the unassigned faces make a new group.
+func TestUserPlacedFacesOfTwoPeopleMakeAnUnnamedGroup(t *testing.T) {
+	fw := newFake(t)
+	addBig(fw, 1, 0, 30, 1000)
+	addBig(fw, 2, 0, 30, 2000)
+	for i := 0; i < 25; i++ {
+		fw.addFace(10+int64(i), 0, "", vec(0, 100+i))
+	}
+	g := seedRig(t, fw)
+	clusterOnce(t, g)
+	if len(fw.callsOf("Assign")) != 0 {
+		t.Error("faces were assigned")
+	}
+	calls := fw.callsOf("Clusters")
+	if len(calls) != 1 || len(calls[0].args["groups"].([]any)) != 1 {
+		t.Fatalf("Clusters calls: %v", calls)
+	}
+}
+
+// A user-placed face of one person beats guessed seed faces of a small named person in the same cluster.
+func TestAUserPlacedSeedBeatsGuessedSeeds(t *testing.T) {
+	fw := newFake(t)
+	fw.addNamed(1)
+	fw.addNamed(2)
+	fw.addFace(1, 1, "user", vec(0, 0))
+	fw.addFace(2, 2, "auto", vec(0, 1))
+	for i := 0; i < 25; i++ {
+		fw.addFace(10+int64(i), 0, "", vec(0, 2+i))
+	}
+	g := seedRig(t, fw)
+	clusterOnce(t, g)
+	if n := faceCount(fw, 1); n != 26 {
+		t.Errorf("person 1 holds %d faces, want 26", n)
+	}
+	if n := faceCount(fw, 2); n != 1 {
+		t.Errorf("person 2 holds %d faces, want its 1", n)
+	}
+	if len(fw.callsOf("Clusters")) != 0 {
+		t.Error("a new group was made")
+	}
+}

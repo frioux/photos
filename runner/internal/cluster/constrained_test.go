@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -440,5 +441,80 @@ func TestPickMergesZeroIsALimit(t *testing.T) {
 	}
 	if got = PickMerges(pairs, MergeLimits{MinScore: 0.6, MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: 0}); len(got) != 0 {
 		t.Fatalf("no merge allowed: %+v", got)
+	}
+}
+
+func TestIsSeed(t *testing.T) {
+	for _, c := range []struct {
+		byUser, sure bool
+		held         int
+		want         bool
+	}{
+		{true, false, 5000, true},
+		{true, true, 5000, true},
+		{false, true, SeedMaxFaces - 1, true},
+		{false, true, SeedMaxFaces, false},
+		{false, false, 3, false},
+	} {
+		if got := IsSeed(c.byUser, c.sure, c.held); got != c.want {
+			t.Errorf("IsSeed(%v, %v, %d) = %v, want %v", c.byUser, c.sure, c.held, got, c.want)
+		}
+	}
+}
+
+func TestCapSeeds(t *testing.T) {
+	user := func(i int) bool { return i%2 == 0 }
+	if kept, capped := CapSeeds(10, 100, user); capped || len(kept) != 10 {
+		t.Errorf("under the limit: kept %v capped %v", kept, capped)
+	}
+	// 5 guessed (odd) are all kept; 3 of the 5 user-placed fill the rest, evenly.
+	kept, capped := CapSeeds(10, 8, user)
+	if !capped || !slices.Equal(kept, []int{0, 1, 2, 3, 5, 6, 7, 9}) {
+		t.Errorf("kept %v capped %v", kept, capped)
+	}
+	if again, _ := CapSeeds(10, 8, user); !slices.Equal(again, kept) {
+		t.Error("the cap is not deterministic")
+	}
+}
+
+// splitSeeds runs SplitBySeeds with seeds giving the person and whether a user placed it, by index (absent: unassigned).
+func splitSeeds(clusters [][]int, seeds map[int][2]int64) ([]SeedPlacement, [][]int, int) {
+	return SplitBySeeds(clusters, func(i int) (int64, bool) { s := seeds[i]; return s[0], s[1] == 1 })
+}
+
+func TestSplitBySeeds(t *testing.T) {
+	cl := [][]int{{0, 1, 2, 3, 4, 5}}
+	for _, c := range []struct {
+		name     string
+		seeds    map[int][2]int64
+		person   int64 // 0: no placement
+		disagree int
+	}{
+		{"one user seed", map[int][2]int64{0: {1, 1}}, 1, 0},
+		{"two user seeds, one person", map[int][2]int64{0: {1, 1}, 1: {1, 1}}, 1, 0},
+		{"user seeds of two people", map[int][2]int64{0: {1, 1}, 1: {2, 1}}, 0, 1},
+		{"user beats guessed", map[int][2]int64{0: {1, 1}, 1: {2, 0}, 2: {2, 0}}, 1, 0},
+		{"guessed of one person", map[int][2]int64{0: {2, 0}, 1: {2, 0}}, 2, 0},
+		{"guessed of two people", map[int][2]int64{0: {2, 0}, 1: {3, 0}}, 0, 1},
+		{"no seeds", map[int][2]int64{}, 0, 0},
+	} {
+		placed, rest, disagree := splitSeeds(cl, c.seeds)
+		if disagree != c.disagree {
+			t.Errorf("%s: disagree %d, want %d", c.name, disagree, c.disagree)
+		}
+		if c.person == 0 {
+			if len(placed) != 0 || len(rest) != 1 {
+				t.Errorf("%s: placed %v rest %v", c.name, placed, rest)
+			}
+			continue
+		}
+		if len(placed) != 1 || placed[0].Person != c.person || len(rest) != 0 {
+			t.Fatalf("%s: placed %v rest %v", c.name, placed, rest)
+		}
+		for _, s := range placed[0].Seeds {
+			if c.seeds[s][0] != c.person {
+				t.Errorf("%s: seed %d of person %d is scored for person %d", c.name, s, c.seeds[s][0], c.person)
+			}
+		}
 	}
 }

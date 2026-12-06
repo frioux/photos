@@ -346,7 +346,12 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	r.clusterMore = true // until this window is sent: a failed pass leaves the sweep to be tried again
 	t0 := time.Now()
 	// The faces of seed people go in every window, after the unassigned ones.
-	seeds := r.mir.SeedFaces(cluster.SeedMaxFaces)
+	// Every face a user placed is one, of any person, and so are all the faces of a small certain person; a cluster
+	// goes to a person only when its seeds agree (cluster.SplitBySeeds).
+	seeds, seedsTotal := r.mir.SeedFaces()
+	if seedsTotal > len(seeds) {
+		r.log.Warn("too many seed faces, user-placed ones thinned evenly", "seed_faces", seedsTotal, "kept", len(seeds))
+	}
 	pool := append(append([]mirror.Face(nil), un...), seeds...)
 	vecs := make([][]float32, len(pool))
 	meta := make([]cluster.Meta, len(pool))
@@ -358,11 +363,11 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	seedOf := func(ix int) int64 {
+	seedOf := func(ix int) (int64, bool) {
 		if ix < len(un) {
-			return 0
+			return 0, false
 		}
-		return pool[ix].Person
+		return pool[ix].Person, pool[ix].Decided()
 	}
 	placed, rest, disagree := cluster.SplitBySeeds(clusters, seedOf)
 	ids := make([]int64, len(pool))
@@ -387,14 +392,17 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 			members = members[n:]
 		}
 	}
-	seedPeople := map[int64]bool{}
+	seedPeople, userSeeds := map[int64]bool{}, 0
 	for _, f := range seeds {
 		seedPeople[f.Person] = true
+		if f.Decided() {
+			userSeeds++
+		}
 	}
 	if len(seedPeople) > 0 || len(found) > 0 {
 		assigned, _ := r.mir.Snapshot()
 		props := r.accept(cluster.NewOccupancy(assigned), found)
-		r.log.Info("seed people", "people", len(seedPeople), "clusters_to_a_person", len(placed), "faces", len(props), "clusters_with_disagreeing_seeds", disagree)
+		r.log.Info("seed people", "people", len(seedPeople), "user_placed_seeds", userSeeds, "clusters_to_a_person", len(placed), "faces", len(props), "clusters_with_disagreeing_seeds", disagree)
 		if len(props) > 0 {
 			if err := r.sendAssignments(ctx, props); err != nil {
 				return err

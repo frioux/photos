@@ -768,16 +768,53 @@ func PickMerges(pairs []MergeScore, l MergeLimits) []MergeScore {
 
 // ---- seed people ----
 
-// The seed rule, shared by the run loop and faces-sim. A person the owner made certain of (named, or with a face a
-// user placed) who holds fewer than SeedMaxFaces faces is a seed: after a rebuild it is one face or a few, and the
-// faces of it that are unassigned again are found by clustering them together with the seed faces. A cluster needs
-// SeedMinCluster faces in all (seeds and unassigned together) to be trusted with that.
+// The seed rule, shared by the run loop and faces-sim. Two kinds of face are seeds:
+//  1. every face a user placed by hand, of any person whatever its size: the strongest statement there is, and it stays
+//     one when the person has grown by ordinary assignment far past SeedMaxFaces;
+//  2. all the faces of a person the owner made certain of (named, or with a face a user placed) who holds fewer than
+//     SeedMaxFaces faces: after a rebuild it is one face or a few (its cover or core faces), and the faces of it
+//     that are unassigned again are found by clustering them together with the seed faces.
+//
+// A cluster needs SeedMinCluster faces in all (seeds and unassigned together) to be trusted with that. At most
+// MaxSeeds seed faces join a pool, so that seeds never dominate a window.
 const (
 	SeedMaxFaces   = 20
 	SeedMinCluster = 5
+	MaxSeeds       = 3000
 )
 
-// SeedPlacement is a cluster whose seed faces are all of one person: its unassigned members go to that person.
+// IsSeed says whether a face that belongs to a person is a seed face: byUser says a user placed it, sure that the
+// person is named or has a face a user placed, held how many faces the person holds.
+func IsSeed(byUser, sure bool, held int) bool {
+	return byUser || (sure && held < SeedMaxFaces)
+}
+
+// CapSeeds keeps at most limit of n seed faces, given in a fixed order, and returns the indexes kept. The faces
+// that are not user placed (few: each person holds under SeedMaxFaces) are all kept first; the user-placed ones are
+// thinned to evenly spaced ones, deterministically, to fill what is left. capped is true when any were left out.
+func CapSeeds(n, limit int, byUser func(i int) bool) (kept []int, capped bool) {
+	var users []int
+	for i := 0; i < n; i++ {
+		if byUser(i) {
+			users = append(users, i)
+		} else {
+			kept = append(kept, i)
+		}
+	}
+	room := max(0, limit-len(kept))
+	if len(users) > room {
+		capped = true
+		for k := 0; k < room; k++ {
+			kept = append(kept, users[k*len(users)/room])
+		}
+	} else {
+		kept = append(kept, users...)
+	}
+	sort.Ints(kept)
+	return kept, capped
+}
+
+// SeedPlacement is a cluster whose seed faces decide one person: its unassigned members go to that person.
 type SeedPlacement struct {
 	Person  int64
 	Seeds   []int // indexes of its seed faces
@@ -785,26 +822,48 @@ type SeedPlacement struct {
 }
 
 // SplitBySeeds sorts the clusters of ClusterConstrained over a pool of unassigned faces and seed faces. seedOf gives
-// the person of a seed face and 0 for an unassigned one. A cluster with seed faces of exactly one person (and at
-// least SeedMinCluster faces) is a placement; one with no seed faces, or with seeds of several people, who disagree
-// and are not guessed between, gives its unassigned faces back in rest, in the order of clusters, where the caller
-// makes a new group of them (if enough). disagree counts the clusters with disagreeing seeds.
-func SplitBySeeds(clusters [][]int, seedOf func(i int) int64) (placed []SeedPlacement, rest [][]int, disagree int) {
+// the person of a seed face (0 for an unassigned one) and whether a user placed it. A cluster is a placement when
+// its seed faces decide one person (and it has at least SeedMinCluster faces): the user-placed seed faces in it
+// all belong to that person, whatever guessed seed faces of others are in it (a user's word beats a guess); or,
+// with no user-placed seed face in it, all its guessed seed faces do. Seeds that do not agree (user-placed faces
+// of two people, or with none, guessed seeds of two) mean nobody is guessed. A cluster with such seeds, or none,
+// gives its unassigned faces back in rest, in the order of clusters, where the caller makes a new group of them
+// (if enough). disagree counts the clusters with disagreeing seeds.
+func SplitBySeeds(clusters [][]int, seedOf func(i int) (person int64, byUser bool)) (placed []SeedPlacement, rest [][]int, disagree int) {
 	for _, g := range clusters {
 		var members, seeds []int
-		owners := map[int64]bool{}
+		users, guessed := map[int64]bool{}, map[int64]bool{}
 		for _, ix := range g {
-			if p := seedOf(ix); p != 0 {
-				seeds = append(seeds, ix)
-				owners[p] = true
-			} else {
+			p, byUser := seedOf(ix)
+			switch {
+			case p == 0:
 				members = append(members, ix)
+			case byUser:
+				seeds = append(seeds, ix)
+				users[p] = true
+			default:
+				seeds = append(seeds, ix)
+				guessed[p] = true
 			}
+		}
+		owners := guessed
+		if len(users) > 0 {
+			owners = users
 		}
 		switch {
 		case len(owners) == 1:
+			var person int64
+			for p := range owners {
+				person = p
+			}
 			if len(g) >= SeedMinCluster && len(members) > 0 {
-				placed = append(placed, SeedPlacement{Person: seedOf(seeds[0]), Seeds: seeds, Members: members})
+				var mine []int
+				for _, ix := range seeds {
+					if p, _ := seedOf(ix); p == person {
+						mine = append(mine, ix)
+					}
+				}
+				placed = append(placed, SeedPlacement{Person: person, Seeds: mine, Members: members})
 			}
 		case len(owners) > 1:
 			disagree++

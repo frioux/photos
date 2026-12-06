@@ -110,9 +110,15 @@ func NewWorld(in Input, dissolve string, holdout float64) (*World, error) {
 		w.DissolvedPeople = append(w.DissolvedPeople, p)
 	}
 	sort.Slice(w.DissolvedPeople, func(a, b int) bool { return w.DissolvedPeople[a] < w.DissolvedPeople[b] })
-	// The Worker keeps the cover face of a named person a rebuild empties (here the first of its dissolved faces).
+	// The Worker keeps the cover face of a named person a rebuild empties of faces a user placed (here the first of
+	// its dissolved faces); a person with a face a user placed keeps those instead.
 	w.cover = map[int]bool{}
 	seen := map[int64]bool{}
+	for i, f := range w.faces {
+		if w.decided[i] {
+			seen[f.Person] = true
+		}
+	}
 	for i, f := range w.faces {
 		if w.dissolved[i] && in.People[f.Person].Named && !seen[f.Person] {
 			seen[f.Person] = true
@@ -282,8 +288,8 @@ type Params struct {
 
 	Rounds int `json:"rounds"` // default 4
 
-	// Seeds turns on the seed rule of the run loop (cluster.SplitBySeeds) and makes each dissolved named person keep
-	// one face as its seed, as the Worker's rebuild does.
+	// Seeds turns on the seed rule of the run loop (cluster.SplitBySeeds) and makes each dissolved named person with no face a
+	// user placed keep one face as its seed, as the Worker's rebuild does; faces a user placed are seeds of any person.
 	Seeds bool `json:"seeds"`
 }
 
@@ -574,11 +580,11 @@ func (s *runState) cluster() bool {
 		}
 	}
 	clusters := cluster.ClusterLinks(vecs, metas, knn, cluster.ConstrainedOptions{K: s.p.K, MinSim: s.p.MinSim, Either: s.p.Either, MinSize: s.p.MinSize, Constraints: s.c})
-	placed, rest, _ := cluster.SplitBySeeds(clusters, func(k int) int64 {
+	placed, rest, _ := cluster.SplitBySeeds(clusters, func(k int) (int64, bool) {
 		if k < unassigned {
-			return 0
+			return 0, false
 		}
-		return s.cur[pool[k]]
+		return s.cur[pool[k]], s.w.decided[pool[k]]
 	})
 	changed := false
 	if len(placed) > 0 {
@@ -617,8 +623,8 @@ func (s *runState) cluster() bool {
 	return changed
 }
 
-// seedFaces are the faces of seed people (see cluster.SeedMaxFaces) as the run stands: those of anchored people who
-// hold few faces.
+// seedFaces are the seed faces of the run as it stands, by the rule of the run loop (cluster.IsSeed): every face a
+// user placed, of any person, and all the faces of small anchored people.
 func (s *runState) seedFaces() []int {
 	held := map[int64]int{}
 	for _, p := range s.cur {
@@ -626,11 +632,16 @@ func (s *runState) seedFaces() []int {
 			held[p]++
 		}
 	}
-	var out []int
+	var all []int
 	for i, p := range s.cur {
-		if p != 0 && s.anchored[p] && held[p] < cluster.SeedMaxFaces && !s.w.blocked[i] {
-			out = append(out, i)
+		if p != 0 && !s.w.blocked[i] && cluster.IsSeed(s.w.decided[i], s.anchored[p], held[p]) {
+			all = append(all, i)
 		}
+	}
+	kept, _ := cluster.CapSeeds(len(all), cluster.MaxSeeds, func(k int) bool { return s.w.decided[all[k]] })
+	out := make([]int, len(kept))
+	for k, j := range kept {
+		out[k] = all[j]
 	}
 	return out
 }
