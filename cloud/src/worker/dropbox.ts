@@ -26,6 +26,8 @@ export interface Entry {
   size?: number;
   content_hash?: string;
   server_modified?: string;
+  // The file's modified time on the device that uploaded it.
+  client_modified?: string;
 }
 
 // What a Dropbox photo or video says about itself (files/get_metadata with include_media_info).
@@ -87,20 +89,24 @@ export class LinkRevoked extends Error {
   }
 }
 
-async function readCapped(res: Response, max: number): Promise<string> {
-  if (!res.body) return "";
+// The body, at most `max` bytes: more is ResponseTooLarge, or with `truncate` it is dropped.
+async function readBytes(res: Response, max: number, truncate = false): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array();
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    size += value.byteLength;
-    if (size > max) {
+    if (size + value.byteLength > max) {
       await reader.cancel();
-      throw new ResponseTooLarge();
+      if (!truncate) throw new ResponseTooLarge();
+      chunks.push(value.subarray(0, max - size));
+      size = max;
+      break;
     }
     chunks.push(value);
+    size += value.byteLength;
   }
   const all = new Uint8Array(size);
   let at = 0;
@@ -108,8 +114,10 @@ async function readCapped(res: Response, max: number): Promise<string> {
     all.set(c, at);
     at += c.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return all;
 }
+
+const readCapped = async (res: Response, max: number): Promise<string> => new TextDecoder().decode(await readBytes(res, max));
 
 function retrySeconds(res: Response, text: string): number {
   let seconds = Number(res.headers.get("Retry-After"));
@@ -246,6 +254,27 @@ export class Dropbox {
   // files/get_metadata with media info. `id` is a Dropbox file id. A missing file is an ApiFailure with status 409.
   metadata(id: string): Promise<FileMetadata> {
     return this.rpc<FileMetadata>("files/get_metadata", { path: id, include_media_info: true });
+  }
+
+  // The first `bytes` of the original (files/download honours Range). A server that ignores Range is read only as
+  // far as `bytes`. A missing file is an ApiFailure with status 409.
+  async head(id: string, bytes: number): Promise<Uint8Array> {
+    for (let attempt = 0; ; attempt++) {
+      const res = await http.fetch(`${CONTENT}/2/files/download`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await this.accessToken()}`, "Dropbox-API-Arg": JSON.stringify({ path: id }), Range: `bytes=0-${bytes - 1}` },
+        signal: AbortSignal.timeout(DEADLINE_MS),
+      });
+      if (res.status === 200 || res.status === 206) return readBytes(res, bytes, true);
+      const text = await readCapped(res, 4096);
+      if (res.status === 429) throw new RateLimited(retrySeconds(res, text));
+      if (res.status === 416) return new Uint8Array(); // an empty file has no first bytes
+      if (res.status === 401 && attempt === 0) {
+        this.access = null;
+        continue;
+      }
+      throw new ApiFailure(res.status, `Dropbox files/download failed (${res.status}): ${text.slice(0, 300)}`);
+    }
   }
 
   // A link that streams the file for four hours (then 410 Gone).

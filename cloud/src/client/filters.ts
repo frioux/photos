@@ -9,6 +9,8 @@ export interface Filters {
   mode: "all" | "any";
   // Words to find in a photo's caption, tags, folders and file name (the last may be a prefix).
   q: string;
+  // Newest first by the date taken, or by the date added to Dropbox.
+  sort: "taken" | "added";
 }
 
 const DAY = /^\d{4}-\d\d-\d\d$/;
@@ -28,6 +30,7 @@ export function parseSearch(search: string): { filters: Filters; photo: number |
       people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
+      sort: q.get("sort") === "added" ? "added" : "taken",
     },
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
   };
@@ -41,6 +44,7 @@ export function timelineUrl(f: Filters, photo: number | null = null): string {
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
   if (f.q.trim()) q.set("q", f.q.trim());
+  if (f.sort === "added") q.set("sort", "added");
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
   return s ? `/?${s}` : "/";
@@ -63,6 +67,7 @@ export function apiQuery(f: Filters): string {
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1) q.set("mode", f.mode);
   if (f.q.trim()) q.set("q", f.q.trim());
+  if (f.sort === "added") q.set("sort", "added");
   return q.toString();
 }
 
@@ -88,4 +93,4 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 
 // The filter panel's: the search box is its own control and is not one of them.
 export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length);
-export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "" };
+export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", sort: "taken" };

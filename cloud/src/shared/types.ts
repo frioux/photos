@@ -134,6 +134,8 @@ export interface Status {
   deleted: number;
   thumbs: Partial<Record<WorkState, number>>;
   meta: Partial<Record<WorkState, number>>;
+  // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
+  dates: Record<string, number>;
   faces: Partial<Record<WorkState, number>>;
   lastSyncAt: number | null;
   lastError: string | null;
@@ -155,7 +157,8 @@ export interface PhotoRow {
   path: string;
   kind: "photo" | "video";
   size: number;
-  // taken_at when known, else the server_modified time. ISO 8601 UTC.
+  // What the list is sorted by: taken_at when known, else the server_modified time (or server_modified, sorted by
+  // date added). ISO 8601 UTC.
   sortAt: string;
   takenAt: string | null;
   takenSource: string | null;
@@ -188,6 +191,7 @@ export interface PhotoDetail extends PhotoRow {
   lat: number | null;
   lon: number | null;
   serverModified: string;
+  clientModified: string | null;
   thumbError: string | null;
   metaError: string | null;
   // What the caption stage saw in the photo, and its search tags; null and [] until it has.

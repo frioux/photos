@@ -77,7 +77,13 @@ for now even when it is armed for later (a metadata retry, the caption cap's mid
   are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported`.
   The Worker never resizes anything.
 - Metadata: `files/get_metadata` with media info, sixteen files per unit, three at a time. `taken_at` comes from
-  media info, else a date in the file name, else `server_modified` (`taken_source` says which). Media info Dropbox
+  media info, else EXIF (for a `.jpg` Dropbox has no time for, the Worker reads the first 128 KB of the original
+  with a ranged `files/download`; the runner reads it for files it renders), else a date in the file name, else the
+  file's `client_modified` (when plausible and not after the upload), else `server_modified` (`taken_source` says
+  which: `media_info`, `exif`, `filename`, `client_modified`, `modified`; `/api/status` counts photos by it as `dates`).
+  A re-run never replaces a better source. Adding the `client_modified` column queued every live row's metadata again.
+  `GET /api/photos?sort=taken|added` orders by the date taken (default) or by `server_modified`; `from` and `to` always
+  bound the date taken. Media info Dropbox
   reports as `pending` is asked again 10, 20, 30 and 40 minutes later, then the best other source is used.
   Dropbox's `time_taken` is the camera's wall-clock time with a `Z`; the UI shows it without a zone shift.
 - `/api/status` has `rates` (photos a minute over five minutes, average Dropbox call and R2 write time) for thumbnails and metadata, shown on the status screen.

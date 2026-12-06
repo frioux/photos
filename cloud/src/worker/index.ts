@@ -113,7 +113,7 @@ route("GET", "/api/photos", async (request, env) => {
   return json(
     await library(env).listPhotos({
       prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
-      people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null,
+      people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, sort: q.get("sort"),
     }),
   );
 });

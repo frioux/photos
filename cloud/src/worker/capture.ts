@@ -1,9 +1,10 @@
 // Capture times: where a photo's date can come from, and how far each source is trusted.
 export const DAY = 86_400_000;
 
-// Media info from Dropbox outranks the EXIF the runner reads, which outranks a date in the file name, which outranks
-// the upload time. A time from a lower source never replaces one from a higher.
-export const SOURCE_RANK: Record<string, number> = { media_info: 3, exif: 2, filename: 1, modified: 0 };
+// Media info from Dropbox outranks the EXIF read from the file (by the Worker or the runner), which outranks a date in
+// the file name, which outranks the file's own modified time on the uploading device, which outranks the upload
+// time. A time from a lower source never replaces one from a higher.
+export const SOURCE_RANK: Record<string, number> = { media_info: 4, exif: 3, filename: 2, client_modified: 1, modified: 0 };
 export const rank = (source: unknown): number => (typeof source === "string" ? SOURCE_RANK[source] ?? -1 : -1);
 
 // A stamp as "2019-07-04T12:34:56Z", or null when it is not a plausible capture time. Dropbox gives
@@ -12,6 +13,14 @@ export const rank = (source: unknown): number => (typeof source === "string" ? S
 export function plausible(t: number): string | null {
   if (!Number.isFinite(t) || t < Date.UTC(1990, 0, 1) || t > Date.now() + DAY) return null;
   return new Date(t).toISOString().replace(".000Z", "Z");
+}
+
+// A camera's local time as "2019-07-04T12:34:56" (a space for the T, a fraction and a Z are allowed), as a plausible stamp.
+export function wallClock(s: string): string | null {
+  if (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?$/.test(s)) return null;
+  const stamp = plausible(Date.parse(s.replace(" ", "T").replace(/Z?$/, "Z")));
+  // An impossible day (February 30) must not roll over into the next month.
+  return stamp && stamp.slice(0, 10) === s.slice(0, 10) && stamp.slice(11, 19) === s.slice(11, 19) ? stamp : null;
 }
 
 function fromParts(y: number, mo: number, d: number, h: number, mi: number, sec: number): string | null {

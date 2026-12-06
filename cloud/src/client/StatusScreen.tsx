@@ -34,6 +34,29 @@ function Counts({ title, counts, rate }: { title: string; counts: Partial<Record
   );
 }
 
+// Where photos' dates came from, best source first.
+const DATE_SOURCES: [string, string][] = [
+  ["media_info", "Dropbox media info"], ["exif", "EXIF in the file"], ["filename", "File name"],
+  ["client_modified", "File modified date"], ["modified", "Upload date"], ["unknown", "Not dated yet"],
+];
+
+function DateSources({ dates }: { dates: Record<string, number> }) {
+  return (
+    <section class="card">
+      <h2>Dates by source</h2>
+      <ul class="kv">
+        {DATE_SOURCES.filter(([k]) => dates[k] !== undefined).map(([k, label]) => (
+          <li key={k}>
+            <span>{label}</span>
+            <b>{count(dates[k])}</b>
+          </li>
+        ))}
+        {Object.keys(dates).length === 0 && <li class="muted">Nothing yet.</li>}
+      </ul>
+    </section>
+  );
+}
+
 function Queue({ title, q }: { title: string; q: QueueDepth }) {
   return (
     <li>
@@ -210,6 +233,7 @@ export function StatusScreen({ user }: { user: User }) {
             </section>
             <Counts title="Thumbnails" counts={status.thumbs} rate={status.rates.thumbs} />
             <Counts title="Dates and places" counts={status.meta} rate={status.rates.meta} />
+            <DateSources dates={status.dates} />
             {failures > 0 && (
               <section class="card stack">
                 <h2>Failed ({count(failures)})</h2>

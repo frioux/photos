@@ -75,6 +75,15 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
       {open && (
         <div class="panel stack">
           <div class="row">
+            <span class="muted">Sort by</span>
+            <button class={`btn small${filters.sort === "taken" ? " primary" : ""}`} aria-pressed={filters.sort === "taken"} onClick={() => set({ sort: "taken" })}>
+              Date taken
+            </button>
+            <button class={`btn small${filters.sort === "added" ? " primary" : ""}`} aria-pressed={filters.sort === "added"} onClick={() => set({ sort: "added" })}>
+              Date added
+            </button>
+          </div>
+          <div class="row">
             <select class="input" value={year ?? ""} onChange={(e) => pickYear((e.target as HTMLSelectElement).value)} aria-label="Year">
               <option value="">{year === null && (filters.from || filters.to) ? "Custom dates" : "Any year"}</option>
               {Array.from({ length: thisYear - 1989 }, (_, i) => thisYear - i).map((y) => (
@@ -105,7 +114,7 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
           <PeoplePicker filters={filters} onChange={onChange} />
           <Folders prefix={filters.prefix} onPick={(prefix) => set({ prefix })} />
           <div class="row">
-            <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q })}>
+            <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q, sort: filters.sort })}>
               Clear filters
             </button>
             <button class="btn primary" onClick={() => setOpen(false)}>

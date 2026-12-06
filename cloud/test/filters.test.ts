@@ -4,7 +4,7 @@ import { apiQuery, nextDay, noFilters, parseSearch, shortcut, span, timelineUrl 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo } = parseSearch("?q=beach&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12");
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach" });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", sort: "taken" });
     expect(photo).toBe(12);
   });
   it("drops dates that are not real days, so they never reach the API", () => {
@@ -29,7 +29,7 @@ describe("parseSearch", () => {
 describe("timelineUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(timelineUrl(noFilters)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach " };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", sort: "added" as const };
     const { filters, photo } = parseSearch(timelineUrl(f, 12).slice(1));
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);

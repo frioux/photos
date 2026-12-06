@@ -61,7 +61,7 @@ it("starts on a database made by the listing-only version, finishes its crawl an
     add("p1", "/a/p1.jpg", "photo");
     add("v", "/a/clip.mov", "video"); // pending, as the old version left videos
     add("gone", "/a/gone.jpg", "photo", "2026-12-01T00:00:00Z"); // tombstoned
-    for (const [k, v] of [["refresh_token", sealed], ["cursor", "c1"], ["listing_gen", "1"], ["gen", "1"]]) {
+    for (const [k, v] of [["cursor", "c1"], ["listing_gen", "1"], ["gen", "1"]]) {
       sql.exec("INSERT INTO sync_state (key, value) VALUES (?, ?)", k, v);
     }
 
@@ -82,7 +82,8 @@ it("starts on a database made by the listing-only version, finishes its crawl an
     expect(rows("SELECT thumb_state FROM photos WHERE dropbox_id = 'id:p1'")).toEqual([{ thumb_state: "pending" }]);
     expect(rows("SELECT value FROM sync_state WHERE key = 'want_sync'")).toEqual([{ value: "1" }]); // the crawl goes on
 
-    // Run the alarm as the runtime would, until nothing is left.
+    // Linked now (the checks above need the alarm not to run yet): run the alarm as the runtime would, until nothing is left.
+    sql.exec("INSERT INTO sync_state (key, value) VALUES ('refresh_token', ?)", sealed);
     for (let i = 0; i < 20; i++) {
       const at = await state.storage.getAlarm();
       if (i > 0 && at === null) break;
@@ -297,7 +298,8 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
     // Every old column and row is as it was; the new columns are at their defaults.
     const after = rows("SELECT * FROM photos ORDER BY id");
-    for (const [i, b] of before.entries()) expect(after[i]).toMatchObject(b);
+    // (the metadata of the live rows is queued again, for client_modified)
+    for (const [i, b] of before.entries()) expect(after[i]).toMatchObject({ ...b, ...(b.deleted_at ? {} : { meta_state: "pending" }) });
     expect(after.map((r) => [r.caption_state, r.caption_tries, r.caption_after, r.caption, r.tags])).toEqual(after.map(() => ["pending", 0, 0, null, null]));
     expect(rows("SELECT value FROM sync_state WHERE key = 'cursor'")).toEqual([{ value: "c9" }]);
 
@@ -452,5 +454,50 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     expect(rows("SELECT COUNT(*) AS n FROM person_different")).toEqual([{ n: 1 }]);
     expect(rows("SELECT COUNT(DISTINCT person_id) AS n FROM people_changes")).toEqual([{ n: 4 }]); // the three, and the fresh group
     await state.storage.deleteAlarm();
+  });
+});
+
+it("puts the metadata of existing rows back in the queue when client_modified is added, and arms the alarm", async () => {
+  const sealed = await encryptSecret(workerEnv.TOKEN_KEY!, "the-refresh-token");
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-client-modified"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
+    const add = (id: string, extra: Record<string, string | number | null>) => {
+      const cols = { dropbox_id: `id:${id}`, path_lower: `/a/${id}.jpg`, path_display: `/a/${id}.jpg`, rev: "r", content_hash: `h-${id}`, size: 10,
+        server_modified: "2020-01-02T03:04:05Z", taken_at: "2020-01-02T03:04:05Z", taken_source: "modified", kind: "photo", thumb_state: "done", meta_state: "done", ...extra };
+      sql.exec(`INSERT INTO photos (${Object.keys(cols).join(", ")}) VALUES (${Object.keys(cols).map(() => "?").join(", ")})`, ...Object.values(cols));
+    };
+    add("old", { meta_tries: 3, meta_after: 99 }); // dated by the upload time
+    add("sure", { taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info" });
+    add("gone", { deleted_at: "2026-12-01T00:00:00Z" });
+    add("failed", { meta_state: "failed", meta_error: "boom" });
+    sql.exec("INSERT INTO sync_state (key, value) VALUES ('refresh_token', ?)", sealed);
+
+    const fake = fakeDropbox();
+    fake.on.metadata = (id) =>
+      new Response(JSON.stringify({ ".tag": "file", client_modified: "2016-05-06T07:08:09Z", ...(id === "id:sure" ? { media_info: mediaInfo({ time: "2015-05-12T15:50:38Z" }) } : {}) }));
+    const lib = new Library(state, workerEnv);
+    // The migration armed the alarm: no one asks for the work, and the runtime runs it.
+    await new Promise((r) => setTimeout(r, 20)); // the constructor's migration runs behind blockConcurrencyWhile
+    for (let i = 0; i < 100 && (sql.exec("SELECT 1 FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL").toArray().length || (await state.storage.getAlarm()) !== null); i++) await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    expect(rows("SELECT dropbox_id, meta_state, meta_tries, meta_after, client_modified, taken_at, taken_source FROM photos ORDER BY id")).toEqual([
+      { dropbox_id: "id:old", meta_state: "done", meta_tries: 0, meta_after: 0, client_modified: "2016-05-06T07:08:09Z", taken_at: "2016-05-06T07:08:09Z", taken_source: "client_modified" },
+      { dropbox_id: "id:sure", meta_state: "done", meta_tries: 0, meta_after: 0, client_modified: "2016-05-06T07:08:09Z", taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info" },
+      { dropbox_id: "id:gone", meta_state: "done", meta_tries: 0, meta_after: 0, client_modified: null, taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" }, // tombstoned: left alone
+      { dropbox_id: "id:failed", meta_state: "done", meta_tries: 0, meta_after: 0, client_modified: "2016-05-06T07:08:09Z", taken_at: "2016-05-06T07:08:09Z", taken_source: "client_modified" },
+    ]);
+    expect(fake.all.filter((c) => c.route === "get_metadata").map((c) => c.ids![0]).sort()).toEqual(["id:failed", "id:old", "id:sure"]);
+    expect(lib.status().dates).toEqual({ client_modified: 2, media_info: 1 });
+
+    // Starting again does not queue it again.
+    await state.storage.deleteAlarm();
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT COUNT(*) AS n FROM photos WHERE meta_state = 'pending'")).toEqual([{ n: 0 }]);
+    expect(await state.storage.getAlarm()).toBeNull();
   });
 });

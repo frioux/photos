@@ -117,15 +117,17 @@ let fetches = 0;
 // Replays scripted answers to the list calls, in order, and records them. Token requests are answered.
 // When the script runs out the call fails, which freezes a crawl at that point (its retry is armed for later).
 // By default every thumbnail works and every file has no media info. `on.thumbs` answers get_thumbnail_batch (given the entries asked for) and `on.metadata` answers get_metadata
-// (given the file id); `on.link` answers get_temporary_link. Without a handler a call takes the next scripted reply.
+// (given the file id); `on.link` answers get_temporary_link; `on.download` answers files/download. Without a handler a call takes the next scripted reply.
 interface Handlers {
   thumbs?: (entries: { path: string; size: string }[]) => Response | Promise<Response>;
   metadata?: (id: string) => Response | Promise<Response>;
   link?: (id: string) => Response | Promise<Response>;
+  // files/download, given the file id and the Range header: by default the file has no bytes (so no EXIF).
+  download?: (id: string, range: string | null) => Response | Promise<Response>;
 }
 
 export function fakeDropbox(...script: Reply[]) {
-  const on: Handlers = { thumbs: (entries) => allThumbs()(entries), metadata: () => fileInfo() };
+  const on: Handlers = { thumbs: (entries) => allThumbs()(entries), metadata: () => fileInfo(), download: () => new Response(new Uint8Array(), { status: 206 }) };
   const calls: { route: string; cursor?: string; ids?: string[] }[] = [];
   const all: typeof calls = [];
   const tokens: URLSearchParams[] = [];
@@ -141,13 +143,14 @@ export function fakeDropbox(...script: Reply[]) {
       }
       return reply({ access_token: "at", expires_in: 14400 })();
     }
-    const sent = init.body ? JSON.parse(String(init.body)) : {};
+    const headers = new Headers(init.headers);
+    const sent = init.body ? JSON.parse(String(init.body)) : headers.has("Dropbox-API-Arg") ? JSON.parse(headers.get("Dropbox-API-Arg")!) : {};
     const route = u.pathname.replace("/2/files/", "");
     const ids = route === "get_thumbnail_batch" ? sent.entries.map((e: { path: string }) => e.path) : sent.path ? [sent.path] : undefined;
     const call = { route, cursor: sent.cursor, ...(ids ? { ids } : {}) };
     all.push(call);
     if (route.startsWith("list_folder")) calls.push(call);
-    const handler = { get_thumbnail_batch: on.thumbs && (() => on.thumbs!(sent.entries)), get_metadata: on.metadata && (() => on.metadata!(sent.path)), get_temporary_link: on.link && (() => on.link!(sent.path)) }[route];
+    const handler = { get_thumbnail_batch: on.thumbs && (() => on.thumbs!(sent.entries)), get_metadata: on.metadata && (() => on.metadata!(sent.path)), get_temporary_link: on.link && (() => on.link!(sent.path)), download: on.download && (() => on.download!(sent.path, headers.get("Range"))) }[route];
     if (handler) return handler();
     const next = script.shift();
     if (!next) throw new Error(`unexpected Dropbox call ${u.pathname}`);
@@ -196,4 +199,41 @@ export async function libraryRows<T = Record<string, unknown>>(query: string, ..
 
 export async function alarmAt(): Promise<number | null> {
   return runInDurableObject(libraryStub(), (_l: Library, state) => state.storage.getAlarm());
+}
+
+// ---- JPEG bytes with EXIF ----
+// A JPEG head (SOI, one APP1 "Exif" segment, SOS) whose IFD0 has `time0` as DateTime and, when `exif` is given, a
+// pointer to an ExifIFD with DateTimeOriginal (0x9003) and DateTimeDigitized (0x9004). Times are "YYYY:MM:DD HH:MM:SS".
+export function jpegWithExif(opts: { little?: boolean; time0?: string; original?: string; digitized?: string } = {}): Uint8Array {
+  const little = opts.little ?? true;
+  const out: number[] = [];
+  const u16 = (n: number) => (little ? [n & 255, n >> 8] : [n >> 8, n & 255]);
+  const u32 = (n: number) => (little ? [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24] : [n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]);
+  const ascii = (s: string) => [...new TextEncoder().encode(s), 0];
+  const entry = (tag: number, type: number, count: number, value: number[]) => [...u16(tag), ...u16(type), ...u32(count), ...value, ...Array(4 - value.length).fill(0)];
+  const exifTags = [[0x9003, opts.original], [0x9004, opts.digitized]].filter((t): t is [number, string] => t[1] !== undefined);
+  const hasExif = exifTags.length > 0;
+  const ifd0Entries = (opts.time0 ? 1 : 0) + (hasExif ? 1 : 0);
+  const ifd0Size = 2 + ifd0Entries * 12 + 4;
+  const exifIfdAt = 8 + ifd0Size;
+  const exifIfdSize = 2 + exifTags.length * 12 + 4;
+  let dataAt = exifIfdAt + (hasExif ? exifIfdSize : 0);
+  const data: number[] = [];
+  const place = (s: string) => {
+    const at = dataAt + data.length;
+    data.push(...ascii(s));
+    return u32(at);
+  };
+  const ifd0: number[] = [...u16(ifd0Entries)];
+  if (opts.time0) ifd0.push(...entry(0x0132, 2, 20, place(opts.time0)));
+  if (hasExif) ifd0.push(...entry(0x8769, 4, 1, u32(exifIfdAt)));
+  ifd0.push(0, 0, 0, 0);
+  const exifIfd: number[] = hasExif ? [...u16(exifTags.length)] : [];
+  for (const [tag, s] of exifTags) exifIfd.push(...entry(tag, 2, 20, place(s)));
+  if (hasExif) exifIfd.push(0, 0, 0, 0);
+  const tiff = [...(little ? [0x49, 0x49] : [0x4d, 0x4d]), ...u16(42), ...u32(8), ...ifd0, ...exifIfd, ...data];
+  const body = [...ascii("Exif").slice(0, 4), 0, 0, ...tiff];
+  const size = body.length + 2;
+  out.push(0xff, 0xd8, 0xff, 0xe1, size >> 8, size & 255, ...body, 0xff, 0xda, 0, 2);
+  return new Uint8Array(out);
 }

@@ -12,16 +12,20 @@ const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.
 
 const SOURCES: Record<string, { label: string; low: boolean }> = {
   media_info: { label: "from the photo's own data", low: false },
+  exif: { label: "from the photo's own data", low: false },
   filename: { label: "read from the file name, may be wrong", low: true },
+  client_modified: { label: "the file's modified date", low: true },
   modified: { label: "upload date", low: true },
 };
 
 // A capture time is the camera's wall-clock time written as UTC, so it is shown as is, without a zone shift.
 function when(detail: PhotoDetail): string {
-  const at = new Date(detail.sortAt);
-  const dateOnly = detail.takenSource === "modified" || detail.takenSource === null;
+  const at = new Date(detail.takenAt ?? detail.serverModified);
+  const dateOnly = detail.takenSource === "modified" || detail.takenSource === "client_modified" || detail.takenSource === null;
   return at.toLocaleString(undefined, { timeZone: "UTC", dateStyle: "full", ...(dateOnly ? {} : { timeStyle: "medium" }) });
 }
+
+const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { timeZone: "UTC", dateStyle: "medium" });
 
 const ZOOM_MS = 220;
 
@@ -268,6 +272,9 @@ export function Lightbox(props: {
             <div>
               <b>{when(detail)}</b>
               {source && <span class={`tag${source.low ? " warn" : ""}`}>{source.label}</span>}
+            </div>
+            <div class="muted">
+              {detail.clientModified && `File modified ${day(detail.clientModified)}, `}Added to Dropbox {day(detail.serverModified)}
             </div>
             <div class="path">{detail.path}</div>
             {detail.caption && <p class="caption">{detail.caption}</p>}

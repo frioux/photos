@@ -1,5 +1,5 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
-import { plausible, rank, SOURCE_RANK } from "./capture";
+import { rank, SOURCE_RANK, wallClock } from "./capture";
 import { FaceStore, parseNewFaces, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
 
@@ -45,7 +45,7 @@ const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
 const exifTime = (v: unknown): string => {
   const s = str(v, "taken_at", 40);
   if (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?$/.test(s)) throw invalid("taken_at: expected the camera's local time, like 2019-07-04T12:34:56");
-  const stamp = plausible(Date.parse(s.replace(" ", "T").replace(/Z?$/, "Z")));
+  const stamp = wallClock(s);
   if (!stamp) throw invalid("taken_at: not a plausible capture time");
   return stamp;
 };

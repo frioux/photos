@@ -108,7 +108,7 @@ CREATE TABLE photos (
   size          INTEGER NOT NULL,
   server_modified TEXT NOT NULL,
   taken_at      TEXT,                   -- ISO 8601 UTC; best available, see below
-  taken_source  TEXT,                   -- 'media_info' | 'exif' | 'filename' | 'modified'
+  taken_source  TEXT,                   -- 'media_info' | 'exif' | 'filename' | 'client_modified' | 'modified'
   lat REAL, lon REAL,
   width INTEGER, height INTEGER,
   kind          TEXT NOT NULL,          -- 'photo' | 'video'
@@ -184,7 +184,7 @@ CREATE TABLE face_rejections (          -- "not this person" decisions
 );
 ```
 
-**Capture time.** `taken_at` is filled from the first source that yields a value: Dropbox `media_info.time_taken`, EXIF read from a downloaded original (fallback path only), a date pattern in the filename, then `server_modified`. `taken_source` records which, so the UI can flag low-confidence dates.
+**Capture time.** `taken_at` is filled from the first source that yields a value: Dropbox `media_info.time_taken`, EXIF read from a downloaded original (fallback path only), a date pattern in the filename, the file's `client_modified` (its modified time on the uploading device, if plausible and not after the upload), then `server_modified`. `taken_source` records which, so the UI can flag low-confidence dates.
 
 **Thumbnail store.** R2 keys are `thumbs/<dropbox_id>/lg.jpg` (2048 px long edge, used for detection and the lightbox) and `thumbs/<dropbox_id>/sm.jpg` (640 px, used for the grid). Both sizes are requested from Dropbox in the same batch call, two entries per photo, so the Worker never resizes images. Face crops (about 160 px) come back from the container at detection time and are stored as `faces/<face_id>.jpg`.
 
