@@ -19,7 +19,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/frioux/photos/runner/internal/cluster"
 )
@@ -39,6 +41,37 @@ type Face struct {
 	By       string
 	Rejected []int64
 	Vec      []float32
+	// Taken is the photo's date as the Worker holds it, and Source says where it came from (the Worker's
+	// taken_source). Taken is the zero time when the photo has no date, or the Worker sent none or one that does
+	// not parse: unknown is never a date, so check IsZero (or HasDate) before using it.
+	Taken  time.Time
+	Source string
+}
+
+// HasDate is true when the photo's date is known.
+func (f *Face) HasDate() bool { return !f.Taken.IsZero() }
+
+// pictureSources are the date sources that come from the picture itself, as the Worker names them (capture.ts):
+// the date a camera or Dropbox read from the file's metadata, a GPS fix, or a date in the file's name. The file's
+// modified time, the EXIF modified time and the upload time say when a file was touched or copied, not when the
+// shot was taken, so they are left out.
+var pictureSources = map[string]bool{"media_info": true, "exif_original": true, "exif_digitized": true, "gps": true, "filename": true}
+
+// DateTrusted is true when the face's date is known and comes from the picture itself, so that two
+// photos' dates can be compared to say how far apart the shots were.
+func (f *Face) DateTrusted() bool { return f.HasDate() && pictureSources[f.Source] }
+
+// parseTaken reads a stored taken_at: "2019-07-04T12:34:56Z" is what the Worker writes; a stamp with an offset, a
+// fraction, a space for the T or no zone at all (read as UTC, the same wall-clock reading the Worker makes) is
+// accepted too (to the second). Anything else is unknown (the zero time).
+func parseTaken(s string) time.Time {
+	s = strings.Replace(strings.TrimSpace(s), " ", "T", 1)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC().Truncate(time.Second)
+		}
+	}
+	return time.Time{}
 }
 
 // Decided is true for a face a user has decided about.
@@ -57,6 +90,9 @@ type Entry struct {
 	By        *string `json:"assigned_by"`
 	Rejected  []int64 `json:"rejected"`
 	Embedding string  `json:"embedding"`
+	// The photo's date and where it came from; null when the photo has none (or an older Worker sends neither).
+	TakenAt     *string `json:"taken_at"`
+	TakenSource *string `json:"taken_source"`
 }
 
 // Page is a PullFaces result.
@@ -273,6 +309,32 @@ func (m *Mirror) Unassigned() []Face {
 	return out
 }
 
+// Faces returns a copy of the record of every face of the mirror's model, in id order (the vectors are shared,
+// never written). Faces of other models are left out.
+func (m *Mirror) Faces() []Face {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Face, 0, len(m.faces))
+	for _, f := range m.faces {
+		if f.Model == m.model {
+			out = append(out, *f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// People returns what the Worker said of each person it listed (named, hidden).
+func (m *Mirror) People() map[int64]PersonInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]PersonInfo, len(m.people))
+	for id, p := range m.people {
+		out[id] = p
+	}
+	return out
+}
+
 // Hidden says whether the Worker said the person is hidden (false when it has not said).
 func (m *Mirror) Hidden(person int64) bool {
 	m.mu.Lock()
@@ -413,6 +475,12 @@ func (m *Mirror) apply(page Page, withVecs bool) error {
 		if e.Person != nil {
 			f.Person = *e.Person
 		}
+		if e.TakenAt != nil {
+			f.Taken = parseTaken(*e.TakenAt)
+		}
+		if e.TakenSource != nil && f.HasDate() {
+			f.Source = *e.TakenSource
+		}
 		if e.By != nil {
 			f.By = *e.By
 		}
@@ -492,11 +560,15 @@ func decodeVec(s string) ([]float32, error) {
 	return v, nil
 }
 
-// ---- cache file: "PFM2", watermark, "different people" watermark, count and
+// ---- cache file: "PFM3", watermark, "different people" watermark, count and
 // pairs, then the face count and per face id, photo, person (int64), by (byte),
-// model, rejected count and ids, vector. ----
+// model, date source, date (unix seconds, noDate when unknown), rejected count and ids, vector. A cache of
+// another version is not read: the mirror starts empty and pulls everything again. ----
 
-const magic = "PFM2"
+const magic = "PFM3"
+
+// noDate stands for an unknown date in the cache file.
+const noDate = math.MinInt64
 
 func writeString(w io.Writer, s string) error {
 	if err := binary.Write(w, binary.LittleEndian, uint32(len(s))); err != nil {
@@ -580,6 +652,16 @@ func write(w io.Writer, watermark, diffMark string, different map[[2]int64]bool,
 			return err
 		}
 		if err := writeString(w, f.Model); err != nil {
+			return err
+		}
+		if err := writeString(w, f.Source); err != nil {
+			return err
+		}
+		taken := int64(noDate)
+		if f.HasDate() {
+			taken = f.Taken.Unix()
+		}
+		if err := binary.Write(w, binary.LittleEndian, taken); err != nil {
 			return err
 		}
 		if err := binary.Write(w, binary.LittleEndian, uint32(len(f.Rejected))); err != nil {
@@ -678,11 +760,22 @@ func read(r io.Reader) (c cache, err error) {
 		if model, err = readString(r); err != nil {
 			return
 		}
+		var source string
+		if source, err = readString(r); err != nil {
+			return
+		}
+		var taken int64
+		if err = binary.Read(r, binary.LittleEndian, &taken); err != nil {
+			return
+		}
 		if err = binary.Read(r, binary.LittleEndian, &nrej); err != nil || nrej > 1<<16 {
 			err = errors.New("bad face record")
 			return
 		}
-		f := &Face{ID: head[0], Photo: head[1], Person: head[2], By: names[by[0]], Model: model, Vec: make([]float32, Dim)}
+		f := &Face{ID: head[0], Photo: head[1], Person: head[2], By: names[by[0]], Model: model, Source: source, Vec: make([]float32, Dim)}
+		if taken != noDate {
+			f.Taken = time.Unix(taken, 0).UTC()
+		}
 		if nrej > 0 {
 			f.Rejected = make([]int64, nrej)
 			if err = binary.Read(r, binary.LittleEndian, f.Rejected); err != nil {

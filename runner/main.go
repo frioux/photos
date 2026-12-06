@@ -24,6 +24,7 @@ const usage = `usage: runner <command> [flags]
 commands:
   index <files or dirs>        decode, faces, image embedding, optional caption; JSON
   faces-eval <dir>             compare face models on a dir with one subfolder per person
+  faces-audit [flags]          read-only report on the library's faces, dates and lookalikes ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN)
   search <dir> "<query>"       rank images by text with SigLIP 2
   render <file>                write the lg (2048 px) and sm (640 px) JPEGs
   run [flags]                  claim work from the Worker ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN) and do it
@@ -44,6 +45,8 @@ func main() {
 	switch cmd {
 	case "index":
 		err = cmdIndex(ctx, args)
+	case "faces-audit":
+		err = cmdFacesAudit(ctx, args)
 	case "faces-eval":
 		err = cmdFacesEval(ctx, args)
 	case "search":

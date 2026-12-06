@@ -104,6 +104,7 @@ A GGUF already on disk can be used without downloading, e.g. podpipes' copy of G
 go run . models download buffalo_l siglip2_base      # fetch what tests and commands need
 go run . index photos/ [-faces buffalo_l] [-caption] [-embeddings] [-crops dir] [-render dir]
 go run . faces-eval people/ -models buffalo_l,antelopev2,auraface,adaface_ir101 [-json out.json]
+go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json out.json] [-top 40] [-pairs 2000000]
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
@@ -124,6 +125,23 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
   threshold with its TPR/FPR, leave-one-out top-1 nearest-neighbour accuracy, and clustering purity,
   fragmentation (mean clusters per person) and unclustered share, using `-min-cluster` (default 5),
   `-max-dist` (0.6) and `-knn` (10). Use a small `-min-cluster` on tiny sets.
+- `faces-audit`: a read-only report on the library's faces, made from the Worker's data (`$PHOTOS_CLOUD`,
+  `$PHOTOS_RUNNER_TOKEN`, or `~/.config/photos/env`, as `run` finds them). It calls `PullFaces`, `PullPeople` and
+  `PullDifferent` and nothing that changes anything, and loads no model (no ONNX Runtime needed): the faces of the model are
+  selected by its `name@version`, which is `-faces`' set name with its pinned version (or `-model`, spelled out). It keeps its own
+  mirror in `-data` (default: the data dir plus `/audit`, never the directory `run` uses), so a second run pulls only what
+  changed. The report is plain text on stdout and, with `-json`, the same in JSON; people are ids only, with whether they are named.
+  Sections: totals (faces by who placed them, people, faces with a date and a trustworthy date, photos); the top `-top` people by faces
+  (user-placed and auto faces, earliest and latest trustworthy date, `twice`: photos holding two or more of their faces); people who
+  share photos; cosine distributions (N, mean, p5, p25, median, p75, p95, p99, max and the share at or above 0.3 to 0.7) of faces in the
+  same photo (overall, then in the same person, in different people, with an unassigned face) and of pairs of faces of the same person
+  (user-placed only, and any assignment) or of different people (user-placed only) by the time between their photos' dates (under 3
+  months, 3-12 months, 1-2 years, 2-5 years, over 5 years, unknown when either date is untrustworthy); and the most alike pairs of
+  people with 20 or more dated faces, scored as `cluster.Similarities` does against all of the other person's faces and against only
+  those dated within 12 months (with how many faces had such counterparts). A distribution with more than `-pairs` pairs is
+  sampled down to that by a hash of a counter, the same sample every time; the alike pairs are chosen by `Similarities` with a floor
+  of 0.2, the best 5 x `-top` (at least 200) scored exactly on a sample of up to 400 faces of the smaller person. Work is spread
+  over all cores; 150,000 faces take a few seconds of compute after the pull.
 - `search` embeds every image under the dir each time (no cache) and ranks them against the query.
 
 ### Assignment and clustering rules (`internal/cluster`)
@@ -255,6 +273,12 @@ everything again. A missing or damaged cache is rebuilt from the Worker. The cac
 once every ten minutes and at exit. Each face carries the `model` `PullFaces` reports, and only faces of the
 runner's own model are ever handed to assignment, clustering and similarity. The mirror also keeps the
 "different people" decisions (`PullDifferent`, with its watermark in the cache).
+Each face also has its photo's date (`Taken`, the zero time when unknown, never 0) and where it came from (`Source`, the Worker's
+`taken_source`), from `taken_at` and `taken_source` of `PullFaces` (a stamp like `2019-07-04T12:34:56Z`; an offset, a fraction or no
+zone parse too, anything else is unknown). `DateTrusted` says whether two photos' dates can be compared: true for the dates that
+come from the picture (`media_info`, `exif_original`, `exif_digitized`, `gps`, `filename`), false for the file's modified times
+(`exif_modified`, `client_modified`, `modified`) and for no date. The cache is version `PFM3`, which adds the two fields; a cache of
+an older version is dropped and everything is pulled once. A Worker that sends no dates leaves them unknown.
 
 **Assignment and clustering** follow the sketch, in the three tiers above: for each new face the 5 nearest
 assigned faces (not a centroid), leaving out people the face was rejected from, must all be one person and

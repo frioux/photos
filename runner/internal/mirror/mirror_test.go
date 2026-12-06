@@ -2,11 +2,13 @@ package mirror
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func unitVec(i int) []float32 {
@@ -265,5 +267,96 @@ func TestAnEmptyPageLeavesTheMirrorCleanSoSaveSkips(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("Save rewrote the cache after an empty sync (%v, first size %d)", err, before.Size())
+	}
+}
+
+func TestPhotoDatesArriveAreTrustedBySourceAndSurviveTheCache(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.bin")
+	m, _ := Open(path, "m@1")
+	dated := func(id int64, at, source *string) Entry {
+		e := entry(id, nil, nil, true)
+		e.TakenAt, e.TakenSource = at, source
+		return e
+	}
+	pull := func(_ context.Context, since string, _ int, _ bool) (Page, error) {
+		if since != "" {
+			return Page{Next: since}, nil
+		}
+		return Page{Next: "1:7", Faces: []Entry{
+			dated(1, ptr("2019-07-04T12:34:56Z"), ptr("exif_original")),
+			dated(2, ptr("2019-07-04T12:34:56"), ptr("filename")),
+			dated(3, ptr("2019-07-04 12:34:56.250"), ptr("exif_modified")),
+			dated(4, ptr("2019-07-04T14:34:56+02:00"), ptr("gps")),
+			dated(5, ptr("2020-01-02T03:04:05Z"), ptr("modified")),
+			dated(6, nil, nil),
+			dated(7, ptr("not a date"), ptr("media_info")),
+		}}, nil
+	}
+	if err := m.Sync(context.Background(), pull); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m2, note := Open(path, "m@1")
+	if note != "" {
+		t.Fatal(note)
+	}
+	want := time.Date(2019, 7, 4, 12, 34, 56, 0, time.UTC)
+	for _, c := range []struct {
+		id      int64
+		known   bool
+		trusted bool
+		taken   time.Time
+		source  string
+	}{
+		{1, true, true, want, "exif_original"},
+		{2, true, true, want, "filename"},
+		{3, true, false, want, "exif_modified"}, // the fraction is dropped
+		{4, true, true, want, "gps"},
+		{5, true, false, time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), "modified"},
+		{6, false, false, time.Time{}, ""},
+		{7, false, false, time.Time{}, ""}, // it does not parse: unknown
+	} {
+		for _, mm := range []*Mirror{m, m2} {
+			f, _ := mm.Get(c.id)
+			if f.HasDate() != c.known || f.DateTrusted() != c.trusted || !f.Taken.Equal(c.taken) || f.Source != c.source {
+				t.Errorf("face %d: %+v", c.id, f)
+			}
+		}
+	}
+}
+
+// A face sent again with a new date, and no vector, keeps its vector and takes the date; a Worker that sends no
+// dates leaves every face's date unknown.
+func TestNewDateReplacesOldAndAnOlderWorkerSendsNone(t *testing.T) {
+	m, _ := Open(filepath.Join(t.TempDir(), "m.bin"), "m@1")
+	first := entry(1, nil, nil, true)
+	first.TakenAt, first.TakenSource = ptr("2019-07-04T12:34:56Z"), ptr("exif_original")
+	second := entry(1, nil, nil, false)
+	second.TakenAt, second.TakenSource = ptr("2018-01-01T00:00:00Z"), ptr("filename")
+	pages := []Page{{Faces: []Entry{first}, Next: "1:1", More: true}, {Faces: []Entry{second}, Next: "2:1"}}
+	n := 0
+	if err := m.Sync(context.Background(), func(context.Context, string, int, bool) (Page, error) { n++; return pages[n-1], nil }); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := m.Get(1); f.Source != "filename" || f.Taken.Year() != 2018 || len(f.Vec) != Dim {
+		t.Fatalf("%+v", f)
+	}
+	var legacy Page
+	if err := json.Unmarshal([]byte(`{"faces":[{"id":9,"photo_id":1,"person_id":null,"assigned_by":null,"model":"m@1","rejected":[],"embedding":"`+EncodeVec(unitVec(9))+`"}],"next":"3:9","more":false}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	m.Sync(context.Background(), func(context.Context, string, int, bool) (Page, error) { return legacy, nil })
+	if f, _ := m.Get(9); f.HasDate() || f.DateTrusted() || f.Source != "" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestACacheOfAnOlderVersionIsDiscarded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.bin")
+	os.WriteFile(path, []byte("PFM2 whatever followed"), 0o600)
+	if m, note := Open(path, "m@1"); m.Len() != 0 || m.Watermark() != "" || note == "" {
+		t.Fatalf("%q", note)
 	}
 }
