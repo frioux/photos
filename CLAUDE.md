@@ -37,9 +37,10 @@ and Cloudflare container.
 - Sockets hibernate (`ctx.acceptWebSocket`); never poll a Durable Object.
 - Unknown is NULL, never 0.
 - Index what age-out and queue scans read.
-- After a deploy, check the `Library` object is running the new code (call a method the old build lacks). On
-  2026-12-05 a deploy followed five seconds later by `wrangler secret put` left the busy object on the old build
-  for 15 minutes, until a second `wrangler deploy`. Set secrets before deploying, not after.
+- A busy Durable Object does not take new code at once: by default it waits up to five minutes to hibernate,
+  while the Worker and client are already new. `wrangler.jsonc` sets `code_update_strategy` to `immediate`, and
+  the Worker also tells an object on an older build to restart itself (`cloud/src/worker/build.ts`).
+  `build` in `/api/status` shows which build the object is on.
 
 ## Code principles
 Simplicity first. Private by default. Minimal interface. Finish the job: no TODO stubs.

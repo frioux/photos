@@ -112,7 +112,13 @@ select.input { appearance: auto; }
 
 .lightbox { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: #000; color: #fff; }
 .lightbox .stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; touch-action: pan-y; }
-.lightbox .stage img { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none; }
+.lightbox .pic { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.lightbox .picbox { position: relative; flex: none; }
+.lightbox .picbox img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none; }
+.lightbox .picbox .lg { opacity: 0; transition: opacity 0.2s ease-out; }
+.lightbox .picbox .lg.in { opacity: 1; }
+.lightbox .picnote { position: absolute; left: 0; right: 0; bottom: 8px; margin: 0; text-align: center; font-size: 13px; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .lightbox .picbox .lg { transition: none; } }
 .lightbox .muted { color: #bbb; }
 .lightbox .nav, .lightbox .close {
   position: absolute; background: rgba(0, 0, 0, 0.45); color: #fff; border: 0; border-radius: 22px; width: 44px; height: 44px;
@@ -155,7 +161,7 @@ select.input { appearance: auto; }
 .seg { display: inline-flex; gap: 4px; margin-left: auto; }
 .list .item.folder .crop { margin-right: 4px; }
 
-.lightbox .faceboxes { position: absolute; pointer-events: none; }
+.lightbox .faceboxes { position: absolute; inset: 0; pointer-events: none; }
 .lightbox .facebox { position: absolute; padding: 0; border: 2px solid #fff; border-radius: 4px; background: transparent; opacity: 0; cursor: pointer; pointer-events: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); }
 .lightbox .faceboxes.show .facebox { opacity: 1; pointer-events: auto; }
 .lightbox .facebox.on { border-color: #6db3ff; }

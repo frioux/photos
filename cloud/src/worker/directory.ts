@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { checkBuild } from "./build";
 import type { Env } from "./http";
 import type { InviteInfo, InviteSummary, Passkey, Role, User, UserSummary } from "../shared/types";
 
@@ -35,6 +36,11 @@ const toUser = (r: Row): User => ({ id: r.id as string, name: r.name as string, 
 // SHA-256 hashes; the worker hashes them before calling in.
 export class Directory extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
+
+  // See Library.checkBuild.
+  checkBuild(caller: string): void {
+    checkBuild(caller, (reason) => this.ctx.abort(reason));
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);

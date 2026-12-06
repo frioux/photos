@@ -34,6 +34,16 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
 
+A deploy updates the Worker and the static client at once, but a busy Durable Object (the `Library` during a crawl) can
+go on running the old build for many minutes. So each bundle carries its build time (`__BUILD_ID__`, a Vite `define`;
+`src/worker/build.ts`), and the first request or cron run of every Worker isolate tells both objects its build with
+`checkBuild` (one call per isolate per object, outside the request, not one per request). An object told of a
+**newer** build than its own calls `ctx.abort()`, and the next call constructs it from the new code; an equal or older
+build (a lagging isolate) does nothing, so there is no abort loop. The alarm lives in storage and is retried by the new
+instance. In-flight requests of the old instance fail once. To confirm the switch after a deploy, load the site once and
+read `build` in `/api/status` (signed in): it is the `Library` object's build time in ms and must be newer than the
+previous deploy's (`date -r $((build/1000))` to read it). It usually switches within seconds of that first page load.
+
 ## Dropbox app console
 
 Create an app at https://www.dropbox.com/developers/apps:

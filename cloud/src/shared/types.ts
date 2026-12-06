@@ -109,6 +109,8 @@ export interface CaptionStatus {
 }
 
 export interface Status {
+  // When the Library object's code was built (ms since the epoch): after a deploy, it must be the new build.
+  build: string;
   linked: boolean;
   // A full listing of the account (first crawl, or a reset) is under way.
   crawling: boolean;

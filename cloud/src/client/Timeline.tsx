@@ -22,10 +22,10 @@ interface Loaded {
   error: string;
 }
 
-function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: number; w: number; h: number; onOpen: () => void }) {
+function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: number; w: number; h: number; onOpen: (from: DOMRect) => void }) {
   const pic = photo.kind === "photo" && photo.thumbState === "done";
   return (
-    <button class="tile" style={{ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` }} onClick={onOpen} aria-label={photo.path}>
+    <button class="tile" style={{ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` }} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}>
       {pic ? (
         <img src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/sm`} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
       ) : (
@@ -67,6 +67,8 @@ export function Timeline({ user }: { user: User }) {
   const [view, setView] = useState({ width: 0, height: 0, top: 0 });
   const box = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
+  // The tile the open photo was tapped in: only the picture opened from it grows out of it.
+  const origin = useRef<{ id: number; rect: DOMRect } | null>(null);
 
   const fetchPage = async (cursor: string | null, replace: boolean) => {
     const mine = replace ? ++generation.current : generation.current;
@@ -108,7 +110,8 @@ export function Timeline({ user }: { user: User }) {
   const visible: typeof items = [];
   for (let i = from; i < items.length && items[i].top < view.top + view.height + OVERSCAN; i++) visible.push(items[i]);
 
-  const select = (index: number) => {
+  const select = (index: number, rect: DOMRect) => {
+    origin.current = { id: data.photos[index].id, rect };
     setOpen(true);
     navigate(timelineUrl(filters, data.photos[index].id));
   };
@@ -149,7 +152,7 @@ export function Timeline({ user }: { user: User }) {
             ) : (
               <div key={`r${it.top}`}>
                 {it.tiles.map((t) => (
-                  <Tile key={data.photos[t.index].id} photo={data.photos[t.index]} x={t.x} y={it.top} w={t.w} h={it.height} onOpen={() => select(t.index)} />
+                  <Tile key={data.photos[t.index].id} photo={data.photos[t.index]} x={t.x} y={it.top} w={t.w} h={it.height} onOpen={(rect) => select(t.index, rect)} />
                 ))}
               </div>
             ),
@@ -177,7 +180,8 @@ export function Timeline({ user }: { user: User }) {
           photos={data.photos}
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
-          onMove={(id) => navigate(timelineUrl(filters, id), true)}
+          from={origin.current?.id === openId ? origin.current.rect : null}
+          onMove={(id) => ((origin.current = null), navigate(timelineUrl(filters, id), true))}
           onSearch={(q) => (setOpen(false), navigate(timelineUrl({ ...filters, q })))}
           onClose={() => (open ? (setOpen(false), history.back()) : navigate(timelineUrl(filters), true))}
         />

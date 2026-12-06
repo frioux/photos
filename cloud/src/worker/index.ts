@@ -2,6 +2,7 @@ import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
   registerOptions, registerVerify, requireUser,
 } from "./auth";
+import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library } from "./library";
@@ -358,7 +359,8 @@ function csrfBlocked(request: Request, env: Env, path: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    void tellObjects(env, ctx);
     const url = new URL(request.url);
     try {
       if (url.pathname === "/webhook/dropbox") return await dropboxWebhook(request, env);
@@ -385,7 +387,9 @@ export default {
   },
 
   // The safety net for a missed webhook.
-  async scheduled(_controller, env): Promise<void> {
+  async scheduled(_controller, env, ctx?: ExecutionContext): Promise<void> {
+    // Awaited, so the sync below reaches the object that replaced an older one.
+    await tellObjects(env, ctx);
     await library(env).requestSync();
   },
 } satisfies ExportedHandler<Env>;

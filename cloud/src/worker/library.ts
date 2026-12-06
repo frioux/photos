@@ -8,6 +8,7 @@ import {
   ResponseTooLarge,
 } from "./dropbox";
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
+import { BUILD_ID, checkBuild } from "./build";
 import { base64url, type Env } from "./http";
 import { dateFromName, DAY, plausible, rank } from "./capture";
 import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
@@ -998,6 +999,12 @@ export class Library extends DurableObject<Env> {
     return { changed: r.changed, person: r.personId === null ? null : this.faces.person(r.personId) };
   }
 
+  // The Worker says which build it is. A newer one than this object runs resets the object (see build.ts); the
+  // alarm, which is in storage, is retried by the new instance.
+  checkBuild(caller: string): void {
+    checkBuild(caller, (reason) => this.ctx.abort(reason));
+  }
+
   // ---- reading ----
   status(): Status {
     const counts = { thumbs: {}, meta: {}, faces: {} } as Record<string, Partial<Record<WorkState, number>>>;
@@ -1016,6 +1023,7 @@ export class Library extends DurableObject<Env> {
     }
     const last = this.getState("last_sync_at");
     return {
+      build: BUILD_ID,
       linked: this.getState("refresh_token") !== null,
       crawling: this.getState("listing_gen") !== null,
       photos,

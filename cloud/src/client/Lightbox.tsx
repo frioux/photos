@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import type { ComponentChildren } from "preact";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { FaceCorrectionResult, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
 import { go } from "./router";
@@ -18,6 +20,71 @@ function when(detail: PhotoDetail): string {
   const at = new Date(detail.sortAt);
   const dateOnly = detail.takenSource === "modified" || detail.takenSource === null;
   return at.toLocaleString(undefined, { timeZone: "UTC", dateStyle: "full", ...(dateOnly ? {} : { timeStyle: "medium" }) });
+}
+
+const ZOOM_MS = 220;
+
+// The photo, drawn in one box of the picture's own shape that fits the stage, so the two layers and the faces'
+// boxes (`children`, laid over the whole box) cover exactly the same rectangle. The small thumbnail (the grid's own
+// URL, so already cached) is the lower layer and shows at once, scaled up; the large one fades in over it when it
+// has loaded. The component is keyed by photo, so a load that finishes after moving on lands on nothing. `from` is
+// the grid tile's rectangle: the first picture grows out of it.
+function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string; from: DOMRect | null; children: ComponentChildren }) {
+  const holder = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const grown = useRef(false);
+  const [avail, setAvail] = useState({ w: 0, h: 0 });
+  // The small thumbnail's own shape, for a photo whose size is not known (or is stored unrotated).
+  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+
+  useLayoutEffect(() => {
+    const el = holder.current!;
+    const measure = () => setAvail({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const size = natural ? fitBox(natural.w, natural.h, avail.w, avail.h) : fitBox(photo.width, photo.height, avail.w, avail.h);
+
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || !from || !size || grown.current) return;
+    grown.current = true;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches || !el.animate) return;
+    const to = el.getBoundingClientRect();
+    const origin = "0 0";
+    el.animate(
+      [
+        { transformOrigin: origin, transform: `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${from.width / to.width}, ${from.height / to.height})` },
+        { transformOrigin: origin, transform: "none" },
+      ],
+      { duration: ZOOM_MS, easing: "ease-out" },
+    );
+  }, [size?.w, size?.h]);
+
+  return (
+    <div class="pic" ref={holder}>
+      {size && (
+        <div class="picbox" ref={box} style={{ width: `${size.w}px`, height: `${size.h}px` }}>
+          <img
+            class="sm" src={thumbUrl(photo, "sm")} alt="" draggable={false}
+            onLoad={(e) => {
+              const i = e.currentTarget as HTMLImageElement;
+              if (i.naturalWidth && i.naturalHeight) setNatural({ w: i.naturalWidth, h: i.naturalHeight });
+            }}
+          />
+          {state !== "failed" && (
+            <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
+          )}
+          {children}
+        </div>
+      )}
+      {state === "failed" && <p class="muted picnote">The large version did not load.</p>}
+    </div>
+  );
 }
 
 // The face the viewer picked: who it is, and (for editors) a way to say who it should be.
@@ -82,17 +149,17 @@ export function Lightbox(props: {
   loadMore: () => void;
   onMove: (id: number) => void;
   onSearch: (q: string) => void;
+  // Where the grid tile of the photo that was tapped is, for the picture to grow out of.
+  from: DOMRect | null;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onMove, onSearch, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onMove, onSearch, from, onClose } = props;
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
   const next = at >= 0 && at < photos.length - 1 ? photos[at + 1] : null;
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
   const [error, setError] = useState("");
   const touch = useRef<{ x: number; y: number } | null>(null);
-  const image = useRef<HTMLImageElement>(null);
-  const [rect, setRect] = useState<{ l: number; t: number; w: number; h: number } | null>(null);
   const [showFaces, setShowFaces] = useState(false);
   const [pickedFace, setPickedFace] = useState<number | null>(null);
   const [reload, setReload] = useState(0);
@@ -107,21 +174,6 @@ export function Lightbox(props: {
     return () => void (live = false);
   }, [id, reload]);
   useEffect(() => setDetail(null), [id]);
-
-  // The faces' boxes are laid over the image where it is drawn: the <img> is as big as the picture (max-width and
-  // max-height only), so its own box is the picture's.
-  const measure = () => {
-    const i = image.current;
-    setRect(i ? { l: i.offsetLeft, t: i.offsetTop, w: i.offsetWidth, h: i.offsetHeight } : null);
-  };
-  useEffect(() => {
-    const i = image.current;
-    if (!i) return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(i);
-    ro.observe(i.parentElement!);
-    return () => ro.disconnect();
-  }, [id, detail === null]);
 
   // The grid may have more pages when the last loaded photo is reached.
   useEffect(() => {
@@ -164,23 +216,26 @@ export function Lightbox(props: {
           }
         }}
       >
-        {showsImage ? <img key={id} ref={image} src={thumbUrl(row, "lg")} alt={detail?.path ?? ""} draggable={false} onLoad={measure} /> : (
+        {showsImage ? (
+          <Picture key={id} photo={row} alt={detail?.path ?? ""} from={from}>
+            {detail && detail.faces.length > 0 && (
+              <div class={`faceboxes${showFaces ? " show" : ""}`}>
+                {detail.faces.map((f) => (
+                  <button
+                    key={f.id}
+                    class={`facebox${pickedFace === f.id ? " on" : ""}`}
+                    style={{ left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` }}
+                    aria-label={f.personName ?? "Unidentified face"}
+                    onClick={() => (setPickedFace(f.id), setShowFaces(true))}
+                  >
+                    {f.personName && <span class="label">{f.personName}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </Picture>
+        ) : (
           <p class="muted">{row?.kind === "video" ? "Video: no preview. Open the original to play it." : "No preview available."}</p>
-        )}
-        {rect && detail && detail.faces.length > 0 && (
-          <div class={`faceboxes${showFaces ? " show" : ""}`} style={{ left: `${rect.l}px`, top: `${rect.t}px`, width: `${rect.w}px`, height: `${rect.h}px` }}>
-            {detail.faces.map((f) => (
-              <button
-                key={f.id}
-                class={`facebox${pickedFace === f.id ? " on" : ""}`}
-                style={{ left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` }}
-                aria-label={f.personName ?? "Unidentified face"}
-                onClick={() => (setPickedFace(f.id), setShowFaces(true))}
-              >
-                {f.personName && <span class="label">{f.personName}</span>}
-              </button>
-            ))}
-          </div>
         )}
         {prev && (
           <button class="nav left" aria-label="Previous" onClick={() => onMove(prev.id)}>

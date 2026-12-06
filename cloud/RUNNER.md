@@ -348,6 +348,9 @@ them with whether the runner is online (a live socket; without one, a `Report` i
 
 Result: `{"reassign_ready": false, "auto_merge": true}`, as on `Claim`.
 
+A deploy restarts the `Library` object on the new code (it aborts when a Worker with a newer build calls it, see the README),
+which drops the runner's WebSocket; the runner reconnects on its own.
+
 ## Limits to keep in mind
 
 - Durable Object SQLite: a row or blob is at most 2 MB (a face row is about 2.2 KB), a query takes at most 100 bound

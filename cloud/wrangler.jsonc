@@ -14,7 +14,10 @@
     "bindings": [
       { "name": "DIRECTORY", "class_name": "Directory" },
       { "name": "LIBRARY", "class_name": "Library" }
-    ]
+    ],
+    // The Library object is busy for hours during a crawl and by default waits up to five minutes to hibernate
+    // before taking new code, while the Worker and client are already new. Its work is safe to interrupt.
+    "code_update_strategy": { "mode": "immediate" }
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Directory", "Library"] }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "photos" }],
