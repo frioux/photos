@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,6 +137,15 @@ func (r *Runner) counter(kind string) *atomic.Int64 {
 // left open for runBatch to give back.
 func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome, ids []int64, err error) {
 	it := h.it
+	defer func() {
+		// A corrupt file that panics a decoder is a failed photo, not a dead runner.
+		if p := recover(); p != nil {
+			r.log.Error("panic while processing", "kind", it.Kind, "photo", it.PhotoID, "panic", p, "stack", string(debug.Stack()))
+			out, ids, err = failed, nil, fmt.Errorf("panic: %v", p)
+			r.fail(hard, it, err, true)
+			h.settle()
+		}
+	}()
 	if soft.Err() != nil {
 		return abandoned, nil, errors.New("shutting down before it was started")
 	}
@@ -268,8 +278,14 @@ func (r *Runner) render(ctx context.Context, it item) error {
 		args["lat"], args["lon"] = g.Lat, g.Lon
 	}
 	err = r.cloud.Call(ctx, "Finish", args, nil)
+	if _, ok := args["taken_at"]; ok && cloud.IsCode(err, "invalid") {
+		// The capture time is what the Worker most likely refuses; the size and place are kept.
+		r.log.Warn("the Worker refused the capture time; finishing without it", "photo", it.PhotoID, "err", err)
+		delete(args, "taken_at")
+		err = r.cloud.Call(ctx, "Finish", args, nil)
+	}
 	if cloud.IsCode(err, "invalid") && len(args) > 4 {
-		// The metadata is what the Worker may refuse; the thumbnails are in place.
+		// Then any other metadata; the thumbnails are in place.
 		r.log.Warn("the Worker refused the EXIF; finishing without it", "photo", it.PhotoID, "err", err)
 		err = r.cloud.Call(ctx, "Finish", map[string]any{"kind": "render", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version}, nil)
 	}
@@ -281,10 +297,10 @@ func (r *Runner) render(ctx context.Context, it item) error {
 	return nil
 }
 
-// plausibleTime is what the Worker accepts as a capture time: between 1990 and tomorrow.
+// plausibleTime is what the Worker accepts as a capture time: between 1990 and 24 hours from now.
 func plausibleTime(s string) bool {
 	t, err := time.Parse("2006-01-02T15:04:05", s)
-	return err == nil && t.Year() >= 1990 && t.Before(time.Now().Add(48*time.Hour))
+	return err == nil && t.Year() >= 1990 && t.Before(time.Now().Add(24*time.Hour))
 }
 
 // ---- faces ----

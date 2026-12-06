@@ -54,7 +54,7 @@ describe("the first crawl", () => {
     expect(await paths()).toEqual(["/pics/a.jpg", "/pics/clip.mov", "/pics/h.heic", "/pics/raw.dng"]);
     expect(fake.calls).toEqual([{ route: "list_folder" }, { route: "list_folder/continue", cursor: "c1" }, { route: "list_folder/continue", cursor: "c2" }]);
     const s = await status();
-    expect(s).toMatchObject({ crawling: false, photos: 4, deleted: 0, lastError: null, thumbs: { done: 3, unsupported: 1 }, meta: { done: 4 }, faces: { pending: 4 } });
+    expect(s).toMatchObject({ crawling: false, photos: 4, deleted: 0, lastError: null, thumbs: { done: 3, unsupported: 1 }, meta: { done: 4 }, faces: { pending: 3 } }); // the video has no faces to wait for
     expect(s.lastSyncAt).toBeGreaterThan(0);
     expect((await row("v")).kind).toBe("video");
     expect((await row("a")).kind).toBe("photo");
@@ -446,5 +446,50 @@ describe("linking Dropbox", () => {
     fakeDropbox(page([], "c1"));
     expect((await call("GET", `/api/dropbox/callback?code=a&state=${state}`, undefined, owner.cookie)).headers.get("Location")).toContain("linked");
     expect((await call("GET", `/api/dropbox/callback?code=a&state=${state}`, undefined, owner.cookie)).headers.get("Location")).toContain("failed");
+  });
+});
+
+describe("indexes and settings", () => {
+  it("refreshes a photo whose content changed even when Dropbox gives no content hash", async () => {
+    const noHash = (rev: string) => ({ ...file("n", "/Pics/n.jpg"), content_hash: undefined, rev });
+    fakeDropbox(page([noHash("r1")], "c1"));
+    await sync();
+    await libraryRows("UPDATE photos SET face_state='done', caption='old', taken_at='2019-01-01T00:00:00Z'");
+    fakeDropbox(page([noHash("r1")], "c2"));
+    await sync();
+    expect(await row("n")).toMatchObject({ face_state: "done", caption: "old" }); // same rev: untouched
+    fakeDropbox(page([noHash("r2")], "c3"));
+    await sync();
+    expect(await row("n")).toMatchObject({ rev: "r2", face_state: "pending", caption: null });
+  });
+
+  it("keeps the indexes status() reads, and not the one nothing reads", async () => {
+    const names = (await libraryRows<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")).map((r) => r.name);
+    expect(names).toContain("photos_status");
+    expect(names).toContain("faces_unassigned");
+    expect(names).not.toContain("photos_hash");
+    expect(names).not.toContain("photos_states");
+  });
+
+  it("answers the status counts from indexes", async () => {
+    const plan = async (query: string) => (await libraryRows<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`)).map((r) => r.detail).join(" | ");
+    const counts = await plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4, 5");
+    expect(counts).toContain("COVERING INDEX photos_status");
+    expect(counts).not.toContain("TEMP B-TREE");
+    expect(await plan("SELECT COUNT(*) AS n FROM faces WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL")).toContain("COVERING INDEX faces_unassigned");
+    expect(await plan("SELECT COUNT(*) AS n FROM faces WHERE gone = 0")).toMatch(/COVERING INDEX faces_(photo|person|cover|unassigned)/);
+  });
+
+  it("does not hurry a rate-limit wait when a setting is saved or failed photos are retried", async () => {
+    await seeded();
+    fakeDropbox(rateLimited(900));
+    await sync();
+    const at = (await alarmAt())!;
+    const { cookie } = await signIn("Owner", "owner");
+    await libraryRows("UPDATE photos SET thumb_state='failed' WHERE dropbox_id = 'id:a'");
+    expect((await call("PUT", "/api/captions/cap", { perDay: 7 }, cookie)).status).toBe(200);
+    expect(await alarmAt()).toBe(at);
+    expect((await call("POST", "/api/status/retry", {}, cookie)).status).toBe(200);
+    expect(await alarmAt()).toBe(at);
   });
 });

@@ -6,7 +6,7 @@ import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library } from "./library";
-import { faceCrop, runnerAuthorized, runnerFacePut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut } from "./runner";
+import { faceCrop, runnerAuthorized, runnerFacePut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut, runnerWait } from "./runner";
 import { dropboxWebhook } from "./webhook";
 
 export { Directory, Library };
@@ -110,27 +110,19 @@ route("GET", "/api/photos", async (request, env) => {
   const q = new URL(request.url).searchParams;
   const limit = q.has("limit") ? Number(q.get("limit")) : 100;
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw fail(400, "limit must be 1 to 500");
-  try {
-    return json(
-      await library(env).listPhotos({
-        prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
-        people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null,
-      }),
-    );
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(
+    await library(env).listPhotos({
+      prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
+      people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null,
+    }),
+  );
 });
 
 // The owner sets how many photos per UTC day may be sent to Anthropic to be captioned (0 pauses it). Body: { perDay }.
 route("PUT", "/api/captions/cap", async (request, env) => {
   await requireUser(request, env, "owner");
   const { perDay } = await readJson(request);
-  try {
-    return json({ perDay: await library(env).setCaptionCap(perDay) });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json({ perDay: await library(env).setCaptionCap(perDay) });
 });
 
 route("GET", "/api/photos/(\\d+)", async (request, env, [id]) => {
@@ -150,11 +142,7 @@ route("GET", "/api/photos/(\\d+)/original", async (request, env, [id]) => {
 
 route("GET", "/api/folders", async (request, env) => {
   await requireUser(request, env);
-  try {
-    return json(await library(env).folders(new URL(request.url).searchParams.get("prefix")));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).folders(new URL(request.url).searchParams.get("prefix")));
 });
 
 // Thumbnails come from R2 only, never from Dropbox, and without asking the Library: the URL names the photo and
@@ -189,11 +177,7 @@ route("GET", "/api/people", async (request, env) => {
 route("PATCH", "/api/people/(\\d+)", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
   const body = await readJson(request);
-  try {
-    return json(await library(env).patchPerson(Number(id), body.name, body.hidden));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).patchPerson(Number(id), body.name, body.hidden));
 });
 
 // Body: { from: id | [ids] }. Each of `from` is merged into this person and deleted.
@@ -202,45 +186,29 @@ route("POST", "/api/people/(\\d+)/merge", async (request, env, [id]) => {
   const { from } = await readJson(request);
   const sources = Array.isArray(from) ? from : [from];
   if (!sources.length || sources.length > 100 || sources.some((s) => !Number.isInteger(s) || (s as number) < 1)) throw fail(400, "from must be a person id or a list of them");
-  try {
-    return json(await library(env).mergePeople(Number(id), sources as number[]));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).mergePeople(Number(id), sources as number[]));
 });
 
 // Similar people, merge suggestions, "different people" and the automatic merges: editors and the owner only.
 route("GET", "/api/people/(\\d+)/similar", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
   const limit = Number(new URL(request.url).searchParams.get("limit") ?? 30);
-  try {
-    return json({ similar: await library(env).similarPeople(Number(id), Number.isInteger(limit) ? limit : 30) });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json({ similar: await library(env).similarPeople(Number(id), Number.isInteger(limit) ? limit : 30) });
 });
 
 route("GET", "/api/merge-suggestions", async (request, env) => {
   await requireUser(request, env, "editor");
   const q = new URL(request.url).searchParams;
   const limit = Number(q.get("limit") ?? 20);
-  try {
-    return json(await library(env).mergeSuggestions(q.get("cursor") || null, Number.isInteger(limit) ? limit : 20));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).mergeSuggestions(q.get("cursor") || null, Number.isInteger(limit) ? limit : 20));
 });
 
 // Body: { other: id }. The two are not the same person: they are not suggested or merged automatically again.
 route("POST", "/api/people/(\\d+)/different", async (request, env, [id]) => {
   const user = await requireUser(request, env, "editor");
   const { other } = await readJson(request);
-  try {
-    await library(env).markDifferent(Number(id), other, user.id);
-    return json({ ok: true });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  await library(env).markDifferent(Number(id), other, user.id);
+  return json({ ok: true });
 });
 
 route("GET", "/api/auto-merges", async (request, env) => {
@@ -252,55 +220,36 @@ route("GET", "/api/auto-merges", async (request, env) => {
 route("PUT", "/api/auto-merge", async (request, env) => {
   await requireUser(request, env, "owner");
   const { enabled } = await readJson(request);
-  try {
-    return json({ enabled: await library(env).setAutoMerge(enabled) });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json({ enabled: await library(env).setAutoMerge(enabled) });
 });
 
 route("POST", "/api/auto-merges/(\\d+)/undo", async (request, env, [id]) => {
   const user = await requireUser(request, env, "editor");
-  try {
-    return json({ person: await library(env).undoAutoMerge(Number(id), user.id) });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json({ person: await library(env).undoAutoMerge(Number(id), user.id) });
 });
 
 route("GET", "/api/people/(\\d+)/faces", async (request, env, [id]) => {
   await requireUser(request, env);
-  try {
-    const page = await library(env).personFaces(Number(id), new URL(request.url).searchParams.get("cursor") || null);
-    if (!page) throw fail(404, "person not found");
-    return json(page);
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  const page = await library(env).personFaces(Number(id), new URL(request.url).searchParams.get("cursor") || null);
+  if (!page) throw fail(404, "person not found");
+  return json(page);
 });
 
 // Body: { ids: [faceIds], personId | newPerson: "Name" | reject: true }.
 route("PATCH", "/api/faces", async (request, env) => {
   await requireUser(request, env, "editor");
-  try {
-    return json(await library(env).correctFaces(await readJson(request)));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).correctFaces(await readJson(request)));
 });
 
 route("PATCH", "/api/faces/(\\d+)", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
-  try {
-    return json(await library(env).correctFaces({ ...(await readJson(request)), ids: [Number(id)] }));
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json(await library(env).correctFaces({ ...(await readJson(request)), ids: [Number(id)] }));
 });
 
 // ---- the runner: bearer token only (see RUNNER.md) ----
 route("POST", "/runner/rpc", runnerRpc);
 route("GET", "/runner/ws", runnerSocket);
+route("GET", "/runner/wait", runnerWait);
 route("GET", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbGet);
 route("PUT", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbPut);
 route("PUT", "/runner/face/(\\d{1,15})", runnerFacePut);
@@ -314,11 +263,7 @@ route("PUT", "/api/exclude-prefixes", async (request, env) => {
   await requireUser(request, env, "owner");
   const { prefixes } = await readJson(request);
   if (!Array.isArray(prefixes)) throw fail(400, "prefixes array required");
-  try {
-    return json({ prefixes: await library(env).setExcludePrefixes(prefixes) });
-  } catch (e) {
-    throw libraryFailure(e);
-  }
+  return json({ prefixes: await library(env).setExcludePrefixes(prefixes) });
 });
 
 // ---- linking Dropbox (owner). Both are browser navigations, so GET; the callback is checked by its state. ----
@@ -381,6 +326,8 @@ export default {
       return fail(404, "not found");
     } catch (e) {
       if (e instanceof Response) return e;
+      const mapped = libraryFailure(e);
+      if (mapped instanceof Response) return mapped;
       console.error(e);
       return fail(500, "internal error");
     }

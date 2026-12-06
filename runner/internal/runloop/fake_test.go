@@ -51,8 +51,12 @@ type fakeWorker struct {
 	nextFace, nextPerson int64
 	conns                []*websocket.Conn
 	accepts              int
-	noSocket             bool // /runner/ws answers 404
-	rpcHTTP              int  // calls that came by POST /runner/rpc
+	noSocket             bool          // /runner/ws answers 404
+	waitCh               chan struct{} // a wake for /runner/wait
+	waits                int           // requests to /runner/wait
+	waitStatus           int           // when not 0, /runner/wait answers this
+	refuseTakenAt        bool          // Finish answers invalid when it carries taken_at
+	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
 
 	reassignSeq, reassignDone, reassignClaimed, reassignTries int
@@ -102,10 +106,11 @@ const fakeToken = "test-token"
 
 func newFake(t *testing.T) *fakeWorker {
 	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, named: map[int64]bool{}, hidden: map[int64]bool{}, simStage: map[int64][]map[string]any{}, thumbs: map[string][]byte{},
-		thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}}
+		waitCh: make(chan struct{}, 1), thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/runner/rpc", f.auth(f.handleRPC))
 	mux.HandleFunc("/runner/ws", f.auth(f.handleWS))
+	mux.HandleFunc("/runner/wait", f.auth(f.handleWait))
 	mux.HandleFunc("/runner/thumb/", f.auth(f.handleThumb))
 	mux.HandleFunc("/runner/face/", f.auth(f.handleFace))
 	mux.HandleFunc("/dl/", f.handleDownload)
@@ -278,6 +283,7 @@ func (f *fakeWorker) mutate(fn func()) { f.mu.Lock(); fn(); f.mu.Unlock() }
 
 // wake pushes {"wake":true} to the runner's socket.
 func (f *fakeWorker) wake() {
+	f.pushWait()
 	f.mu.Lock()
 	conns := append([]*websocket.Conn(nil), f.conns...)
 	f.mu.Unlock()
@@ -828,6 +834,9 @@ func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 				return nil, fail("invalid", "the "+s+" thumbnail is not uploaded")
 			}
 		}
+		if _, ok := a["taken_at"]; ok && f.refuseTakenAt {
+			return nil, fail("invalid", "taken_at: not a plausible capture time")
+		}
 		p.meta = a
 		p.thumb, p.state["render"] = "done", "done"
 		f.wakeLocked()
@@ -848,8 +857,36 @@ func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 	return nil, fail("invalid", "unknown kind")
 }
 
+// pushWait raises the wake a long poll is waiting for (or will find).
+func (f *fakeWorker) pushWait() {
+	select {
+	case f.waitCh <- struct{}{}:
+	default:
+	}
+}
+
+// handleWait is the long poll: it holds the request briefly (the Worker holds 25 s).
+func (f *fakeWorker) handleWait(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.waits++
+	status := f.waitStatus
+	f.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+		return
+	}
+	select {
+	case <-f.waitCh:
+		io.WriteString(w, `{"wake":true}`)
+	case <-time.After(100 * time.Millisecond):
+		io.WriteString(w, `{"wake":false}`)
+	case <-r.Context().Done():
+	}
+}
+
 // wakeLocked pushes a wake without waiting for the lock.
 func (f *fakeWorker) wakeLocked() {
+	f.pushWait()
 	conns := append([]*websocket.Conn(nil), f.conns...)
 	go func() {
 		for _, c := range conns {

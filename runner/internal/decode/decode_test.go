@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -163,5 +164,20 @@ func TestJPEGExif(t *testing.T) {
 	}
 	if m.GPS == nil || m.GPS.Lat != 10.5 || m.GPS.Lon != -20.25 {
 		t.Fatalf("%+v", m.GPS)
+	}
+}
+
+func TestRefusesHugePicturesBeforeDecoding(t *testing.T) {
+	var buf bytes.Buffer
+	jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 8, 6)), nil)
+	data := buf.Bytes()
+	i := bytes.Index(data, []byte{0xFF, 0xC0}) // SOF0: marker, length, precision, height, width
+	if i < 0 {
+		t.Fatal("no SOF0")
+	}
+	binary.BigEndian.PutUint16(data[i+5:], 12000)
+	binary.BigEndian.PutUint16(data[i+7:], 12000)
+	if _, err := Decode(data); err == nil || !strings.Contains(err.Error(), "pixels") {
+		t.Fatalf("a 144 MP jpeg: %v", err)
 	}
 }

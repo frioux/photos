@@ -53,6 +53,7 @@ export class Directory extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS credentials_user ON credentials (user_id);
         CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, challenge TEXT NOT NULL, kind TEXT NOT NULL,
           user_name TEXT, invite_hash TEXT, user_id TEXT, label TEXT, expires_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS challenges_expiry ON challenges (expires_at);
         CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
         CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions (expires_at);

@@ -23,6 +23,10 @@ import (
 // MaxFileBytes caps what Open reads.
 const MaxFileBytes = 512 << 20
 
+// MaxPixels caps the size of a picture before any pixel is allocated: 120 MP is
+// 480 MB of RGBA, and a flipped photo holds a second copy.
+const MaxPixels = 120_000_000
+
 // GPS is a position from EXIF.
 type GPS struct {
 	Lat float64 `json:"lat"`
@@ -100,6 +104,18 @@ func decode(data []byte, applyOrientation bool) (*Image, error) {
 	var format string
 	var err error
 	heif := isHEIF(data)
+	var cfg image.Config
+	if heif {
+		cfg, err = heic.DecodeConfig(bytes.NewReader(data))
+	} else {
+		cfg, _, err = image.DecodeConfig(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
+		return nil, fmt.Errorf("decode: %dx%d is over %d pixels", cfg.Width, cfg.Height, MaxPixels)
+	}
 	if heif {
 		src, err = heic.Decode(bytes.NewReader(data))
 		format = "heic"

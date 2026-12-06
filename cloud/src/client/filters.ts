@@ -12,10 +12,15 @@ export interface Filters {
 }
 
 const DAY = /^\d{4}-\d\d-\d\d$/;
+// A real calendar day: 2019-13-01 and 2019-02-31 are not.
+const realDay = (s: string) => {
+  const d = new Date(`${s}T00:00:00Z`);
+  return DAY.test(s) && !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+};
 
 export function parseSearch(search: string): { filters: Filters; photo: number | null } {
   const q = new URLSearchParams(search);
-  const day = (k: string) => (DAY.test(q.get(k) ?? "") ? q.get(k)! : "");
+  const day = (k: string) => (realDay(q.get(k) ?? "") ? q.get(k)! : "");
   const photo = Number(q.get("photo"));
   return {
     filters: {
@@ -44,6 +49,7 @@ export function timelineUrl(f: Filters, photo: number | null = null): string {
 // The day after `day` (YYYY-MM-DD), in UTC.
 export function nextDay(day: string): string {
   const d = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return day;
   d.setUTCDate(d.getUTCDate() + 1);
   return d.toISOString().slice(0, 10);
 }

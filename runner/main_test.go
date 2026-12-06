@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/frioux/photos/runner/internal/models"
@@ -18,6 +19,20 @@ func TestParseAllowsFlagsAnywhere(t *testing.T) {
 	pos, err := parse(fs, []string{"dir", "-top", "5", "a query"})
 	if err != nil || *top != 5 || !reflect.DeepEqual(pos, []string{"dir", "a query"}) {
 		t.Fatalf("%v %v %v", err, *top, pos)
+	}
+}
+
+func TestClaimFlagsMatchTheWorkersBounds(t *testing.T) {
+	for _, c := range []struct {
+		batch, lease int
+		ok           bool
+	}{{8, 900, true}, {1, 60, true}, {100, 3600, true}, {0, 900, false}, {101, 900, false}, {8, 59, false}, {8, 3601, false}} {
+		if err := checkClaimFlags(c.batch, c.lease); (err == nil) != c.ok {
+			t.Errorf("batch %d lease %d: %v", c.batch, c.lease, err)
+		}
+	}
+	if err := cmdRun(context.Background(), []string{"-lease", "30"}); err == nil || !strings.Contains(err.Error(), "-lease 30") {
+		t.Errorf("-lease 30 should be refused at parse time: %v", err)
 	}
 }
 

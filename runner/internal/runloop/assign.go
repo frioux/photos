@@ -272,6 +272,10 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 const (
 	maxGroups    = 200
 	maxGroupSize = 5000
+	// maxClusterFaces bounds one clustering pass: it compares every face with every other, 512 floats
+	// each, so 5000 faces is about 1.3e10 multiply-adds, around ten seconds. The newest are taken;
+	// what is left stays unassigned for later passes, as these faces leave the set.
+	maxClusterFaces = 5000
 )
 
 // clusterUnassigned groups the unassigned faces and has the Worker make an unnamed person of each group
@@ -282,13 +286,20 @@ func (r *Runner) clusterUnassigned(ctx context.Context) error {
 	if len(un) < 5 {
 		return nil
 	}
+	if len(un) > maxClusterFaces {
+		un = un[len(un)-maxClusterFaces:]
+	}
 	t0 := time.Now()
 	vecs := make([][]float32, len(un))
 	for i, f := range un {
 		vecs[i] = f.Vec
 	}
 	var groups [][]int64
-	for _, g := range cluster.Cluster(vecs, cluster.Options{}) {
+	clusters := cluster.Cluster(vecs, cluster.Options{Stop: func() bool { return ctx.Err() != nil }})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, g := range clusters {
 		for len(g) > 0 {
 			n := min(len(g), maxGroupSize)
 			ids := make([]int64, n)

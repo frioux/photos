@@ -45,6 +45,11 @@ export async function runnerSocket(request: Request, env: Env): Promise<Response
   return library(env).fetch(forward);
 }
 
+// GET /runner/wait: for a runner whose socket will not open. Held up to 25 s; {wake: true} when there is work.
+export async function runnerWait(_request: Request, env: Env): Promise<Response> {
+  return Response.json(await library(env).waitForWork());
+}
+
 const thumbKey = (dropboxId: string, size: string) => `thumbs/${dropboxId}/${size}.jpg`;
 
 export async function runnerThumbGet(_request: Request, env: Env, [dropboxId, size]: string[]): Promise<Response> {

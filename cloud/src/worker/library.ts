@@ -134,6 +134,12 @@ export class Library extends DurableObject<Env> {
   private captions = new Captions(this.db(), this.env.BUCKET, () => this.env.ANTHROPIC_API_KEY);
   // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
   private runnerWork = false;
+  // Held GET /runner/wait requests, for a runner whose socket will not open. They keep the object awake and billed,
+  // which is acceptable because it only happens while the socket is down.
+  private waiters = new Set<(wake: boolean) => void>();
+  // How long a wait is held, and how many photos one RequeueFaces batch rewrites (tests make them small).
+  waitMs = 25_000;
+  requeueUnit = 5000;
 
   private db(): Db {
     return {
@@ -195,9 +201,7 @@ export class Library extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS r2_trash (dropbox_id TEXT PRIMARY KEY);
         CREATE INDEX IF NOT EXISTS photos_timeline ON photos (${SORT_AT} DESC, id DESC) WHERE deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_path ON photos (path_lower);
-        CREATE INDEX IF NOT EXISTS photos_hash ON photos (content_hash);
         CREATE INDEX IF NOT EXISTS photos_deleted ON photos (deleted_at) WHERE deleted_at IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS photos_states ON photos (thumb_state, meta_state, face_state) WHERE deleted_at IS NULL;
       `);
       // A table made before these columns existed gets them.
       const have = new Set(this.rows("SELECT name FROM pragma_table_info('photos')").map((r) => r.name));
@@ -232,6 +236,10 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_failed;
+        -- What status() groups by; deleted_at is in it only so the index covers the query.
+        CREATE INDEX IF NOT EXISTS photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, deleted_at) WHERE deleted_at IS NULL;
+        DROP INDEX IF EXISTS photos_states;
+        DROP INDEX IF EXISTS photos_hash;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
           WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
@@ -383,6 +391,7 @@ export class Library extends DurableObject<Env> {
     // The text index of old rows, and the captions: neither needs Dropbox, and neither is held up by its limits.
     try {
       this.ftsBackfill();
+      if (this.work.requeueStep(this.requeueUnit)) this.runnerWork = true;
       await this.captions.step();
     } catch (e) {
       console.error(e);
@@ -398,7 +407,7 @@ export class Library extends DurableObject<Env> {
   // the only work is media info Dropbox asked to be re-requested; null when nothing is left.
   private nextWorkAt(): number | null {
     const now = Date.now();
-    if (this.getState("fts_backfill") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
+    if (this.getState("fts_backfill") || this.getState("requeue_faces") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
     if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
     if (this.rows("SELECT 1 FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL LIMIT 1").length) return now;
     const meta = this.rows("SELECT meta_after FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL ORDER BY meta_after LIMIT 1")[0];
@@ -458,7 +467,7 @@ export class Library extends DurableObject<Env> {
     }
     if (typeof e.rev !== "string" || typeof e.size !== "number" || typeof e.server_modified !== "string") return;
     // New content (a changed content_hash) clears everything derived from the old content.
-    const same = "photos.content_hash IS excluded.content_hash";
+    const same = "COALESCE(photos.content_hash, photos.rev) IS COALESCE(excluded.content_hash, excluded.rev)";
     const keep = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE NULL END`;
     const redo = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 'pending' END`;
     const zero = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 0 END`;
@@ -771,7 +780,7 @@ export class Library extends DurableObject<Env> {
   // The cap on photos sent to be captioned per UTC day (0 pauses the stage).
   async setCaptionCap(perDay: unknown): Promise<number> {
     const n = this.captions.setCap(perDay);
-    await this.ctx.storage.setAlarm(Date.now());
+    await this.wake();
     return n;
   }
 
@@ -821,7 +830,10 @@ export class Library extends DurableObject<Env> {
 
   // ---- the runner (RUNNER.md) ----
   private methods: Record<string, (a: Args) => unknown> = {
-    Claim: (a) => ({ ...this.work.claim(a), ...this.hints() }),
+    Claim: (a) => {
+      this.runnerWork = false; // what a wake pending for a runner without a socket meant, it is now asking about
+      return { ...this.work.claim(a), ...this.hints() };
+    },
     Release: (a) => this.work.release(a),
     Extend: (a) => this.work.extend(a),
     Finish: async (a) => {
@@ -834,9 +846,11 @@ export class Library extends DurableObject<Env> {
     },
     Fail: (a) => this.work.fail(a),
     StoreFaces: (a) => this.work.storeFaces(a),
-    RequeueFaces: (a) => {
-      const n = this.work.requeueFaces(str(a.model, "model", 100));
+    // The first batch is requeued now and the rest by the alarm; `requeued` counts the first batch.
+    RequeueFaces: async (a) => {
+      const n = this.work.requeueFaces(str(a.model, "model", 100), this.requeueUnit);
       if (n) this.runnerWork = true;
+      if (this.getState("requeue_faces")) await this.wake();
       return { requeued: n };
     },
     OriginalLink: async (a) => {
@@ -980,16 +994,37 @@ export class Library extends DurableObject<Env> {
     this.flushWake();
   }
 
+  // The wake stays pending until someone hears it: a socket, a held wait, or (by Claim) the runner asking.
   private flushWake(): void {
     if (!this.runnerWork) return;
-    this.runnerWork = false;
+    let heard = false;
     for (const ws of this.ctx.getWebSockets("runner")) {
       try {
         ws.send('{"wake":true}');
+        heard = true;
       } catch {
         // Closing.
       }
     }
+    for (const wake of [...this.waiters]) {
+      wake(true);
+      heard = true;
+    }
+    if (heard) this.runnerWork = false;
+  }
+
+  // GET /runner/wait: answers at once if work is pending, else when some arrives or after `waitMs`.
+  waitForWork(): Promise<{ wake: boolean }> {
+    if (this.runnerWork) return Promise.resolve({ wake: true });
+    return new Promise((resolve) => {
+      const done = (wake: boolean) => {
+        clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve({ wake });
+      };
+      const timer = setTimeout(() => done(false), this.waitMs);
+      this.waiters.add(done);
+    });
   }
 
   // For the Worker's upload routes: the version a rendered thumbnail must carry, and whether a face wants a crop.
@@ -1080,12 +1115,13 @@ export class Library extends DurableObject<Env> {
     let photos = 0;
     let renderFailed = 0;
     for (const r of this.rows(
-      "SELECT thumb_state, meta_state, face_state, render_state, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4",
+      "SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4, 5",
     )) {
       const n = r.n as number;
       photos += n;
       if (r.render_state === "failed") renderFailed += n;
       for (const [key, col] of [["thumbs", "thumb_state"], ["meta", "meta_state"], ["faces", "face_state"]] as const) {
+        if (key === "faces" && r.kind !== "photo") continue; // videos have no faces to wait for
         const s = r[col] as WorkState;
         counts[key][s] = (counts[key][s] ?? 0) + n;
       }
@@ -1150,7 +1186,7 @@ export class Library extends DurableObject<Env> {
     this.setState("work_failures", null);
     this.setState("work_stopped", null);
     this.setState("caption_next_at", null);
-    if (this.getState("refresh_token") || this.captions.enabled()) await this.ctx.storage.setAlarm(Date.now());
+    if (this.getState("refresh_token") || this.captions.enabled()) await this.wake();
     return changed;
   }
 

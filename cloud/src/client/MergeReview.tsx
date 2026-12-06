@@ -40,7 +40,7 @@ export function MergeReview({ user }: { user: User }) {
   };
   useEffect(() => {
     if (queue.length < 3) void load();
-  }, [queue.length, more]);
+  }, [queue.length, more, cursor]);
 
   const pair = queue[0];
   const act = async (what: "merge" | "different" | "skip") => {

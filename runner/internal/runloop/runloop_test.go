@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -479,6 +480,100 @@ func TestFallsBackToHTTPWithoutASocket(t *testing.T) {
 	defer fw.mu.Unlock()
 	if fw.rpcWS != 0 || fw.rpcHTTP < 5 || fw.photos[1].state["faces"] != "done" {
 		t.Fatalf("ws %d http %d", fw.rpcWS, fw.rpcHTTP)
+	}
+}
+
+func TestLongPollsForWakesWhileTheSocketIsDown(t *testing.T) {
+	fw := newFake(t)
+	fw.noSocket = true
+	g := newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces"}})
+	g.start()
+	eventually(t, "an idle runner polling", func() bool { fw.mu.Lock(); defer fw.mu.Unlock(); return fw.waits > 0 })
+	fw.addFacesPhoto(1)
+	fw.wake()
+	eventually(t, "work found through the long poll", func() bool { return fw.photo(1).state["faces"] == "done" })
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNeverLongPollsWhileTheSocketIsUp(t *testing.T) {
+	fw := newFake(t)
+	g := newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces"}})
+	g.start()
+	eventually(t, "the socket", func() bool { fw.mu.Lock(); defer fw.mu.Unlock(); return fw.accepts == 1 })
+	time.Sleep(300 * time.Millisecond)
+	fw.addFacesPhoto(1)
+	fw.wake()
+	eventually(t, "work over the socket", func() bool { return fw.photo(1).state["faces"] == "done" })
+	fw.mu.Lock()
+	waits := fw.waits
+	fw.mu.Unlock()
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if waits != 0 {
+		t.Fatalf("%d long polls with the socket up", waits)
+	}
+}
+
+func TestLongPollBacksOffWhenTheWorkerRefusesIt(t *testing.T) {
+	fw := newFake(t)
+	fw.noSocket = true
+	fw.waitStatus = 404 // an older Worker
+	g := newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces"}})
+	g.start()
+	time.Sleep(600 * time.Millisecond)
+	fw.mu.Lock()
+	waits := fw.waits
+	fw.mu.Unlock()
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	// The rig's backoff doubles from 10 ms to a 40 ms cap: about 15 polls in 600 ms, not 60.
+	if waits < 2 || waits > 25 {
+		t.Fatalf("%d polls in 600 ms", waits)
+	}
+}
+
+func TestARefusedCaptureTimeKeepsTheSizeAndPlace(t *testing.T) {
+	heic, err := os.ReadFile("../../testdata/iphone12pro_greyhounds.heic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := newFake(t)
+	fw.refuseTakenAt = true
+	fw.addRenderPhoto(1, heic)
+	g := newRig(t, fw, nil, Config{Kinds: []string{"render"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	p := fw.photo(1)
+	if p.state["render"] != "done" || p.meta["taken_at"] != nil || p.meta["width"] != 3024.0 || p.meta["lat"] == nil {
+		t.Fatalf("%v %v", p.state, p.meta)
+	}
+}
+
+func TestAPanicIsAFailedPhotoNotADeadRunner(t *testing.T) {
+	fw := newFake(t)
+	fw.addFacesPhoto(1)
+	g := newRig(t, fw, &fakeDet{per: 1, boom: true}, Config{Kinds: []string{"faces"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	fails := fw.callsOf("Fail")
+	if len(fails) != 1 || fails[0].args["permanent"] != true || !strings.Contains(fails[0].args["error"].(string), "panic: corrupt") {
+		t.Fatalf("%v", fails)
+	}
+}
+
+func TestPlausibleTimeStopsAtTheWorkersBound(t *testing.T) {
+	now := time.Now().UTC()
+	if !plausibleTime(now.Add(12 * time.Hour).Format("2006-01-02T15:04:05")) {
+		t.Error("12 hours ahead is accepted by the Worker")
+	}
+	if plausibleTime(now.Add(30 * time.Hour).Format("2006-01-02T15:04:05")) {
+		t.Error("30 hours ahead is refused by the Worker")
 	}
 }
 

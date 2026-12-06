@@ -35,5 +35,3 @@ export function list(v: unknown, name: string, max: number): unknown[] {
   if (!Array.isArray(v) || v.length > max) throw invalid(`${name}: expected an array of at most ${max}`);
   return v;
 }
-
-export const optional = <T>(v: unknown, f: (v: unknown) => T): T | null => (v === undefined || v === null ? null : f(v));

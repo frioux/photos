@@ -22,6 +22,11 @@ interface Loaded {
   error: string;
 }
 
+// The pages and scroll offset of the last timeline shown, so People and back lands where you were. Dropped after
+// KEEP_MS (photos change under it) and when the filters differ.
+const KEEP_MS = 5 * 60_000;
+let kept: { key: string; data: Loaded; top: number; at: number } | null = null;
+
 function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: number; w: number; h: number; onOpen: (from: DOMRect) => void }) {
   const pic = photo.kind === "photo" && photo.thumbState === "done";
   return (
@@ -62,9 +67,15 @@ export function Timeline({ user }: { user: User }) {
   const { search } = useLocation();
   const { filters, photo: openId } = useMemo(() => parseSearch(search), [search]);
   const key = apiQuery(filters);
-  const [data, setData] = useState<Loaded>({ photos: [], next: null, loading: true, error: "" });
+  const back = kept && kept.key === key && Date.now() - kept.at < KEEP_MS ? kept : null;
+  const [data, setData] = useState<Loaded>(back ? back.data : { photos: [], next: null, loading: true, error: "" });
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState({ width: 0, height: 0, top: 0 });
+  const [view, setView] = useState({ width: 0, height: 0, top: back ? back.top : 0 });
+  // The key whose pages are shown, and the offset still to scroll to once the grid has its height.
+  const shown = useRef<string | null>(back ? key : null);
+  const restore = useRef<number | null>(back ? back.top : null);
+  const latest = useRef({ key, data, top: view.top });
+  latest.current = { key, data, top: view.top };
   const box = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
   // The tile the open photo was tapped in: only the picture opened from it grows out of it.
@@ -83,9 +94,20 @@ export function Timeline({ user }: { user: User }) {
   };
 
   useEffect(() => {
+    if (shown.current === key) return;
+    shown.current = key;
     void fetchPage(null, true);
     box.current?.scrollTo(0, 0);
   }, [key]);
+
+  // On leaving, keep what is loaded (not a page still in flight).
+  useEffect(
+    () => () => {
+      const l = latest.current;
+      kept = l.data.photos.length ? { key: l.key, data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now() } : null;
+    },
+    [],
+  );
 
   // The grid's size, and where it is scrolled.
   useEffect(() => {
@@ -100,6 +122,12 @@ export function Timeline({ user }: { user: User }) {
   const inner = Math.max(0, view.width - 2 * GAP);
   const target = view.width < 600 ? 110 : view.width < 1200 ? 160 : 200;
   const { items, height } = useMemo(() => layout(data.photos, inner, target, GAP), [data.photos, inner, target]);
+
+  useEffect(() => {
+    if (restore.current === null || !height) return;
+    box.current?.scrollTo(0, restore.current);
+    restore.current = null;
+  }, [height]);
 
   const wantMore = data.next !== null && !data.loading && !data.error && view.top + view.height + PREFETCH > height;
   useEffect(() => {

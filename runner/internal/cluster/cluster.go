@@ -171,9 +171,10 @@ func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int
 
 // Options are the clustering parameters.
 type Options struct {
-	K       int     // neighbours considered per face (default 10)
-	MaxDist float32 // largest cosine distance (1 - similarity) of a link (default 0.6)
-	MinSize int     // smallest cluster kept (default 5)
+	K       int         // neighbours considered per face (default 10)
+	MaxDist float32     // largest cosine distance (1 - similarity) of a link (default 0.6)
+	MinSize int         // smallest cluster kept (default 5)
+	Stop    func() bool // when it returns true Cluster gives up and returns nil
 }
 
 // Cluster groups vectors. Two faces are linked when each is among the other's
@@ -181,7 +182,8 @@ type Options struct {
 // connected components of those links, and those smaller than MinSize are
 // dropped (their faces stay unassigned). Requiring the link to be mutual
 // keeps one common face from chaining two people together. Members are in
-// ascending order and clusters are ordered by their first member.
+// ascending order and clusters are ordered by their first member. The work is
+// quadratic in len(vecs): the caller bounds it.
 func Cluster(vecs [][]float32, o Options) [][]int {
 	if o.K == 0 {
 		o.K = 10
@@ -195,6 +197,9 @@ func Cluster(vecs [][]float32, o Options) [][]int {
 	n := len(vecs)
 	knn := make([]map[int]bool, n)
 	for i, v := range vecs {
+		if o.Stop != nil && o.Stop() {
+			return nil
+		}
 		nn := Nearest(v, vecs, o.K, func(j int) bool { return j == i })
 		m := make(map[int]bool, len(nn))
 		for _, x := range nn {

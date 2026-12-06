@@ -147,13 +147,12 @@ export function StatusScreen({ user }: { user: User }) {
       .catch((e) => setError(errorMessage(e)));
 
   useEffect(() => void load(), []);
-  // Work in progress is worth watching (while the page is on screen); otherwise the refresh button will do.
-  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) + status.queues.render.leased + status.queues.faces.leased + status.captions.inBatch + status.captions.queued > 0);
+  // No polling: each status is a full scan of the library. Refresh when the page comes back on screen; the button does the rest.
   useEffect(() => {
-    if (!working) return;
-    const t = setInterval(() => document.visibilityState === "visible" && void load(), 10_000);
-    return () => clearInterval(t);
-  }, [working]);
+    const back = () => document.visibilityState === "visible" && void load();
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
+  }, []);
 
   const retry = useAction(async () => {
     await api("POST", "/api/status/retry");

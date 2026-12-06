@@ -176,3 +176,37 @@ describe("passkeys", () => {
     expect(((await res.json()) as { challengeId: string }).challengeId).toBeTruthy();
   });
 });
+
+describe("indexes", () => {
+  it("keeps the expiry of challenges and sessions indexed", async () => {
+    const names = (await inDirectory((_d, sql) => sql.exec("SELECT name FROM sqlite_master WHERE type = 'index'").toArray())).map((r) => r.name);
+    expect(names).toEqual(expect.arrayContaining(["challenges_expiry", "sessions_expiry"]));
+  });
+});
+
+describe("removing a user", () => {
+  it("also removes their passkeys and the unused invites they made or were given", async () => {
+    const owner = await signIn("Owner", "owner");
+    const kid = await signIn("Kid", "viewer");
+    const bystander = await signIn("Other", "viewer");
+    const byKid = await sha256Hex("by-kid");
+    const forKid = await sha256Hex("for-kid");
+    const unrelated = await sha256Hex("unrelated");
+    await inDirectory((dir) => {
+      dir.createInvite(kid.id, "viewer", byKid, null);
+      dir.createInvite(owner.id, "viewer", forKid, kid.id);
+      dir.createInvite(owner.id, "viewer", unrelated, null);
+    });
+    const credentials = (id: string) => inDirectory((_d, sql) => sql.exec("SELECT id FROM credentials WHERE user_id = ?", id).toArray());
+    expect(await credentials(kid.id)).toHaveLength(1);
+
+    expect((await call("DELETE", `/api/users/${kid.id}`, undefined, owner.cookie)).status).toBe(200);
+
+    expect(await credentials(kid.id)).toEqual([]);
+    expect(await credentials(bystander.id)).toHaveLength(1);
+    const hashes = (await inDirectory((_d, sql) => sql.exec("SELECT token_hash FROM invites").toArray())).map((r) => r.token_hash);
+    expect(hashes).toEqual([unrelated]);
+    for (const token of ["by-kid", "for-kid"]) expect((await call("GET", `/api/auth/invite?token=${token}`)).status, token).toBe(404);
+    expect((await call("GET", "/api/auth/invite?token=unrelated")).status).toBe(200);
+  });
+});

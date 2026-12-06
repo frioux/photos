@@ -92,8 +92,8 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
 function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: boolean; onChanged: () => void; onClose: () => void }) {
   const people = usePeople();
   // Without per-face scores, the face is placed by how alike the person it is now in is to the others.
-  const similar = useSimilar(edit ? face.personId : null);
   const [choosing, setChoosing] = useState(false);
+  const similar = useSimilar(edit && choosing ? face.personId : null);
   const [error, setError] = useState("");
   const change = async (body: Record<string, unknown>) => {
     setError("");
@@ -209,11 +209,12 @@ export function Lightbox(props: {
     <div class="lightbox" role="dialog" aria-modal="true">
       <div
         class="stage"
-        onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
+        onTouchStart={(e) => (touch.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null)}
         onTouchEnd={(e) => {
           const t = touch.current;
           touch.current = null;
-          if (!t) return;
+          // Zoomed in, a drag pans the picture; it is not a swipe to the next one.
+          if (!t || (window.visualViewport?.scale ?? 1) > 1.01) return;
           const dx = e.changedTouches[0].clientX - t.x;
           const dy = e.changedTouches[0].clientY - t.y;
           if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) {

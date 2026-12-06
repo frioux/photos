@@ -170,3 +170,11 @@ func TestAssignLeavesOutTheFaceItself(t *testing.T) {
 		t.Fatal("a face was matched to itself")
 	}
 }
+
+func TestClusterStops(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	vecs, _ := blobs(r, 32, 12, 0.06, axis(32, 0), axis(32, 1))
+	if got := Cluster(vecs, Options{Stop: func() bool { return true }}); got != nil {
+		t.Fatalf("a stopped pass returned %v", got)
+	}
+}

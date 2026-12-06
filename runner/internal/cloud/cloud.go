@@ -35,6 +35,7 @@ type Options struct {
 	Silence     time.Duration // nothing at all from the Worker for this long drops the socket (default 45 s)
 	MinBackoff  time.Duration // default 1 s
 	MaxBackoff  time.Duration // default 1 minute
+	PollTimeout time.Duration // deadline of one long poll, past the Worker's 25 s hold (default 40 s)
 }
 
 func (o Options) withDefaults() Options {
@@ -48,6 +49,7 @@ func (o Options) withDefaults() Options {
 	def(&o.Silence, 45*time.Second)
 	def(&o.MinBackoff, time.Second)
 	def(&o.MaxBackoff, time.Minute)
+	def(&o.PollTimeout, 40*time.Second)
 	return o
 }
 
@@ -340,9 +342,11 @@ func (s *socket) call(ctx context.Context, method string, args any) (r reply, se
 
 // Serve keeps the socket up until ctx is done, redialling with a backoff that
 // doubles after a connection that did not last and starts over after one that did.
-// While it is down, calls go by HTTP.
+// While it is down, calls go by HTTP and the wait for the next dial is spent in
+// long polls of GET /runner/wait, which raise the wake the socket would have.
 func (c *Client) Serve(ctx context.Context) {
 	backoff := c.opt.MinBackoff
+	var poll pollState
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := c.serveOnce(ctx)
@@ -353,13 +357,76 @@ func (c *Client) Serve(ctx context.Context) {
 			backoff = c.opt.MinBackoff
 		}
 		c.log.Warn("the socket to the Worker is down", "err", err, "retry_in", backoff)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
+		c.waitDown(ctx, backoff, &poll)
 		backoff = min(backoff*2, c.opt.MaxBackoff)
 	}
+}
+
+// pollState spaces long polls: failing is how many times in a row a poll has failed, and
+// next is the earliest the next may start.
+type pollState struct {
+	failing int
+	next    time.Time
+}
+
+// waitDown spends d (at least one poll's time, when one is due) before the next dial. A poll that
+// fails (an older Worker answers 404) backs off up to MaxBackoff, and one that answers at once
+// is not repeated sooner than MinBackoff, so a broken endpoint is not hammered.
+func (c *Client) waitDown(ctx context.Context, d time.Duration, p *pollState) {
+	until := time.Now().Add(d)
+	for ctx.Err() == nil {
+		if !time.Now().Before(p.next) {
+			start := time.Now()
+			wake, err := c.longPoll(ctx)
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil:
+				p.failing++
+				p.next = time.Now().Add(min(c.opt.MinBackoff<<min(p.failing-1, 16), c.opt.MaxBackoff))
+				c.log.Warn("long poll for a wake failed", "err", err, "retry_in", time.Until(p.next))
+			default:
+				p.failing = 0
+				p.next = start.Add(c.opt.MinBackoff)
+				if wake {
+					c.notify()
+				}
+			}
+		}
+		if !time.Now().Before(until) {
+			return
+		}
+		wait := time.Until(until)
+		if time.Until(p.next) < wait {
+			wait = time.Until(p.next)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// longPoll asks the Worker to hold the request until there may be work (at most 25 s).
+func (c *Client) longPoll(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.opt.PollTimeout)
+	defer cancel()
+	data, status, err := c.do(ctx, http.MethodGet, "/runner/wait", "", nil, 1<<10)
+	if err != nil {
+		return false, err
+	}
+	if status != http.StatusOK {
+		return false, statusError(status, data)
+	}
+	var m struct {
+		Wake bool `json:"wake"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return false, fmt.Errorf("the Worker's answer is not JSON: %w", err)
+	}
+	return m.Wake, nil
 }
 
 func (c *Client) serveOnce(ctx context.Context) error {

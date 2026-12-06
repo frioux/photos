@@ -52,6 +52,18 @@ func (d *detector) Unload() {
 	}
 }
 
+// checkClaimFlags refuses what the Worker's Claim refuses (1 to 100 items, a lease of 60 to 3600 s),
+// which the runner would otherwise retry forever.
+func checkClaimFlags(batch, lease int) error {
+	if batch < 1 || batch > 100 {
+		return fmt.Errorf("-batch %d: the Worker claims 1 to 100 items at once", batch)
+	}
+	if lease < 60 || lease > 3600 {
+		return fmt.Errorf("-lease %d: the Worker leases for 60 to 3600 seconds", lease)
+	}
+	return nil
+}
+
 func cmdRun(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("run", &c)
@@ -71,6 +83,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	grace := fs.Duration("grace", time.Minute, "after SIGINT or SIGTERM, how long items in flight may finish")
 	verbose := fs.Bool("v", false, "debug logging")
 	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	if err := checkClaimFlags(*batch, *lease); err != nil {
 		return err
 	}
 	loadEnvFile()

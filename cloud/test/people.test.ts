@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PeopleResponse, PersonFacesResponse, PersonSummary, PhotosResponse } from "../src/shared/types";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import worker from "../src/worker/index";
+import { call, libraryRows, ORIGIN, reset, signIn, workerEnv } from "./helpers";
 import { face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
@@ -234,5 +235,35 @@ describe("GET /api/photos with people", () => {
     );
     expect(plan).toContain("faces_person");
     expect(plan).not.toMatch(/SCAN faces\b/);
+  });
+});
+
+describe("errors from the Library", () => {
+  // The Library is replaced by one that throws what its methods throw, so every route is held to the same mapping.
+  const failing = (message: string) => ({
+    ...workerEnv,
+    LIBRARY: { idFromName: () => "x", get: () => ({ listPeople: () => { throw new Error(message); } }) },
+  }) as unknown as typeof workerEnv;
+  const get = async (message: string, cookie: string) => {
+    return worker.fetch(new Request(`${ORIGIN}/api/people`, { headers: { Cookie: cookie } }), failing(message));
+  };
+
+  it("maps invalid, not found and anything else the same way on every route, including those that never had a catch", async () => {
+    const { cookie } = await signIn("Vi", "viewer");
+    const bad = await get("invalid: nope", cookie);
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "invalid: nope" });
+    expect((await get("not found: nothing", cookie)).status).toBe(404);
+    const other = await get("boom", cookie);
+    expect(other.status).toBe(500);
+    expect(await other.json()).toEqual({ error: "internal error" });
+  });
+
+  it("lets a thrown response through unchanged", async () => {
+    const { cookie } = await signIn("Vi", "viewer");
+    const res = await call("GET", "/api/people/99999/faces", undefined, cookie);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "person not found" });
+    expect((await call("GET", "/api/photos?limit=0", undefined, cookie)).status).toBe(400);
   });
 });

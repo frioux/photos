@@ -69,6 +69,7 @@ export const FACE_SCHEMA = `
   CREATE INDEX IF NOT EXISTS faces_cover ON faces (person_id, det_score DESC) WHERE gone = 0;
   CREATE INDEX IF NOT EXISTS faces_photo ON faces (photo_id) WHERE gone = 0;
   -- The runner's embedding sync reads in (rev, id) order.
+  CREATE INDEX IF NOT EXISTS faces_unassigned ON faces (gone, person_id, assigned_by) WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL;
   CREATE INDEX IF NOT EXISTS faces_rev ON faces (rev, id);
   CREATE INDEX IF NOT EXISTS faces_gone ON faces (gone_at) WHERE gone = 1;
   CREATE INDEX IF NOT EXISTS face_rejections_person ON face_rejections (person_id);
@@ -107,6 +108,7 @@ export const FACE_SCHEMA = `
     undone_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS auto_merges_into ON auto_merges (into_id);
+  CREATE INDEX IF NOT EXISTS auto_merges_at ON auto_merges (at);
   -- What changed about a person (made, named or un-named, hidden or shown, deleted), written by triggers so that no way of
   -- changing a person can miss it. The runner's PullPeople reads the latest row of each person after its watermark (seq).
   -- A person who no longer exists is a "gone" marker; markers and superseded rows go after GONE_KEEP.

@@ -111,7 +111,7 @@ select.input { appearance: auto; }
 .path { overflow-wrap: anywhere; font-size: 14px; }
 
 .lightbox { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: #000; color: #fff; }
-.lightbox .stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; touch-action: pan-y; }
+.lightbox .stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; touch-action: manipulation; }
 .lightbox .pic { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .lightbox .picbox { position: relative; flex: none; }
 .lightbox .picbox img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none; }

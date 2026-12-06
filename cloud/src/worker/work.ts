@@ -329,12 +329,29 @@ export class Work {
     return { state: "pending", retry_at: at };
   }
 
-  // Photos whose faces were found by another model go back in the queue. Returns how many.
-  requeueFaces(model: string): number {
-    return this.db.rows(
+  // Photos whose faces were found by another model go back in the queue, `unit` at a time so no call writes the whole
+  // table. The model is kept in state and `requeueStep` (the alarm) does the rest. Returns how many this batch did.
+  requeueFaces(model: string, unit: number): number {
+    this.db.setState("requeue_faces", JSON.stringify({ model, at: 0 }));
+    return this.requeueBatch(unit);
+  }
+
+  // The next batch of a requeue under way; true if it requeued any.
+  requeueStep(unit: number): boolean {
+    return this.requeueBatch(unit) > 0;
+  }
+
+  private requeueBatch(unit: number): number {
+    const state = JSON.parse(this.db.getState("requeue_faces") ?? "null") as { model: string; at: number } | null;
+    if (!state) return 0;
+    const ids = this.db.rows(
       `UPDATE photos SET face_state = 'pending', face_tries = 0, face_after = 0, face_error = NULL
-       WHERE face_state = 'done' AND face_model IS NOT ? AND kind = 'photo' AND deleted_at IS NULL RETURNING id`, model,
-    ).length;
+       WHERE id IN (SELECT id FROM photos WHERE id > ? AND face_state = 'done' AND face_model IS NOT ? AND kind = 'photo' AND deleted_at IS NULL ORDER BY id LIMIT ?)
+       RETURNING id`, state.at, state.model, unit,
+    ).map((r) => r.id as number);
+    if (ids.length < unit) this.db.setState("requeue_faces", null);
+    else this.db.setState("requeue_faces", JSON.stringify({ model: state.model, at: Math.max(...ids) }));
+    return ids.length;
   }
 
   // ---- reading ----

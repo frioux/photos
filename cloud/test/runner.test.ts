@@ -558,3 +558,86 @@ describe("the socket", () => {
     expect(wakes()).toBe(before + 3);
   });
 });
+
+const inLibrary = <R>(f: (l: Library) => R | Promise<R>) => runInDurableObject(libraryStub(), (l: Library) => f(l));
+// The knobs tests turn are put back, and a wake left pending or a socket left open by an earlier test is forgotten.
+beforeEach(() =>
+  inLibrary((l) => {
+    Object.assign(l, { waitMs: 25_000, requeueUnit: 5000, runnerWork: false });
+    for (const ws of (l as unknown as { ctx: DurableObjectState }).ctx.getWebSockets("runner")) ws.close(1000, "test");
+  }));
+
+describe("RequeueFaces in batches", () => {
+
+  it("requeues one batch in the call and the rest from the alarm, drawing the alarm on until it is done", async () => {
+    const ids: number[] = [];
+    for (const n of ["a", "b", "c", "d", "e", "f", "g"]) ids.push(await seed(n));
+    await libraryRows("UPDATE photos SET face_state = 'done', face_model = 'old'");
+    await seed("video", { kind: "video" });
+    await inLibrary((l) => (l.requeueUnit = 3));
+
+    expect(await ok("RequeueFaces", { model: "new" })).toEqual({ requeued: 3 });
+    const drained = async () => {
+      for (let i = 0; i < 200 && (await libraryRows("SELECT 1 FROM sync_state WHERE key = 'requeue_faces'")).length; i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    const pending = () => libraryRows<{ n: number }>("SELECT COUNT(*) AS n FROM photos WHERE face_state = 'pending' AND kind = 'photo'").then((r) => r[0].n);
+    // The rest is the alarm's, which runs with no Dropbox link at all.
+    await drained();
+    expect(await pending()).toBe(7);
+    expect(await libraryRows("SELECT id FROM photos WHERE face_state = 'done'")).toEqual([]); // nothing left to do or done twice
+    expect((await photoRow(ids[0])).face_model).toBe("old");
+  });
+
+  it("leaves photos already on the model alone, and a photo done with it meanwhile is not requeued", async () => {
+    const a = await seed("a");
+    const b = await seed("b");
+    await libraryRows("UPDATE photos SET face_state = 'done', face_model = 'old'");
+    await libraryRows("UPDATE photos SET face_model = 'new' WHERE id = ?", b);
+    await inLibrary((l) => (l.requeueUnit = 1));
+    expect(await ok("RequeueFaces", { model: "new" })).toEqual({ requeued: 1 });
+    for (let i = 0; i < 200 && (await photoRow(a)).face_state !== "pending"; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((await photoRow(a)).face_state).toBe("pending");
+    expect((await photoRow(b)).face_state).toBe("done");
+  });
+});
+
+describe("GET /runner/wait", () => {
+  const wait = async () => (await J(await runnerFetch("/runner/wait"))) as { wake: boolean };
+  const idle = () => ok("Claim", { kinds: ["faces"] }); // what the runner does after it hears a wake
+
+  it("needs the token", async () => {
+    expect((await worker.fetch(new Request(`${ORIGIN}/runner/wait`), workerEnv)).status).toBe(401);
+    expect((await worker.fetch(new Request(`${ORIGIN}/runner/wait`, { headers: { Authorization: "Bearer nope" } }), workerEnv)).status).toBe(401);
+  });
+
+  it("answers at once for a wake raised while nobody listened, until the runner claims", async () => {
+    await seed("a");
+    await libraryRows("UPDATE photos SET face_state = 'done', face_model = 'old'");
+    await idle();
+    expect(await ok("RequeueFaces", { model: "new" })).toEqual({ requeued: 1 });
+    expect(await wait()).toEqual({ wake: true });
+    expect(await wait()).toEqual({ wake: true }); // still pending: the runner has not claimed
+    await idle();
+    await inLibrary((l) => (l.waitMs = 60));
+    expect(await wait()).toEqual({ wake: false }); // an idle runner does not spin
+  });
+
+  it("holds the request until work appears, and answers false at the deadline, leaving nothing behind", async () => {
+    await seed("a");
+    await libraryRows("UPDATE photos SET face_state = 'done', face_model = 'old'");
+    await idle();
+    const held = runnerFetch("/runner/wait").then(J);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await inLibrary((l) => (l as any).waiters.size)).toBe(1);
+    await ok("RequeueFaces", { model: "new" });
+    expect(await held).toEqual({ wake: true });
+    expect(await inLibrary((l) => (l as any).waiters.size)).toBe(0);
+    await idle();
+
+    await inLibrary((l) => (l.waitMs = 60));
+    const t0 = Date.now();
+    expect(await wait()).toEqual({ wake: false });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(55);
+    expect(await inLibrary((l) => (l as any).waiters.size)).toBe(0);
+  });
+});
