@@ -130,8 +130,11 @@ select.input { appearance: auto; }
 .lightbox .close { top: calc(8px + var(--sat)); right: calc(8px + var(--sar)); }
 .lightbox .info {
   flex: none; display: flex; flex-direction: column; gap: 4px; padding: 10px calc(16px + var(--sar)) calc(10px + var(--sab)) calc(16px + var(--sal));
-  background: #111; font-size: 14px; max-height: 35vh; overflow-y: auto;
+  background: #111; font-size: 14px; height: 30vh; overflow-y: auto;
 }
+/* The section keeps one height whatever it holds, so the picture does not move when the details arrive. Choosing who a
+   face is needs more room, and is asked for. */
+.lightbox .info.picking { height: 60vh; }
 .lightbox .links { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
 .lightbox a { color: #6db3ff; }
 .tag { margin-left: 8px; padding: 1px 8px; border-radius: 8px; font-size: 12px; background: #2a2d34; color: #ccc; }

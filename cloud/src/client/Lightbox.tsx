@@ -264,7 +264,7 @@ export function Lightbox(props: {
           &times;
         </button>
       </div>
-      <div class="info">
+      <div class={`info${pickedFace !== null ? " picking" : ""}`}>
         {error && <p class="error">{error}</p>}
         {!detail && !error && <p class="muted">Loading...</p>}
         {detail && (
