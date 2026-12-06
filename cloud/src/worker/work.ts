@@ -1,5 +1,5 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
-import { rank, SOURCE_RANK, wallClock } from "./capture";
+import { deriveDate, wallClock } from "./capture";
 import { FaceStore, parseNewFaces, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
 
@@ -42,11 +42,11 @@ export const WORK_INDEXES = Object.entries(KINDS)
 
 const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
 
-const exifTime = (v: unknown): string => {
-  const s = str(v, "taken_at", 40);
-  if (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?$/.test(s)) throw invalid("taken_at: expected the camera's local time, like 2019-07-04T12:34:56");
+const exifTime = (v: unknown, name: string): string => {
+  const s = str(v, name, 40);
+  if (!/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?$/.test(s)) throw invalid(`${name}: expected a time like 2019-07-04T12:34:56`);
   const stamp = wallClock(s);
-  if (!stamp) throw invalid("taken_at: not a plausible capture time");
+  if (!stamp) throw invalid(`${name}: not a plausible capture time`);
   return stamp;
 };
 
@@ -243,7 +243,7 @@ export class Work {
     const attempt = int(a.attempt, "attempt");
     const version = str(a.version, "version", 64);
     const r = this.db.rows(
-      `SELECT id, dropbox_id, content_hash, rev, taken_at, taken_source, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${queued(k)}`, id,
+      `SELECT id, dropbox_id, content_hash, rev, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${queued(k)}`, id,
     )[0];
     if (!r) throw new RpcError("conflict", `photo ${id} is not waiting for ${kind} any more`);
     if (thumbVersion(r.content_hash, r.rev) !== version) throw new RpcError("conflict", `photo ${id} has new content since it was claimed`);
@@ -266,7 +266,11 @@ export class Work {
       const o = await this.bucket.head(`thumbs/${r.dropbox_id}/${size}.jpg`);
       if (o?.customMetadata?.version !== version) throw invalid(`the ${size} thumbnail is not uploaded for this version: PUT /runner/thumb/${r.dropbox_id}/${size}?version=${version}`);
     }
-    const takenAt = a.taken_at == null ? null : exifTime(a.taken_at);
+    // The dates the runner read from the whole file; they fill what the Worker's read of the first bytes left empty.
+    const time = (name: string) => (a[name] == null ? null : exifTime(a[name], name));
+    const dates = [time("exif_original"), time("exif_digitized"), time("exif_modified"), time("gps_time")];
+    const zone = a.exif_offset == null ? null : str(a.exif_offset, "exif_offset", 6);
+    if (zone !== null && !/^[+-]\d\d:\d\d$/.test(zone)) throw invalid("exif_offset: expected an offset like +02:00");
     let place: [number, number] | null = null;
     if (a.lat != null || a.lon != null) {
       const lat = num(a.lat, "lat", -90, 90);
@@ -276,16 +280,19 @@ export class Work {
     let size: [number, number] | null = null;
     if (a.width != null || a.height != null) size = [int(a.width, "width", 1, 200_000), int(a.height, "height", 1, 200_000)];
     const cur = this.current("render", a); // nothing changed while the thumbnails were being looked at
-    const useTime = takenAt !== null && rank(cur.taken_source) < SOURCE_RANK.exif;
     const noPlace = cur.lat === null && cur.lon === null;
     this.db.rows(
       `UPDATE photos SET thumb_state = 'done', error = NULL, render_state = 'done', render_error = NULL, render_after = 0,
-         taken_at = ?, taken_source = ?, lat = ?, lon = ?, width = ?, height = ? WHERE id = ?`,
-      useTime ? takenAt : (cur.taken_at as string | null), useTime ? "exif" : (cur.taken_source as string | null),
+         date_exif_original = COALESCE(date_exif_original, ?), date_exif_digitized = COALESCE(date_exif_digitized, ?),
+         date_exif_modified = COALESCE(date_exif_modified, ?), date_gps = COALESCE(date_gps, ?), exif_offset = COALESCE(exif_offset, ?),
+         lat = ?, lon = ?, width = ?, height = ? WHERE id = ?`,
+      ...dates, zone,
       noPlace && place ? place[0] : (cur.lat as number | null), noPlace && place ? place[1] : (cur.lon as number | null),
       cur.width === null && size ? size[0] : (cur.width as number | null), cur.height === null && size ? size[1] : (cur.height as number | null),
       cur.id as number,
     );
+    // Taken at is the first source in the owner's order that the photo has, even before the metadata stage has run.
+    if (dates.some((d) => d !== null)) this.db.rows(`UPDATE photos SET ${deriveDate(this.db.dateOrder())} WHERE id = ?`, cur.id as number);
     return {};
   }
 

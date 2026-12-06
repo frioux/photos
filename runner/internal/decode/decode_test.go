@@ -60,7 +60,7 @@ func TestJPEGWithoutExif(t *testing.T) {
 	var buf bytes.Buffer
 	jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 8, 6)), nil)
 	got, err := Decode(buf.Bytes())
-	if err != nil || got.Meta.Orientation != 0 || got.Meta.TakenLocal != "" || got.Meta.GPS != nil || got.Meta.Width != 8 {
+	if err != nil || got.Meta.Orientation != 0 || got.Meta.ExifOriginal != "" || got.Meta.GPSTime != "" || got.Meta.GPS != nil || got.Meta.Width != 8 {
 		t.Fatalf("%v %+v", err, got)
 	}
 }
@@ -91,8 +91,17 @@ func TestRealIPhoneHEIC(t *testing.T) {
 	if m.Orientation != 8 && m.Orientation != 6 || m.Rotated {
 		t.Fatalf("orientation %+v", m)
 	}
-	if m.TakenLocal != "2023-09-28T09:44:03" || m.UTCOffset != "+02:00" {
+	// exiftool reads the same three dates and offset; the file has a GPSDateStamp but no GPSTimeStamp.
+	if m.ExifOriginal != "2023-09-28T09:44:03" || m.ExifDigitized != "2023-09-28T09:44:03" || m.ExifModified != "2023-09-28T09:44:03" || m.UTCOffset != "+02:00" || m.GPSTime != "" {
 		t.Fatalf("time %+v", m)
+	}
+	// The item tables find the same TIFF block as the byte scan.
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := heicExif(data); len(b) < 8 || string(b[:2]) != "MM" {
+		t.Fatalf("heicExif found %d bytes", len(b))
 	}
 	if m.GPS == nil || m.GPS.Lat < 41.8 || m.GPS.Lat > 41.9 || m.GPS.Lon < 3.1 || m.GPS.Lon > 3.2 {
 		t.Fatalf("gps %+v", m.GPS)
@@ -112,32 +121,42 @@ func jpegWithExif(t *testing.T, w, h, orientation int) []byte {
 		binary.Write(&b, le, cnt)
 		binary.Write(&b, le, val)
 	}
-	// IFD0 at 8: 3 entries -> 2+36+4 = 42, ends at 50.
-	binary.Write(&b, le, uint16(3))
+	// IFD0 at 8: 4 entries -> 2+48+4 = 54, ends at 62: DateTime (20 bytes) follows.
+	binary.Write(&b, le, uint16(4))
 	ent(0x0112, 3, 1, uint32(orientation))
-	ent(0x8769, 4, 1, 50)
-	ent(0x8825, 4, 1, 50+2+2*12+4+20+7)
+	ent(0x0132, 2, 20, 62)
+	ent(0x8769, 4, 1, 82)
+	ent(0x8825, 4, 1, 82+2+4*12+4+20+20+7+7)
 	binary.Write(&b, le, uint32(0))
-	// Exif IFD at 50: DateTimeOriginal (20 bytes) and OffsetTimeOriginal (7).
-	dataAt := uint32(50 + 2 + 2*12 + 4)
-	binary.Write(&b, le, uint16(2))
+	b.WriteString("2021:07:06 08:00:00\x00")
+	// Exif IFD at 82: DateTimeOriginal, DateTimeDigitized (20 bytes each),
+	// OffsetTimeOriginal (7) and OffsetTime, which loses to it.
+	dataAt := uint32(82 + 2 + 4*12 + 4)
+	binary.Write(&b, le, uint16(4))
 	ent(0x9003, 2, 20, dataAt)
-	ent(0x9011, 2, 7, dataAt+20)
+	ent(0x9004, 2, 20, dataAt+20)
+	ent(0x9010, 2, 7, dataAt+47)
+	ent(0x9011, 2, 7, dataAt+40)
 	binary.Write(&b, le, uint32(0))
 	b.WriteString("2021:07:04 13:05:09\x00")
+	b.WriteString("2021:07:05 10:00:00\x00")
 	b.WriteString("-07:00\x00")
-	// GPS IFD: N 10.5 (10 30 0), W 20.25 (20 15 0).
+	b.WriteString("+01:00\x00")
+	// GPS IFD: N 10.5 (10 30 0), W 20.25 (20 15 0), 2021:07:04 20:05:09.7 UTC.
 	gpsAt := b.Len()
-	binary.Write(&b, le, uint16(4))
-	base := uint32(gpsAt + 2 + 4*12 + 4)
+	binary.Write(&b, le, uint16(6))
+	base := uint32(gpsAt + 2 + 6*12 + 4)
 	ent(0x0001, 2, 2, uint32('N'))
 	ent(0x0002, 5, 3, base)
 	ent(0x0003, 2, 2, uint32('W'))
 	ent(0x0004, 5, 3, base+24)
+	ent(0x0007, 5, 3, base+48)
+	ent(0x001D, 2, 11, base+72)
 	binary.Write(&b, le, uint32(0))
-	for _, v := range []uint32{10, 1, 30, 1, 0, 1, 20, 1, 15, 1, 0, 1} {
+	for _, v := range []uint32{10, 1, 30, 1, 0, 1, 20, 1, 15, 1, 0, 1, 20, 1, 5, 1, 97, 10} {
 		binary.Write(&b, le, v)
 	}
+	b.WriteString("2021:07:04\x00")
 	seg := append([]byte("Exif\x00\x00"), b.Bytes()...)
 	var plain bytes.Buffer
 	if err := jpeg.Encode(&plain, image.NewRGBA(image.Rect(0, 0, w, h)), nil); err != nil {
@@ -159,8 +178,11 @@ func TestJPEGExif(t *testing.T) {
 	if m.Width != 20 || m.Height != 40 || !m.Rotated || m.Orientation != 6 {
 		t.Fatalf("%+v", m)
 	}
-	if m.TakenLocal != "2021-07-04T13:05:09" || m.UTCOffset != "-07:00" {
+	if m.ExifOriginal != "2021-07-04T13:05:09" || m.ExifDigitized != "2021-07-05T10:00:00" || m.ExifModified != "2021-07-06T08:00:00" || m.UTCOffset != "-07:00" {
 		t.Fatalf("%+v", m)
+	}
+	if m.GPSTime != "2021-07-04T20:05:09Z" {
+		t.Fatalf("gps time %q", m.GPSTime)
 	}
 	if m.GPS == nil || m.GPS.Lat != 10.5 || m.GPS.Lon != -20.25 {
 		t.Fatalf("%+v", m.GPS)
@@ -179,5 +201,54 @@ func TestRefusesHugePicturesBeforeDecoding(t *testing.T) {
 	binary.BigEndian.PutUint16(data[i+7:], 12000)
 	if _, err := Decode(data); err == nil || !strings.Contains(err.Error(), "pixels") {
 		t.Fatalf("a 144 MP jpeg: %v", err)
+	}
+}
+
+// A HEIC whose Exif item has a zero tiff-header offset has no "Exif\0\0" prefix for a scan to find.
+func TestHEICExifItemWithoutPrefix(t *testing.T) {
+	tiff := []byte("MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00")
+	be32 := func(v int) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
+	mk := func(typ string, body ...[]byte) []byte {
+		b := bytes.Join(body, nil)
+		return append(append(be32(8+len(b)), typ...), b...)
+	}
+	infe := mk("infe", []byte{2, 0, 0, 0, 0, 7, 0, 0}, []byte("Exif"), []byte{0})
+	iinf := mk("iinf", []byte{0, 0, 0, 0, 0, 1}, infe)
+	build := func(offset int) []byte {
+		// iloc v1: offset_size 4, length_size 4, base_offset_size 0, 1 item (id 7, method 0, 1 extent).
+		iloc := mk("iloc", []byte{1, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 7, 0, 0, 0, 0, 0, 1}, be32(offset), be32(4+len(tiff)))
+		ftyp := mk("ftyp", []byte("heic\x00\x00\x00\x00heic"))
+		meta := mk("meta", []byte{0, 0, 0, 0}, iinf, iloc)
+		payload := append(be32(0), tiff...)
+		return append(append(ftyp, meta...), payload...)
+	}
+	probe := build(0)
+	data := build(len(probe) - 4 - len(tiff))
+	if got := heicExif(data); !bytes.Equal(got, tiff) {
+		t.Fatalf("got %q", got)
+	}
+	if got := tiffBlock(data); !bytes.Equal(got, tiff) {
+		t.Fatalf("tiffBlock %q", got)
+	}
+	// Truncated at every length, and with every byte flipped: no panic.
+	for n := range data {
+		heicExif(data[:n])
+		tiffBlock(data[:n])
+	}
+	for i := range data {
+		d := append([]byte(nil), data...)
+		d[i] ^= 0xFF
+		heicExif(d)
+		tiffBlock(d)
+	}
+}
+
+func TestHEICExifOfTheFixtureSurvivesTruncation(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "iphone12pro_greyhounds.heic"))
+	if err != nil {
+		t.Skip("fixture missing")
+	}
+	for n := 0; n < 8192; n += 7 {
+		heicExif(data[:n])
 	}
 }

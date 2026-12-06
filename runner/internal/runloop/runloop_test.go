@@ -82,7 +82,7 @@ func TestRenderUploadsAndFailures(t *testing.T) {
 		t.Fatalf("%v %v", p.state, p.thumb)
 	}
 	fin := p.meta
-	if fin["taken_at"] != "2023-09-28T09:44:03" || fin["width"] != 3024.0 || fin["height"] != 4032.0 || fin["lat"] == nil || fin["lon"] == nil {
+	if fin["exif_original"] != "2023-09-28T09:44:03" || fin["exif_digitized"] != "2023-09-28T09:44:03" || fin["exif_modified"] != "2023-09-28T09:44:03" || fin["exif_offset"] != "+02:00" || fin["taken_at"] != nil || fin["width"] != 3024.0 || fin["height"] != 4032.0 || fin["lat"] == nil || fin["lon"] == nil {
 		t.Errorf("finish args %v", fin)
 	}
 	for _, size := range []string{"lg", "sm"} {
@@ -539,20 +539,20 @@ func TestLongPollBacksOffWhenTheWorkerRefusesIt(t *testing.T) {
 	}
 }
 
-func TestARefusedCaptureTimeKeepsTheSizeAndPlace(t *testing.T) {
+func TestRefusedMetadataStillFinishesTheRender(t *testing.T) {
 	heic, err := os.ReadFile("../../testdata/iphone12pro_greyhounds.heic")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fw := newFake(t)
-	fw.refuseTakenAt = true
+	fw.refuseMeta = true
 	fw.addRenderPhoto(1, heic)
 	g := newRig(t, fw, nil, Config{Kinds: []string{"render"}, StopAfter: 1})
 	if err := g.run(); err != nil {
 		t.Fatal(err)
 	}
 	p := fw.photo(1)
-	if p.state["render"] != "done" || p.meta["taken_at"] != nil || p.meta["width"] != 3024.0 || p.meta["lat"] == nil {
+	if p.state["render"] != "done" || p.meta["exif_original"] != nil || p.meta["exif_offset"] != nil || p.meta["width"] != nil || p.meta["lat"] != nil || len(fw.callsOf("Finish")) != 2 {
 		t.Fatalf("%v %v", p.state, p.meta)
 	}
 }

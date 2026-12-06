@@ -201,39 +201,62 @@ export async function alarmAt(): Promise<number | null> {
   return runInDurableObject(libraryStub(), (_l: Library, state) => state.storage.getAlarm());
 }
 
-// ---- JPEG bytes with EXIF ----
-// A JPEG head (SOI, one APP1 "Exif" segment, SOS) whose IFD0 has `time0` as DateTime and, when `exif` is given, a
-// pointer to an ExifIFD with DateTimeOriginal (0x9003) and DateTimeDigitized (0x9004). Times are "YYYY:MM:DD HH:MM:SS".
-export function jpegWithExif(opts: { little?: boolean; time0?: string; original?: string; digitized?: string } = {}): Uint8Array {
+// ---- bytes with EXIF ----
+export interface ExifOpts {
+  little?: boolean;
+  // IFD0's DateTime, the Exif IFD's DateTimeOriginal and DateTimeDigitized: "YYYY:MM:DD HH:MM:SS".
+  time0?: string;
+  original?: string;
+  digitized?: string;
+  // OffsetTimeOriginal, OffsetTimeDigitized and OffsetTime: "+02:00".
+  zoneOriginal?: string;
+  zoneDigitized?: string;
+  zone?: string;
+  // GPSDateStamp "YYYY:MM:DD" and GPSTimeStamp [h, m, s].
+  gpsDate?: string;
+  gpsTime?: [number, number, number];
+}
+
+// A TIFF structure (what EXIF is) with the tags in `opts`: IFD0, then a pointer to an Exif IFD and one to a GPS IFD when they have anything.
+export function tiffWithExif(opts: ExifOpts = {}): Uint8Array {
   const little = opts.little ?? true;
-  const out: number[] = [];
   const u16 = (n: number) => (little ? [n & 255, n >> 8] : [n >> 8, n & 255]);
   const u32 = (n: number) => (little ? [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24] : [n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]);
   const ascii = (s: string) => [...new TextEncoder().encode(s), 0];
-  const entry = (tag: number, type: number, count: number, value: number[]) => [...u16(tag), ...u16(type), ...u32(count), ...value, ...Array(4 - value.length).fill(0)];
-  const exifTags = [[0x9003, opts.original], [0x9004, opts.digitized]].filter((t): t is [number, string] => t[1] !== undefined);
-  const hasExif = exifTags.length > 0;
-  const ifd0Entries = (opts.time0 ? 1 : 0) + (hasExif ? 1 : 0);
-  const ifd0Size = 2 + ifd0Entries * 12 + 4;
-  const exifIfdAt = 8 + ifd0Size;
-  const exifIfdSize = 2 + exifTags.length * 12 + 4;
-  let dataAt = exifIfdAt + (hasExif ? exifIfdSize : 0);
+  type Tag = [tag: number, type: number, count: number, value: number[]];
+  const text = (tag: number, s: string | undefined): Tag[] => (s === undefined ? [] : [[tag, 2, ascii(s).length, ascii(s)]]);
+  const exifTags: Tag[] = [...text(0x9003, opts.original), ...text(0x9004, opts.digitized), ...text(0x9010, opts.zone), ...text(0x9011, opts.zoneOriginal), ...text(0x9012, opts.zoneDigitized)];
+  const gpsTags: Tag[] = [
+    ...(opts.gpsTime ? [[0x0007, 5, 3, opts.gpsTime.flatMap((n) => [...u32(n), ...u32(1)])] as Tag] : []),
+    ...text(0x001d, opts.gpsDate),
+  ].sort((x, y) => x[0] - y[0]);
+  const sizeOf = (n: number) => 2 + n * 12 + 4;
+  const ifd0Count = (opts.time0 ? 1 : 0) + (exifTags.length ? 1 : 0) + (gpsTags.length ? 1 : 0);
+  const exifAt = 8 + sizeOf(ifd0Count);
+  const gpsAt = exifAt + (exifTags.length ? sizeOf(exifTags.length) : 0);
+  const dataAt = gpsAt + (gpsTags.length ? sizeOf(gpsTags.length) : 0);
   const data: number[] = [];
-  const place = (s: string) => {
-    const at = dataAt + data.length;
-    data.push(...ascii(s));
-    return u32(at);
+  const ifd = (tags: Tag[]): number[] => {
+    const out = [...u16(tags.length)];
+    for (const [tag, type, count, value] of tags) {
+      const inline = value.length <= 4 ? [...value, ...Array(4 - value.length).fill(0)] : u32(dataAt + data.length);
+      if (value.length > 4) data.push(...value);
+      out.push(...u16(tag), ...u16(type), ...u32(count), ...inline);
+    }
+    return [...out, 0, 0, 0, 0];
   };
-  const ifd0: number[] = [...u16(ifd0Entries)];
-  if (opts.time0) ifd0.push(...entry(0x0132, 2, 20, place(opts.time0)));
-  if (hasExif) ifd0.push(...entry(0x8769, 4, 1, u32(exifIfdAt)));
-  ifd0.push(0, 0, 0, 0);
-  const exifIfd: number[] = hasExif ? [...u16(exifTags.length)] : [];
-  for (const [tag, s] of exifTags) exifIfd.push(...entry(tag, 2, 20, place(s)));
-  if (hasExif) exifIfd.push(0, 0, 0, 0);
-  const tiff = [...(little ? [0x49, 0x49] : [0x4d, 0x4d]), ...u16(42), ...u32(8), ...ifd0, ...exifIfd, ...data];
-  const body = [...ascii("Exif").slice(0, 4), 0, 0, ...tiff];
+  const ifd0Tags: Tag[] = [
+    ...text(0x0132, opts.time0),
+    ...(exifTags.length ? [[0x8769, 4, 1, u32(exifAt)] as Tag] : []),
+    ...(gpsTags.length ? [[0x8825, 4, 1, u32(gpsAt)] as Tag] : []),
+  ];
+  const ifds = [ifd(ifd0Tags), ...(exifTags.length ? [ifd(exifTags)] : []), ...(gpsTags.length ? [ifd(gpsTags)] : [])];
+  return new Uint8Array([...(little ? [0x49, 0x49] : [0x4d, 0x4d]), ...u16(42), ...u32(8), ...ifds.flat(), ...data]);
+}
+
+// A JPEG head (SOI, one APP1 "Exif" segment, SOS) with those tags.
+export function jpegWithExif(opts: ExifOpts = {}): Uint8Array {
+  const body = [...new TextEncoder().encode("Exif"), 0, 0, ...tiffWithExif(opts)];
   const size = body.length + 2;
-  out.push(0xff, 0xd8, 0xff, 0xe1, size >> 8, size & 255, ...body, 0xff, 0xda, 0, 2);
-  return new Uint8Array(out);
+  return new Uint8Array([0xff, 0xd8, 0xff, 0xe1, size >> 8, size & 255, ...body, 0xff, 0xda, 0, 2]);
 }

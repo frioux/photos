@@ -60,10 +60,12 @@ export async function seed(name: string, o: Seed = {}): Promise<number> {
   return runInDurableObject(libraryStub(), (_l, state) => {
     const path = o.path ?? `/p/${name}.jpg`;
     const taken = o.takenAt === undefined ? "2020-01-02T03:04:05Z" : o.takenAt;
+    const source = o.source === undefined ? (taken ? "media_info" : null) : o.source;
     return state.storage.sql.exec(
-      `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, taken_at, taken_source, kind, thumb_state, meta_state)
-       VALUES (?, ?, ?, 'r', ?, 10, '2020-01-02T03:04:05Z', ?, ?, ?, ?, 'done') RETURNING id`,
-      `id:${name}`, path.toLowerCase(), path, o.hash ?? `h-${name}`, taken, o.source === undefined ? (taken ? "media_info" : null) : o.source, o.kind ?? "photo", o.thumb ?? "done",
+      `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, taken_at, taken_source, kind, thumb_state, meta_state, date_media_info, date_filename)
+       VALUES (?, ?, ?, 'r', ?, 10, '2020-01-02T03:04:05Z', ?, ?, ?, ?, 'done', ?, ?) RETURNING id`,
+      `id:${name}`, path.toLowerCase(), path, o.hash ?? `h-${name}`, taken, source, o.kind ?? "photo", o.thumb ?? "done",
+      source === "media_info" ? taken : null, source === "filename" ? taken : null,
     ).one().id as number;
   });
 }

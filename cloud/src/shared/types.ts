@@ -136,6 +136,8 @@ export interface Status {
   meta: Partial<Record<WorkState, number>>;
   // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
   dates: Record<string, number>;
+  // The owner's order of the date sources (`taken_source` names): the first one a photo has is its date.
+  dateOrder: string[];
   faces: Partial<Record<WorkState, number>>;
   lastSyncAt: number | null;
   lastError: string | null;
@@ -192,6 +194,9 @@ export interface PhotoDetail extends PhotoRow {
   lon: number | null;
   serverModified: string;
   clientModified: string | null;
+  // Every source of a date the photo has, by name (media_info, exif_original, ..., modified): camera wall clocks
+  // (media_info, the EXIF ones, filename) are not zone-shifted; `exifOffset` is the zone the camera said it was in.
+  dates: { sources: Record<string, string | null>; exifOffset: string | null };
   thumbError: string | null;
   metaError: string | null;
   // What the caption stage saw in the photo, and its search tags; null and [] until it has.

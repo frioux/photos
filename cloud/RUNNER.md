@@ -142,16 +142,24 @@ optionally, what you read from the file:
 
 | field | |
 | --- | --- |
-| `taken_at` | The camera's local wall-clock time, `YYYY-MM-DDTHH:MM:SS` (a `Z` or a fraction is tolerated, an offset is refused), as Dropbox's `time_taken` is. Between 1990 and tomorrow. |
+| `exif_original`, `exif_digitized`, `exif_modified` | Optional. DateTimeOriginal, DateTimeDigitized and DateTime (IFD0) of the file's EXIF: the camera's local wall-clock time, `YYYY-MM-DDTHH:MM:SS` (a `Z` or a fraction is tolerated, an offset is refused), as Dropbox's `time_taken` is. Between 1990 and tomorrow. |
+| `exif_offset` | Optional. The zone the camera says it was in, `+HH:MM`: OffsetTimeOriginal, else OffsetTimeDigitized, else OffsetTime. Not a date; kept so true UTC can be worked out later. |
+| `gps_time` | Optional. The GPS fix's time (GPSDateStamp and GPSTimeStamp), true UTC, `YYYY-MM-DDTHH:MM:SSZ`. Between 1990 and tomorrow. |
 | `lat`, `lon` | Degrees; both or neither. 0,0 is taken as no fix. |
 | `width`, `height` | Pixels of the picture **as displayed** (orientation applied). Both or neither. |
 
 The call fails with `invalid` if either thumbnail is not in place for this `version`. On success the photo's thumbnail is
 `done`, so it shows in the grid at once and its faces become claimable.
 
-Precedence of the capture time, highest first: Dropbox `media_info` (`taken_source` `media_info`), your EXIF (`exif`), a
-date in the file name (`filename`), the upload time (`modified`). Your `taken_at` therefore replaces a file-name or upload
-date and never a `media_info` time; and a lower source arriving later (Dropbox's metadata pass) never replaces yours.
+Each date you send is stored beside the other sources of the photo's date (`date_exif_original`, `date_exif_digitized`,
+`date_exif_modified`, `exif_offset`, `date_gps`) and only fills an empty one: what the Worker read from the file's first bytes
+stays. A value that is malformed or implausible fails the call with `invalid`. `taken_at` is no longer an argument (one sent
+is ignored): the photo's date is derived by the Worker from every source it has, in the owner's order (default: Dropbox
+`media_info`, EXIF original, digitized, modified, GPS, a date in the file name, the file's modified time, the upload time),
+so a date you send can win or lose against a Dropbox one as the owner chooses, and sending one re-derives the photo even
+before its metadata stage has run. The Worker itself reads the EXIF in the first 128 KB of every photo (JPEG, TIFF, PNG, HEIC), so these matter for the
+files it could not read that way.
+
 `lat`, `lon`, `width` and `height` only fill what is empty (Dropbox's own values win).
 
 Render the two sizes with orientation applied and the colour profile converted to sRGB: `lg` is 2048 px on the long edge

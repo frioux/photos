@@ -1,11 +1,48 @@
 // Capture times: where a photo's date can come from, and how far each source is trusted.
 export const DAY = 86_400_000;
 
-// Media info from Dropbox outranks the EXIF read from the file (by the Worker or the runner), which outranks a date in
-// the file name, which outranks the file's own modified time on the uploading device, which outranks the upload
-// time. A time from a lower source never replaces one from a higher.
-export const SOURCE_RANK: Record<string, number> = { media_info: 4, exif: 3, filename: 2, client_modified: 1, modified: 0 };
-export const rank = (source: unknown): number => (typeof source === "string" ? SOURCE_RANK[source] ?? -1 : -1);
+// Every source a photo's date can come from, in the default order of trust: media info from Dropbox, the three EXIF
+// times (the camera's wall clock), the GPS fix (true UTC), a date in the file name, the file's modified time on the
+// uploading device, then the upload time. All of them are kept per photo; the owner's order (`sync_state`
+// "date_order") says which one `taken_at` is. A name here is a `taken_source` and a `sort` value.
+export const DATE_SOURCES = ["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified", "modified"] as const;
+
+// The column each source is read from.
+export const DATE_COLUMN: Record<string, string> = {
+  media_info: "date_media_info", exif_original: "date_exif_original", exif_digitized: "date_exif_digitized", exif_modified: "date_exif_modified",
+  gps: "date_gps", filename: "date_filename", client_modified: "client_modified", modified: "server_modified",
+};
+
+// What a source holds for a row, as SQL. The file's modified time counts when it is plausible and not after the upload
+// (a copied file keeps the original's modified time, a clock that was wrong does not); ISO stamps compare as text.
+const VALUE: Record<string, string> = {
+  ...DATE_COLUMN,
+  client_modified: "CASE WHEN client_modified >= '1990' AND client_modified <= server_modified THEN client_modified END",
+};
+
+// The order the owner asked for, made whole: the sources named (known ones, once each), then the rest in the default
+// order, so the last of them, the upload time, always has a value. Anything that is not a list of names is an error.
+export function completeOrder(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > DATE_SOURCES.length) throw new Error("invalid: order must be a list of date sources");
+  const names = value.map(String);
+  if (names.some((n) => !(DATE_SOURCES as readonly string[]).includes(n)) || new Set(names).size !== names.length) throw new Error("invalid: unknown or repeated date source");
+  return [...names, ...DATE_SOURCES.filter((n) => !names.includes(n))];
+}
+
+// What taken_at and taken_source of a row are, as SQL: the first source in `order` that has a value.
+export function derived(order: string[]): { at: string; source: string } {
+  const values = order.map((n) => VALUE[n]);
+  return {
+    at: `COALESCE(${values.join(", ")})`,
+    source: `CASE ${order.map((n, i) => `WHEN ${values[i]} IS NOT NULL THEN '${n}'`).join(" ")} END`,
+  };
+}
+
+// The SET clause that makes taken_at and taken_source of a row from its source columns.
+export function deriveDate(order: string[]): string {
+  const { at, source } = derived(order);
+  return `taken_at = ${at}, taken_source = ${source}`;
+}
 
 // A stamp as "2019-07-04T12:34:56Z", or null when it is not a plausible capture time. Dropbox gives
 // time_taken as an ISO timestamp with a Z; cameras store local time without a zone, so it is the wall-clock

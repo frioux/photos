@@ -108,7 +108,7 @@ CREATE TABLE photos (
   size          INTEGER NOT NULL,
   server_modified TEXT NOT NULL,
   taken_at      TEXT,                   -- ISO 8601 UTC; best available, see below
-  taken_source  TEXT,                   -- 'media_info' | 'exif' | 'filename' | 'client_modified' | 'modified'
+  taken_source  TEXT,                   -- derived from the per-source columns date_media_info, date_exif_original, date_exif_digitized, date_exif_modified, date_gps, date_filename, client_modified, server_modified (and exif_offset), by the owner's order; 'media_info' | 'exif_original' | 'exif_digitized' | 'exif_modified' | 'gps' | 'filename' | 'client_modified' | 'modified'
   lat REAL, lon REAL,
   width INTEGER, height INTEGER,
   kind          TEXT NOT NULL,          -- 'photo' | 'video'
@@ -184,7 +184,7 @@ CREATE TABLE face_rejections (          -- "not this person" decisions
 );
 ```
 
-**Capture time.** `taken_at` is filled from the first source that yields a value: Dropbox `media_info.time_taken`, EXIF read from a downloaded original (fallback path only), a date pattern in the filename, the file's `client_modified` (its modified time on the uploading device, if plausible and not after the upload), then `server_modified`. `taken_source` records which, so the UI can flag low-confidence dates.
+**Capture time.** Every source is stored per photo, so which date is searched and sorted on can change later without indexing again: Dropbox `media_info.time_taken`, the three EXIF times (original, digitized, modified; read from the first bytes of the file, including a HEIC's Exif item), the GPS fix's UTC time, a date pattern in the filename, the file's `client_modified` (its modified time on the uploading device, if plausible and not after the upload), and `server_modified`. `taken_at` is the first of them in an owner-set order (that default order), and `taken_source` records which, so the UI can flag low-confidence dates. Changing the order derives every photo again from the stored columns.
 
 **Thumbnail store.** R2 keys are `thumbs/<dropbox_id>/lg.jpg` (2048 px long edge, used for detection and the lightbox) and `thumbs/<dropbox_id>/sm.jpg` (640 px, used for the grid). Both sizes are requested from Dropbox in the same batch call, two entries per photo, so the Worker never resizes images. Face crops (about 160 px) come back from the container at detection time and are stored as `faces/<face_id>.jpg`.
 

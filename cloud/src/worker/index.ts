@@ -268,6 +268,15 @@ route("PUT", "/api/exclude-prefixes", async (request, env) => {
   return json({ prefixes: await library(env).setExcludePrefixes(prefixes) });
 });
 
+// Body: { order: ["media_info", ...] }. The owner says which date a photo takes first: the first source in the list that it
+// has (sources left out follow in the default order). Every photo is dated again at once, with no call to Dropbox.
+route("PUT", "/api/date-order", async (request, env) => {
+  await requireUser(request, env, "owner");
+  const { order } = await readJson(request);
+  if (!Array.isArray(order)) throw fail(400, "order array required");
+  return json({ order: await library(env).setDateOrder(order) });
+});
+
 // ---- linking Dropbox (owner). Both are browser navigations, so GET; the callback is checked by its state. ----
 function dropboxConfigured(env: Env): void {
   if (!env.DROPBOX_APP_KEY || !env.DROPBOX_APP_SECRET || !env.TOKEN_KEY) throw fail(501, "Dropbox is not configured on this server");

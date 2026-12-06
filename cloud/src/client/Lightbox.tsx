@@ -5,18 +5,33 @@ import { api, errorMessage } from "./api";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
-import { noFilters, timelineUrl } from "./filters";
+import { DATE_LABELS, noFilters, timelineUrl } from "./filters";
 import { go, navigate } from "./router";
 
 const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
 
 const SOURCES: Record<string, { label: string; low: boolean }> = {
   media_info: { label: "from the photo's own data", low: false },
-  exif: { label: "from the photo's own data", low: false },
+  exif_original: { label: "from the photo's own data", low: false },
+  exif_digitized: { label: "from the photo's own data", low: false },
+  exif_modified: { label: "from the photo's own data", low: false },
+  gps: { label: "from the GPS fix", low: false },
   filename: { label: "read from the file name, may be wrong", low: true },
   client_modified: { label: "the file's modified date", low: true },
   modified: { label: "upload date", low: true },
 };
+
+// Every date the photo has, as one short line each. Camera times are shown as written (no zone shift) with the zone the
+// camera said it was in; the GPS time is UTC; the two file dates are only days.
+function dateList(detail: PhotoDetail): [string, string, string][] {
+  const { sources, exifOffset } = detail.dates;
+  return Object.entries(sources).flatMap(([k, iso]) => {
+    if (!iso) return [];
+    const dayOnly = k === "client_modified" || k === "modified";
+    const text = new Date(iso).toLocaleString(undefined, { timeZone: "UTC", dateStyle: "medium", ...(dayOnly ? {} : { timeStyle: "medium" }) });
+    return [[k, DATE_LABELS[k] ?? k, k.startsWith("exif_") && exifOffset ? `${text} ${exifOffset}` : k === "gps" ? `${text} UTC` : text] as [string, string, string]];
+  });
+}
 
 // A capture time is the camera's wall-clock time written as UTC, so it is shown as is, without a zone shift.
 function when(detail: PhotoDetail): string {
@@ -24,8 +39,6 @@ function when(detail: PhotoDetail): string {
   const dateOnly = detail.takenSource === "modified" || detail.takenSource === "client_modified" || detail.takenSource === null;
   return at.toLocaleString(undefined, { timeZone: "UTC", dateStyle: "full", ...(dateOnly ? {} : { timeStyle: "medium" }) });
 }
-
-const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { timeZone: "UTC", dateStyle: "medium" });
 
 const ZOOM_MS = 220;
 
@@ -273,9 +286,13 @@ export function Lightbox(props: {
               <b>{when(detail)}</b>
               {source && <span class={`tag${source.low ? " warn" : ""}`}>{source.label}</span>}
             </div>
-            <div class="muted">
-              {detail.clientModified && `File modified ${day(detail.clientModified)}, `}Added to Dropbox {day(detail.serverModified)}
-            </div>
+            <ul class="dates muted">
+              {dateList(detail).map(([k, label, text]) => (
+                <li key={k} class={k === detail.takenSource ? "used" : ""}>
+                  <span>{label}</span> {text}
+                </li>
+              ))}
+            </ul>
             <div class="path">{detail.path}</div>
             {detail.caption && <p class="caption">{detail.caption}</p>}
             {detail.tags.length > 0 && (

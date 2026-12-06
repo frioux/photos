@@ -2,6 +2,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Library } from "../src/worker/library";
 import type { Entry } from "../src/worker/dropbox";
+import { heicHead } from "./heic-fixture";
 import type { FoldersResponse, PhotoDetail, PhotosResponse, Status } from "../src/shared/types";
 import {
   alarmAt, allThumbs, call, deleted, fakeDropbox, file, fileInfo, fire, jpegWithExif, libraryRows, libraryStub, link, mediaInfo, notFound, page, pendingInfo,
@@ -406,19 +407,22 @@ describe("the source chain: media info, EXIF, file name, the file's modified tim
     expect(await row("a")).toMatchObject({ client_modified: "2016-05-06T07:08:09Z", taken_source: "client_modified" });
   });
 
-  it("never replaces a better source on a re-run", async () => {
-    const fake = await crawl([withClient("a", "/a.jpg", "2016-05-06T07:08:09Z")], (f) => {
+  it("keeps every source apart, and a re-run keeps the EXIF dates found before and takes what Dropbox says now", async () => {
+    const fake = await crawl([withClient("a", "/IMG_20190704_123456.jpg", "2016-05-06T07:08:09Z")], (f) => {
       f.on.metadata = () => fileInfo(mediaInfo({ time: "2015-05-12T15:50:38Z" }));
     });
-    expect(await row("a")).toMatchObject({ taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info" });
-    // Metadata is asked for again, and Dropbox now has nothing: the media_info date stays.
+    expect(await row("a")).toMatchObject({
+      date_media_info: "2015-05-12T15:50:38Z", date_filename: "2019-07-04T12:34:56Z", client_modified: "2016-05-06T07:08:09Z",
+      taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info",
+    });
+    // The runner (or an earlier read) found an EXIF date; Dropbox now has no media info. The EXIF date outranks the rest.
+    await libraryRows("UPDATE photos SET meta_state = 'pending', meta_after = 0, date_exif_original = '2014-01-01T00:00:00Z', exif_offset = '+01:00'");
     fake.on.metadata = () => fileInfo();
-    await libraryRows("UPDATE photos SET meta_state = 'pending', meta_after = 0");
     await rerun();
-    expect(await row("a")).toMatchObject({ meta_state: "done", taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info" });
-    await libraryRows("UPDATE photos SET meta_state = 'pending', meta_after = 0, taken_source = 'exif', taken_at = '2014-01-01T00:00:00Z'");
-    await rerun();
-    expect(await row("a")).toMatchObject({ taken_source: "exif", taken_at: "2014-01-01T00:00:00Z" }); // not downgraded to client_modified
+    expect(await row("a")).toMatchObject({
+      meta_state: "done", date_media_info: null, date_exif_original: "2014-01-01T00:00:00Z", exif_offset: "+01:00",
+      taken_at: "2014-01-01T00:00:00Z", taken_source: "exif_original",
+    });
   });
 
   it("counts the live photos by where their date came from", async () => {
@@ -444,17 +448,17 @@ describe("EXIF read by the Worker", () => {
     };
   };
 
-  it("reads the first 128 KB of a JPEG with no media time, and uses the EXIF time", async () => {
+  it("reads the first 128 KB of every photo, and keeps its EXIF dates beside the others", async () => {
     await crawl([file("a", "/a.JPG"), file("b", "/b.jpeg"), file("c", "/c.jpg"), file("d", "/d.png"), file("e", "/e.jpg")], (f) => {
       f.on.metadata = (id) => (id === "id:c" ? fileInfo(mediaInfo({ time: "2015-05-12T15:50:38Z" })) : fileInfo());
       serve(f, (id) => (id === "id:e" ? jpegWithExif({}) : jpegWithExif({ original: "2019:07:04 12:34:56", little: id === "id:a" })));
     });
-    expect(heads.map((h) => h.id).sort()).toEqual(["id:a", "id:b", "id:e"]); // not the one with media info, not a PNG
+    expect(heads.map((h) => h.id).sort()).toEqual(["id:a", "id:b", "id:c", "id:d", "id:e"]); // the one with media info too
     expect(heads[0].range).toBe("bytes=0-131071");
-    expect(await row("a")).toMatchObject({ taken_at: "2019-07-04T12:34:56Z", taken_source: "exif" });
-    expect(await row("b")).toMatchObject({ taken_at: "2019-07-04T12:34:56Z", taken_source: "exif" });
-    expect(await row("c")).toMatchObject({ taken_source: "media_info" });
-    expect(await row("d")).toMatchObject({ taken_source: "modified" });
+    expect(await row("a")).toMatchObject({ taken_at: "2019-07-04T12:34:56Z", taken_source: "exif_original", date_exif_original: "2019-07-04T12:34:56Z" });
+    expect(await row("b")).toMatchObject({ taken_at: "2019-07-04T12:34:56Z", taken_source: "exif_original" });
+    expect(await row("c")).toMatchObject({ taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info", date_exif_original: "2019-07-04T12:34:56Z" });
+    expect(await row("d")).toMatchObject({ taken_source: "exif_original" });
     expect(await row("e")).toMatchObject({ meta_state: "done", taken_source: "modified" }); // no EXIF is no result
   });
 
@@ -462,7 +466,7 @@ describe("EXIF read by the Worker", () => {
     await crawl([{ ...file("a", "/IMG_20190704_123456.jpg"), client_modified: "2016-05-06T07:08:09Z" }], (f) => {
       serve(f, () => jpegWithExif({ original: "2018:01:02 03:04:05" }));
     });
-    expect(await row("a")).toMatchObject({ taken_at: "2018-01-02T03:04:05Z", taken_source: "exif" });
+    expect(await row("a")).toMatchObject({ taken_at: "2018-01-02T03:04:05Z", taken_source: "exif_original" });
     const rate = JSON.parse((await libraryRows("SELECT value FROM sync_state WHERE key = 'rate_meta'"))[0].value as string) as { calls: number; photos: number }[];
     expect(rate.reduce((n, b) => n + b.calls, 0)).toBe(2);
     expect(rate.reduce((n, b) => n + b.photos, 0)).toBe(1);
@@ -481,7 +485,7 @@ describe("EXIF read by the Worker", () => {
       });
     });
     expect(sent).toBeGreaterThan(128 * 1024);
-    expect(await row("a")).toMatchObject({ taken_source: "exif", taken_at: "2019-07-04T12:34:56Z" });
+    expect(await row("a")).toMatchObject({ taken_source: "exif_original", taken_at: "2019-07-04T12:34:56Z" });
     expect(await row("b")).toMatchObject({ meta_state: "done", taken_source: "modified" });
   });
 
@@ -495,7 +499,7 @@ describe("EXIF read by the Worker", () => {
     serve(fake, () => jpegWithExif({ original: "2019:07:04 12:34:56" }));
     await libraryRows("UPDATE photos SET meta_state = 'pending', meta_error = NULL, meta_after = 0");
     await rerun();
-    expect(await row("a")).toMatchObject({ meta_state: "done", taken_source: "exif" });
+    expect(await row("a")).toMatchObject({ meta_state: "done", taken_source: "exif_original" });
   });
 
   it("stops on a rate limit and leaves the file pending, to be tried again", async () => {
@@ -507,7 +511,133 @@ describe("EXIF read by the Worker", () => {
     serve(fake, () => jpegWithExif({ original: "2019:07:04 12:34:56" }));
     await libraryRows("UPDATE sync_state SET value = '0' WHERE key = 'wait_until'");
     await fire();
-    expect(await row("a")).toMatchObject({ meta_state: "done", taken_source: "exif" });
+    expect(await row("a")).toMatchObject({ meta_state: "done", taken_source: "exif_original" });
+  });
+});
+
+describe("every source of a date, and the order between them", () => {
+  const ORDER = ["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified", "modified"];
+  const exif = () => jpegWithExif({
+    original: "2019:07:04 12:34:56", digitized: "2019:07:04 12:34:57", time0: "2019:07:05 00:00:00", zoneOriginal: "+02:00", gpsDate: "2019:07:04", gpsTime: [10, 34, 55],
+  });
+  const seed = () => crawl([{ ...file("a", "/IMG_20180101_010101.jpg"), client_modified: "2016-05-06T07:08:09Z" }, file("b", "/b.jpg")], (f) => {
+    f.on.metadata = (id) => (id === "id:a" ? fileInfo(mediaInfo({ time: "2015-05-12T15:50:38Z" })) : fileInfo());
+    f.on.download = (id) => new Response((id === "id:a" ? exif() : new Uint8Array()) as BodyInit, { status: 206 });
+  });
+
+  it("stores all of them, and takes taken_at from the first in the default order", async () => {
+    await seed();
+    expect(await row("a")).toMatchObject({
+      date_media_info: "2015-05-12T15:50:38Z", date_exif_original: "2019-07-04T12:34:56Z", date_exif_digitized: "2019-07-04T12:34:57Z",
+      date_exif_modified: "2019-07-05T00:00:00Z", exif_offset: "+02:00", date_gps: "2019-07-04T10:34:55Z", date_filename: "2018-01-01T01:01:01Z",
+      client_modified: "2016-05-06T07:08:09Z", taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info",
+    });
+    expect(await row("b")).toMatchObject({ date_media_info: null, date_exif_original: null, date_gps: null, taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" });
+    const detail = await runInDurableObject(libraryStub(), (l: Library) => l.photo(1));
+    expect(detail?.dates).toEqual({
+      sources: {
+        media_info: "2015-05-12T15:50:38Z", exif_original: "2019-07-04T12:34:56Z", exif_digitized: "2019-07-04T12:34:57Z", exif_modified: "2019-07-05T00:00:00Z",
+        gps: "2019-07-04T10:34:55Z", filename: "2018-01-01T01:01:01Z", client_modified: "2016-05-06T07:08:09Z", modified: "2020-01-02T03:04:05Z",
+      },
+      exifOffset: "+02:00",
+    });
+  });
+
+  it("re-dates every dated photo when the owner changes the order, with no call to Dropbox", async () => {
+    const fake = await seed();
+    const owner = await signIn("Owner", "owner");
+    const editor = await signIn("Ed", "editor");
+    expect((await call("PUT", "/api/date-order", { order: ["gps"] }, editor.cookie)).status).toBe(403);
+    expect((await call("PUT", "/api/date-order", { order: ["nonsense"] }, owner.cookie)).status).toBe(400);
+    expect((await call("PUT", "/api/date-order", { order: ["gps", "gps"] }, owner.cookie)).status).toBe(400);
+    expect((await call("PUT", "/api/date-order", { order: "gps" }, owner.cookie)).status).toBe(400);
+    const before = fake.all.length;
+    // The ones left out follow in the default order, so the upload time is always last.
+    const res = await call("PUT", "/api/date-order", { order: ["filename", "gps"] }, owner.cookie);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ order: ["filename", "gps", "media_info", "exif_original", "exif_digitized", "exif_modified", "client_modified", "modified"] });
+    expect(fake.all.length).toBe(before);
+    expect(await row("a")).toMatchObject({ taken_at: "2018-01-01T01:01:01Z", taken_source: "filename" });
+    expect(await row("b")).toMatchObject({ taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" });
+    const s = (await (await call("GET", "/api/status", undefined, owner.cookie)).json()) as Status;
+    expect(s.dateOrder.slice(0, 2)).toEqual(["filename", "gps"]);
+    expect(s.dates).toEqual({ filename: 1, modified: 1 });
+    // The timeline follows, and the order outlives the object: a photo found later is dated by it too.
+    expect(((await (await call("GET", "/api/photos", undefined, owner.cookie)).json()) as PhotosResponse).photos.map((p) => [p.dropboxId, p.sortAt])).toEqual([["id:b", "2020-01-02T03:04:05Z"], ["id:a", "2018-01-01T01:01:01Z"]]);
+    await call("PUT", "/api/date-order", { order: ["client_modified"] }, owner.cookie);
+    expect(await row("a")).toMatchObject({ taken_source: "client_modified", taken_at: "2016-05-06T07:08:09Z" });
+    await call("PUT", "/api/date-order", { order: [] }, owner.cookie);
+    expect(((await (await call("GET", "/api/status", undefined, owner.cookie)).json()) as Status).dateOrder).toEqual(ORDER);
+    expect(await row("a")).toMatchObject({ taken_source: "media_info" });
+  });
+
+  it("uses the order when the metadata comes in, and dates a photo again when it is renamed", async () => {
+    await crawl([file("a", "/a.jpg")]);
+    expect(await row("a")).toMatchObject({ taken_source: "modified", date_filename: null });
+    const owner = await signIn("Owner", "owner");
+    await call("PUT", "/api/date-order", { order: ["filename"] }, owner.cookie);
+    fakeDropbox(page([file("a", "/2019-07-04 12.34.56.jpg")], "c2"));
+    await sync();
+    expect(await row("a")).toMatchObject({ date_filename: "2019-07-04T12:34:56Z", taken_at: "2019-07-04T12:34:56Z", taken_source: "filename" });
+    fakeDropbox(page([file("a", "/renamed.jpg")], "c3"));
+    await sync();
+    expect(await row("a")).toMatchObject({ date_filename: null, taken_at: "2020-01-02T03:04:05Z", taken_source: "modified" });
+  });
+
+  it("lists by one source, only the photos that have it, with from and to on that source", async () => {
+    await seed();
+    await libraryRows("UPDATE photos SET date_gps = '2019-07-04T10:34:55Z' WHERE dropbox_id = 'id:b'");
+    const { cookie } = await signIn("Vi", "viewer");
+    const get = async (q: string) => ((await (await call("GET", `/api/photos${q}`, undefined, cookie)).json()) as PhotosResponse).photos.map((p) => [p.dropboxId, p.sortAt]);
+    expect(await get("?sort=exif_original")).toEqual([["id:a", "2019-07-04T12:34:56Z"]]);
+    expect(await get("?sort=gps")).toEqual([["id:b", "2019-07-04T10:34:55Z"], ["id:a", "2019-07-04T10:34:55Z"]]);
+    expect(await get("?sort=media_info")).toEqual([["id:a", "2015-05-12T15:50:38Z"]]);
+    expect(await get("?sort=client_modified")).toEqual([["id:a", "2016-05-06T07:08:09Z"]]);
+    expect(await get("?sort=filename&from=2018-01-01&to=2018-01-02")).toEqual([["id:a", "2018-01-01T01:01:01Z"]]);
+    expect(await get("?sort=filename&from=2018-01-02")).toEqual([]);
+    expect(await get("?sort=exif_original&from=2019-07-04&to=2019-07-05")).toEqual([["id:a", "2019-07-04T12:34:56Z"]]);
+    expect(await get("?sort=gps&to=2019-07-04T10:34:55Z")).toEqual([]); // to is exclusive
+    // The date taken bounds the date taken: media info (2015) is the best date of a.
+    expect(await get("?from=2019-01-01")).toEqual([["id:b", "2020-01-02T03:04:05Z"]]);
+    for (const bad of ["modified", "taken_at", "server_modified; DROP TABLE photos", ""]) {
+      if (bad) expect((await call("GET", `/api/photos?sort=${encodeURIComponent(bad)}`, undefined, cookie)).status).toBe(400);
+    }
+    const plan = await libraryRows("EXPLAIN QUERY PLAN SELECT * FROM photos WHERE deleted_at IS NULL AND date_gps IS NOT NULL ORDER BY date_gps DESC, id DESC LIMIT 5");
+    expect(JSON.stringify(plan)).toContain("photos_date_gps");
+  });
+});
+
+describe("EXIF of a HEIC, read beyond the first bytes", () => {
+  it("makes ranged reads for the meta box and the Exif item when they are past the head, at most two", async () => {
+    const head = heicHead();
+    const reads: string[] = [];
+    // A file of 200 KB with the fixture's ftyp and meta boxes, and its Exif item moved to 150000, past the first 128 KB.
+    const file1 = new Uint8Array(200_000);
+    file1.set(head.subarray(0, 0x1300)); // ftyp and meta (which ends at 0x123e)
+    file1.set(head.subarray(25316, 25316 + 2396), 150_000);
+    // The iloc says 0x62e4 (25316) for the Exif item: make it 150000.
+    for (let i = 0; i + 4 < 0x1300; i++) if (file1[i] === 0 && file1[i + 1] === 0 && file1[i + 2] === 0x62 && file1[i + 3] === 0xe4) file1.set([0, 2, 0x49, 0xf0], i); // 150000
+    await crawl([file("a", "/a.heic")], (f) => {
+      f.on.download = (_id, range) => {
+        reads.push(range ?? "");
+        const [from, to] = range!.replace("bytes=", "").split("-").map(Number);
+        return new Response(file1.slice(from, to + 1), { status: 206 });
+      };
+    });
+    expect(reads).toEqual(["bytes=0-131071", "bytes=150000-152395"]);
+    expect(await row("a")).toMatchObject({ date_exif_original: "2023-09-28T09:44:03Z", exif_offset: "+02:00", taken_source: "exif_original", meta_state: "done" });
+  });
+
+  it("gives up quietly on a file that is cut short, without failing its metadata", async () => {
+    const reads: string[] = [];
+    await crawl([file("a", "/a.heic")], (f) => {
+      f.on.download = (_id, range) => {
+        reads.push(range!);
+        return new Response((range === "bytes=0-131071" ? heicHead().subarray(0, 5000) : new Uint8Array()) as BodyInit, { status: 206 });
+      };
+    });
+    expect(reads).toEqual(["bytes=0-131071"]); // the file is short: what the head lacks is not there
+    expect(await row("a")).toMatchObject({ meta_state: "done", date_exif_original: null, taken_source: "modified" });
   });
 });
 
@@ -545,8 +675,8 @@ describe("sort by date added", () => {
       cursor = res.nextCursor;
     } while (cursor);
     expect(seen).toEqual(["e", "d", "a", "b", "c"]);
-    // 2010 to 2011 by the date taken: a and b, listed by when they were added.
-    expect(ids(await get("?sort=added&from=2010-01-01&to=2012-01-01", cookie))).toEqual(["a", "b"]);
+    // from and to bound what the sort is on: here the date added, February and March: a and b.
+    expect(ids(await get("?sort=added&from=2020-02-01&to=2020-03-02", cookie))).toEqual(["a", "b"]);
     const plan = await libraryRows("EXPLAIN QUERY PLAN SELECT * FROM photos WHERE deleted_at IS NULL ORDER BY server_modified DESC, id DESC LIMIT 5");
     expect(JSON.stringify(plan)).toContain("photos_added");
   });

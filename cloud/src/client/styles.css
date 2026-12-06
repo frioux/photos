@@ -135,6 +135,10 @@ select.input { appearance: auto; }
 /* The section keeps one height whatever it holds, so the picture does not move when the details arrive. Choosing who a
    face is needs more room, and is asked for. */
 .lightbox .info.picking { height: 60vh; }
+/* Every date the photo has: small, so the section's fixed height holds them (it scrolls if they do not fit). */
+.lightbox .dates { display: flex; flex-wrap: wrap; gap: 0 14px; font-size: 12px; }
+.lightbox .dates span { color: #7d838e; }
+.lightbox .dates .used { color: #e6e8ec; }
 .lightbox .links { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
 .lightbox a { color: #6db3ff; }
 .tag { margin-left: 8px; padding: 1px 8px; border-radius: 8px; font-size: 12px; background: #2a2d34; color: #ccc; }

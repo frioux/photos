@@ -501,3 +501,47 @@ it("puts the metadata of existing rows back in the queue when client_modified is
     expect(await state.storage.getAlarm()).toBeNull();
   });
 });
+
+it("keeps what is known of each date source when the sources get their own columns, and queues the metadata again", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-date-sources"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
+    const add = (id: string, taken: string, source: string, extra: Record<string, string | number | null> = {}) => {
+      const cols = { dropbox_id: `id:${id}`, path_lower: `/a/${id}.jpg`, path_display: `/a/${id}.jpg`, rev: "r", content_hash: `h-${id}`, size: 10,
+        server_modified: "2020-01-02T03:04:05Z", taken_at: taken, taken_source: source, kind: "photo", thumb_state: "done", meta_state: "done", ...extra };
+      sql.exec(`INSERT INTO photos (${Object.keys(cols).join(", ")}) VALUES (${Object.keys(cols).map(() => "?").join(", ")})`, ...Object.values(cols));
+    };
+    add("info", "2015-05-12T15:50:38Z", "media_info");
+    add("name", "2019-07-04T12:34:56Z", "filename");
+    add("exif", "2018-01-02T03:04:05Z", "exif");
+    add("upload", "2020-01-02T03:04:05Z", "modified");
+    add("gone", "2014-01-01T00:00:00Z", "media_info", { deleted_at: "2026-12-01T00:00:00Z" });
+
+    const lib = new Library(state, workerEnv); // not linked to Dropbox: nothing runs, so what the migration left can be seen
+    await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    const dates = "SELECT dropbox_id, meta_state, taken_at, taken_source, date_media_info, date_filename, date_exif_original, date_exif_digitized, date_exif_modified, date_gps, exif_offset FROM photos ORDER BY id";
+    const none = { date_exif_digitized: null, date_exif_modified: null, date_gps: null, exif_offset: null };
+    const expected = [
+      { dropbox_id: "id:info", meta_state: "pending", taken_at: "2015-05-12T15:50:38Z", taken_source: "media_info", date_media_info: "2015-05-12T15:50:38Z", date_filename: null, date_exif_original: null, ...none },
+      { dropbox_id: "id:name", meta_state: "pending", taken_at: "2019-07-04T12:34:56Z", taken_source: "filename", date_media_info: null, date_filename: "2019-07-04T12:34:56Z", date_exif_original: null, ...none },
+      { dropbox_id: "id:exif", meta_state: "pending", taken_at: "2018-01-02T03:04:05Z", taken_source: "exif_original", date_media_info: null, date_filename: null, date_exif_original: "2018-01-02T03:04:05Z", ...none },
+      { dropbox_id: "id:upload", meta_state: "pending", taken_at: "2020-01-02T03:04:05Z", taken_source: "modified", date_media_info: null, date_filename: null, date_exif_original: null, ...none },
+      { dropbox_id: "id:gone", meta_state: "done", taken_at: "2014-01-01T00:00:00Z", taken_source: "media_info", date_media_info: "2014-01-01T00:00:00Z", date_filename: null, date_exif_original: null, ...none },
+    ];
+    expect(rows(dates)).toEqual(expected);
+    expect(lib.status().dateOrder).toEqual(["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified", "modified"]);
+    expect(rows("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'photos_date_%' ORDER BY name").map((r) => r.name)).toEqual([
+      "photos_date_client_modified", "photos_date_exif_digitized", "photos_date_exif_modified", "photos_date_exif_original", "photos_date_filename", "photos_date_gps", "photos_date_media_info",
+    ]);
+
+    // Starting again changes nothing: the seed and the queueing happen once.
+    sql.exec("UPDATE photos SET meta_state = 'done'");
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows(dates)).toEqual(expected.map((r) => ({ ...r, meta_state: "done" })));
+  });
+});

@@ -55,7 +55,7 @@ type fakeWorker struct {
 	waitCh               chan struct{} // a wake for /runner/wait
 	waits                int           // requests to /runner/wait
 	waitStatus           int           // when not 0, /runner/wait answers this
-	refuseTakenAt        bool          // Finish answers invalid when it carries taken_at
+	refuseMeta           bool          // Finish answers invalid when it carries exif_original
 	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
 	failPull             bool // PullFaces answers an error
@@ -839,8 +839,8 @@ func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 				return nil, fail("invalid", "the "+s+" thumbnail is not uploaded")
 			}
 		}
-		if _, ok := a["taken_at"]; ok && f.refuseTakenAt {
-			return nil, fail("invalid", "taken_at: not a plausible capture time")
+		if _, ok := a["exif_original"]; ok && f.refuseMeta {
+			return nil, fail("invalid", "exif_original: not a plausible date")
 		}
 		p.meta = a
 		p.thumb, p.state["render"] = "done", "done"

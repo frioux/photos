@@ -29,10 +29,17 @@ describe("parseSearch", () => {
 describe("timelineUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(timelineUrl(noFilters)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", sort: "added" as const };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", sort: "exif_original" };
     const { filters, photo } = parseSearch(timelineUrl(f, 12).slice(1));
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
+  });
+  it("keeps the sort in the URL unless it is the default, and ignores one it does not know", () => {
+    expect(timelineUrl({ ...noFilters, sort: "gps" })).toBe("/?sort=gps");
+    expect(parseSearch("?sort=gps").filters.sort).toBe("gps");
+    expect(parseSearch("?sort=nonsense").filters.sort).toBe("taken");
+    expect(apiQuery({ ...noFilters, sort: "filename" })).toContain("sort=filename");
+    expect(apiQuery(noFilters)).not.toContain("sort");
   });
   it("keeps mode=any only with two or more people", () => {
     expect(timelineUrl({ ...noFilters, people: [3], mode: "any" })).toBe("/?people=3");

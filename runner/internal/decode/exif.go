@@ -19,7 +19,13 @@ func tiffBlock(data []byte) []byte {
 	if isTIFF(data) {
 		return data
 	}
-	// JPEG APP1, and the Exif item of HEIC: "Exif\0\0" then the TIFF header.
+	// The Exif item of HEIC and AVIF, found through the file's own item tables.
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		if b := heicExif(data); len(b) >= 8 && isTIFF(b) {
+			return b
+		}
+	}
+	// JPEG APP1, and the fallback for HEIC: "Exif\0\0" then the TIFF header.
 	for from := 0; ; {
 		i := bytes.Index(data[from:], []byte("Exif\x00\x00"))
 		if i < 0 {
@@ -100,20 +106,26 @@ func (r *tiffReader) text(e entry) string {
 	return strings.TrimSpace(strings.Trim(string(e.val), "\x00"))
 }
 
-// degrees reads three rationals as degrees, minutes, seconds.
-func (r *tiffReader) degrees(e entry) (float64, bool) {
-	if e.typ != 5 || len(e.val) < 24 {
-		return 0, false
-	}
+// triple reads three rationals.
+func (r *tiffReader) triple(e entry) ([3]float64, bool) {
 	var v [3]float64
+	if e.typ != 5 || len(e.val) < 24 {
+		return v, false
+	}
 	for i := range v {
 		num, den := r.bo.Uint32(e.val[i*8:]), r.bo.Uint32(e.val[i*8+4:])
 		if den == 0 {
-			return 0, false
+			return v, false
 		}
 		v[i] = float64(num) / float64(den)
 	}
-	return v[0] + v[1]/60 + v[2]/3600, true
+	return v, true
+}
+
+// degrees reads three rationals as degrees, minutes, seconds.
+func (r *tiffReader) degrees(e entry) (float64, bool) {
+	v, ok := r.triple(e)
+	return v[0] + v[1]/60 + v[2]/3600, ok
 }
 
 func readExif(data []byte, m *Meta) {
@@ -139,30 +151,32 @@ func readExif(data []byte, m *Meta) {
 			exifIFD = r.ifd(off)
 		}
 	}
-	// DateTimeOriginal, DateTimeDigitized, DateTime, with their OffsetTime*.
-	for _, c := range []struct {
-		src      map[uint16]entry
-		tag, off uint16
-	}{{exifIFD, 0x9003, 0x9011}, {exifIFD, 0x9004, 0x9012}, {ifd0, 0x0132, 0x9010}} {
-		e, ok := c.src[c.tag]
-		if !ok {
-			continue
-		}
+	wall := func(e entry, ok bool) string {
 		t, err := time.Parse("2006:01:02 15:04:05", r.text(e))
-		if err != nil || t.Year() < 1900 {
-			continue
+		if !ok || err != nil || t.Year() < 1900 {
+			return ""
 		}
-		m.TakenLocal = t.Format("2006-01-02T15:04:05")
-		if oe, ok := exifIFD[c.off]; ok {
+		return t.Format("2006-01-02T15:04:05")
+	}
+	e, ok := exifIFD[0x9003]
+	m.ExifOriginal = wall(e, ok)
+	e, ok = exifIFD[0x9004]
+	m.ExifDigitized = wall(e, ok)
+	e, ok = ifd0[0x0132]
+	m.ExifModified = wall(e, ok)
+	// The offset of the original, else of the digitized, else of the file's own time.
+	for _, tag := range []uint16{0x9011, 0x9012, 0x9010} {
+		if oe, ok := exifIFD[tag]; ok {
 			if off := r.text(oe); validOffset(off) {
 				m.UTCOffset = off
+				break
 			}
 		}
-		break
 	}
 	if e, ok := ifd0[0x8825]; ok {
 		if off, ok := r.uint(e); ok {
 			g := r.ifd(off)
+			m.GPSTime = r.gpsTime(g)
 			lat, ok1 := r.degrees(g[0x0002])
 			lon, ok2 := r.degrees(g[0x0004])
 			if ok1 && ok2 && (lat != 0 || lon != 0) {
@@ -176,6 +190,23 @@ func readExif(data []byte, m *Meta) {
 			}
 		}
 	}
+}
+
+// gpsTime is the GPS date and time of day as UTC, "2006-01-02T15:04:05Z", or
+// "" unless both are present and valid.
+func (r *tiffReader) gpsTime(g map[uint16]entry) string {
+	d, err := time.Parse("2006:01:02", r.text(g[0x001D]))
+	hms, ok := r.triple(g[0x0007])
+	if err != nil || !ok || d.Year() < 1900 {
+		return ""
+	}
+	for i, max := range [3]float64{24, 60, 60} {
+		if hms[i] < 0 || hms[i] >= max {
+			return ""
+		}
+	}
+	t := d.Add(time.Duration(hms[0])*time.Hour + time.Duration(hms[1])*time.Minute + time.Duration(hms[2])*time.Second)
+	return t.Format("2006-01-02T15:04:05Z")
 }
 
 func validOffset(s string) bool {

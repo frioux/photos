@@ -3,6 +3,7 @@ import type { CaptionStatus, QueueDepth, Rate, Status, User, WorkState } from ".
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
+import { DATE_LABELS } from "./filters";
 import { go } from "./router";
 
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
@@ -34,25 +35,57 @@ function Counts({ title, counts, rate }: { title: string; counts: Partial<Record
   );
 }
 
-// Where photos' dates came from, best source first.
-const DATE_SOURCES: [string, string][] = [
-  ["media_info", "Dropbox media info"], ["exif", "EXIF in the file"], ["filename", "File name"],
-  ["client_modified", "File modified date"], ["modified", "Upload date"], ["unknown", "Not dated yet"],
-];
-
-function DateSources({ dates }: { dates: Record<string, number> }) {
+// Where photos' dates come from, in the order that decides which one a photo takes: the first it has. The owner moves
+// them; each move is saved at once and re-dates every photo (no call to Dropbox).
+function DateSources({ dates, order, owner, onChanged }: { dates: Record<string, number>; order: string[]; owner: boolean; onChanged: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const swap = async (i: number, by: -1 | 1) => {
+    const next = [...order];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    setBusy(true);
+    setError("");
+    try {
+      await api("PUT", "/api/date-order", { order: next });
+      await onChanged();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <section class="card">
+    <section class="card stack">
       <h2>Dates by source</h2>
+      <p class="muted">A photo takes the first of these that it has.</p>
       <ul class="kv">
-        {DATE_SOURCES.filter(([k]) => dates[k] !== undefined).map(([k, label]) => (
+        {order.map((k, i) => (
           <li key={k}>
-            <span>{label}</span>
-            <b>{count(dates[k])}</b>
+            <span>{DATE_LABELS[k] ?? k}</span>
+            <b>
+              {count(dates[k] ?? 0)}
+              {owner && (
+                <>
+                  {" "}
+                  <button class="btn small" disabled={i === 0 || busy} aria-label={`Move ${DATE_LABELS[k] ?? k} up`} onClick={() => void swap(i, -1)}>
+                    &uarr;
+                  </button>{" "}
+                  <button class="btn small" disabled={i === order.length - 1 || busy} aria-label={`Move ${DATE_LABELS[k] ?? k} down`} onClick={() => void swap(i, 1)}>
+                    &darr;
+                  </button>
+                </>
+              )}
+            </b>
           </li>
         ))}
-        {Object.keys(dates).length === 0 && <li class="muted">Nothing yet.</li>}
+        {dates.unknown !== undefined && (
+          <li>
+            <span>Not dated yet</span>
+            <b>{count(dates.unknown)}</b>
+          </li>
+        )}
       </ul>
+      {error && <p class="error">{error}</p>}
     </section>
   );
 }
@@ -233,7 +266,7 @@ export function StatusScreen({ user }: { user: User }) {
             </section>
             <Counts title="Thumbnails" counts={status.thumbs} rate={status.rates.thumbs} />
             <Counts title="Dates and places" counts={status.meta} rate={status.rates.meta} />
-            <DateSources dates={status.dates} />
+            <DateSources dates={status.dates} order={status.dateOrder} owner={user.role === "owner"} onChanged={load} />
             {failures > 0 && (
               <section class="card stack">
                 <h2>Failed ({count(failures)})</h2>

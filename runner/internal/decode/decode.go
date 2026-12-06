@@ -46,11 +46,17 @@ type Meta struct {
 	// Orientation. HEIC files are rotated by the decoder (irot box) and the
 	// EXIF value is not applied a second time.
 	Rotated bool `json:"rotated"`
-	// TakenLocal is the capture wall-clock time as written, "2006-01-02T15:04:05".
-	TakenLocal string `json:"taken_local,omitempty"`
+	// ExifOriginal, ExifDigitized and ExifModified are the DateTimeOriginal,
+	// DateTimeDigitized and DateTime tags as written (wall clock,
+	// "2006-01-02T15:04:05"), empty when absent.
+	ExifOriginal  string `json:"exif_original,omitempty"`
+	ExifDigitized string `json:"exif_digitized,omitempty"`
+	ExifModified  string `json:"exif_modified,omitempty"`
 	// UTCOffset is "+02:00" when the file records it.
 	UTCOffset string `json:"utc_offset,omitempty"`
-	GPS       *GPS   `json:"gps,omitempty"`
+	// GPSTime is the GPS clock as true UTC, "2006-01-02T15:04:05Z".
+	GPSTime string `json:"gps_time,omitempty"`
+	GPS     *GPS   `json:"gps,omitempty"`
 }
 
 // Image is a decoded, upright picture.

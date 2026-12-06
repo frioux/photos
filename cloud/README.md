@@ -76,14 +76,28 @@ for now even when it is armed for later (a metadata retry, the caption cap's mid
   one is retried one photo at a time. HEIC and RAW are tried too; files Dropbox cannot convert (and files over 20 MB, which
   are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported`.
   The Worker never resizes anything.
-- Metadata: `files/get_metadata` with media info, sixteen files per unit, three at a time. `taken_at` comes from
-  media info, else EXIF (for a `.jpg` Dropbox has no time for, the Worker reads the first 128 KB of the original
-  with a ranged `files/download`; the runner reads it for files it renders), else a date in the file name, else the
-  file's `client_modified` (when plausible and not after the upload), else `server_modified` (`taken_source` says
-  which: `media_info`, `exif`, `filename`, `client_modified`, `modified`; `/api/status` counts photos by it as `dates`).
-  A re-run never replaces a better source. Adding the `client_modified` column queued every live row's metadata again.
-  `GET /api/photos?sort=taken|added` orders by the date taken (default) or by `server_modified`; `from` and `to` always
-  bound the date taken. Media info Dropbox
+- Metadata: `files/get_metadata` with media info, sixteen files per unit, three at a time. Every source of a photo's date is
+  stored beside the others, and `taken_at` / `taken_source` are derived from them (stored, because the timeline index reads
+  them): `date_media_info` (Dropbox's `time_taken`), `date_exif_original`, `date_exif_digitized`, `date_exif_modified`
+  (the camera's wall clock), `exif_offset` (`+02:00`, kept to work out true UTC later, not a date), `date_gps` (the GPS fix,
+  true UTC), `date_filename`, and the existing `client_modified` and `server_modified`. For every photo (not video) the
+  Worker reads the first 128 KB of the original with a ranged `files/download` and parses the EXIF of a JPEG, a bare TIFF
+  (so most RAW), a PNG, or a HEIC/HEIF/AVIF (its `Exif` item, found through `meta`, `iinf` and `iloc`; when the item or
+  the `meta` box lies past those 128 KB the reader says which bytes it wants and the Worker makes up to two more ranged
+  reads of at most 1 MiB each). EXIF that cannot be read is no dates, never a failed photo. The runner also reports EXIF
+  for files it renders; its values only fill what the Worker did not find.
+  The order of the sources is the owner's: `sync_state` `date_order`, a list of `media_info, exif_original, exif_digitized,
+  exif_modified, gps, filename, client_modified, modified` (the default, in that order; the file's modified time counts
+  when plausible and not after the upload). `PUT /api/date-order` (owner, `{ order }`, sources left out follow in the
+  default order) saves it and derives every dated photo again in one statement, with no call to Dropbox; `/api/status`
+  has `dateOrder`, and `dates` counts photos by `taken_source`. A photo not yet through the metadata stage is undated
+  (`unknown`). A rename sets `date_filename` again and re-derives. A re-run stores what Dropbox says now for media info
+  and the file name, and keeps EXIF values it does not find again. Upgrading adds the columns, seeds them from
+  `taken_source` (`exif` becomes `exif_original`) and queues every live row's metadata again.
+  `GET /api/photos?sort=` orders by `taken` (the derived date, default), `added` (`server_modified`) or one source
+  (`media_info`, `exif_original`, `exif_digitized`, `exif_modified`, `gps`, `filename`, `client_modified`; only photos that
+  have it, each with its own index); `from` and `to` bound whatever the sort is on. `PhotoDetail.dates` lists every source.
+  Media info Dropbox
   reports as `pending` is asked again 10, 20, 30 and 40 minutes later, then the best other source is used.
   Dropbox's `time_taken` is the camera's wall-clock time with a `Z`; the UI shows it without a zone shift.
 - `/api/status` has `rates` (photos a minute over five minutes, average Dropbox call and R2 write time) for thumbnails and metadata, shown on the status screen.

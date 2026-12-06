@@ -74,9 +74,9 @@ describe("render", () => {
     // Stale claims are refused.
     await err("Finish", { kind: "render", photo_id: heic, attempt: 2, version: "h-heic" }, "conflict");
     await err("Finish", { kind: "render", photo_id: heic, attempt: 1, version: "other" }, "conflict");
-    await ok("Finish", { kind: "render", photo_id: heic, attempt: 1, version: "h-heic", taken_at: "2019-07-04T12:34:56", lat: 51.5, lon: -0.1, width: 4032, height: 3024 });
+    await ok("Finish", { kind: "render", photo_id: heic, attempt: 1, version: "h-heic", exif_original: "2019-07-04T12:34:56", lat: 51.5, lon: -0.1, width: 4032, height: 3024 });
     expect(await photoRow(heic)).toMatchObject({
-      thumb_state: "done", render_state: "done", taken_at: "2019-07-04T12:34:56Z", taken_source: "exif", lat: 51.5, lon: -0.1, width: 4032, height: 3024,
+      thumb_state: "done", render_state: "done", taken_at: "2019-07-04T12:34:56Z", taken_source: "exif_original", date_exif_original: "2019-07-04T12:34:56Z", lat: 51.5, lon: -0.1, width: 4032, height: 3024,
     });
     // It is a thumbnail like any other now.
     const { cookie } = await signIn("Vi", "viewer");
@@ -87,7 +87,7 @@ describe("render", () => {
     expect((await up("lg")).status).toBe(409);
   });
 
-  it("lets EXIF outrank the file name and the upload time but not media info", async () => {
+  it("lets EXIF outrank the file name and the upload time but not media info (by the owner's order)", async () => {
     const a = await seed("a", { thumb: "unsupported", takenAt: "2020-01-02T03:04:05Z", source: "filename" });
     const b = await seed("b", { thumb: "unsupported", takenAt: "2018-05-05T05:05:05Z", source: "media_info" });
     const c = await seed("c", { thumb: "unsupported", takenAt: null, source: null });
@@ -95,12 +95,12 @@ describe("render", () => {
       const [item] = (await ok("Claim", { kinds: ["render"], limit: 1 })).items;
       expect(item.photo_id).toBe(id);
       for (const size of ["lg", "sm"]) await put(`/runner/thumb/id:${name}/${size}?version=${item.version}`);
-      await ok("Finish", { kind: "render", photo_id: id, attempt: 1, version: item.version, taken_at: "2017-01-01 10:00:00" });
+      await ok("Finish", { kind: "render", photo_id: id, attempt: 1, version: item.version, exif_original: "2017-01-01 10:00:00" });
     }
-    expect(await photoRow(a)).toMatchObject({ taken_at: "2017-01-01T10:00:00Z", taken_source: "exif" });
+    expect(await photoRow(a)).toMatchObject({ taken_at: "2017-01-01T10:00:00Z", taken_source: "exif_original", date_filename: "2020-01-02T03:04:05Z" });
     expect(await photoRow(b)).toMatchObject({ taken_at: "2018-05-05T05:05:05Z", taken_source: "media_info" });
-    expect(await photoRow(c)).toMatchObject({ taken_at: "2017-01-01T10:00:00Z", taken_source: "exif" });
-    await err("Finish", { kind: "render", photo_id: c, attempt: 1, version: "h-c", taken_at: "yesterday" }, "conflict"); // already done
+    expect(await photoRow(c)).toMatchObject({ taken_at: "2017-01-01T10:00:00Z", taken_source: "exif_original" });
+    await err("Finish", { kind: "render", photo_id: c, attempt: 1, version: "h-c", exif_original: "yesterday" }, "conflict"); // already done
   });
 
   it("refuses a bad capture time, place or size", async () => {
@@ -108,12 +108,31 @@ describe("render", () => {
     const [item] = (await ok("Claim", { kinds: ["render"] })).items;
     for (const size of ["lg", "sm"]) await put(`/runner/thumb/id:a/${size}?version=${item.version}`);
     const base = { kind: "render", photo_id: a, attempt: 1, version: item.version };
-    await err("Finish", { ...base, taken_at: "2019-07-04T12:34:56+02:00" }, "invalid");
-    await err("Finish", { ...base, taken_at: "1970-01-01T00:00:00" }, "invalid");
+    await err("Finish", { ...base, exif_original: "2019-07-04T12:34:56+02:00" }, "invalid");
+    await err("Finish", { ...base, exif_digitized: "1970-01-01T00:00:00" }, "invalid");
+    await err("Finish", { ...base, exif_modified: "yesterday" }, "invalid");
+    await err("Finish", { ...base, gps_time: "2019-02-30T00:00:00Z" }, "invalid");
+    await err("Finish", { ...base, exif_offset: "CEST" }, "invalid");
     await err("Finish", { ...base, lat: 91, lon: 0 }, "invalid");
     await err("Finish", { ...base, lat: 5 }, "invalid");
     await err("Finish", { ...base, width: 0, height: 5 }, "invalid");
-    await ok("Finish", base);
+    await ok("Finish", { ...base, taken_at: "yesterday" }); // the old argument is ignored
+    expect(await photoRow(a)).toMatchObject({ taken_source: "media_info", date_exif_original: null });
+  });
+
+  it("keeps every date the runner read beside what the Worker read, and derives the date from them", async () => {
+    const a = await seed("a", { thumb: "unsupported", takenAt: null });
+    await libraryRows(`UPDATE photos SET date_exif_original = '2016-01-01T00:00:00Z' WHERE id = ${a}`);
+    const [item] = (await ok("Claim", { kinds: ["render"] })).items;
+    for (const size of ["lg", "sm"]) await put(`/runner/thumb/id:a/${size}?version=${item.version}`);
+    await ok("Finish", {
+      kind: "render", photo_id: a, attempt: 1, version: item.version, exif_original: "2019-07-04T12:34:56", exif_digitized: "2019-07-04 12:34:57",
+      exif_modified: "2019-07-05T00:00:00Z", exif_offset: "+02:00", gps_time: "2019-07-04T10:34:55Z",
+    });
+    expect(await photoRow(a)).toMatchObject({
+      date_exif_original: "2016-01-01T00:00:00Z", date_exif_digitized: "2019-07-04T12:34:57Z", date_exif_modified: "2019-07-05T00:00:00Z",
+      exif_offset: "+02:00", date_gps: "2019-07-04T10:34:55Z", taken_at: "2016-01-01T00:00:00Z", taken_source: "exif_original",
+    });
   });
 });
 

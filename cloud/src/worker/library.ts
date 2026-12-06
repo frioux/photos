@@ -10,8 +10,8 @@ import {
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { BUILD_ID, checkBuild } from "./build";
 import { base64url, type Env, oneLine } from "./http";
-import { dateFromName, DAY, plausible, rank, SOURCE_RANK } from "./capture";
-import { exifCapture } from "./exif";
+import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
+import { type Chunk, type ExifDates, exifDates } from "./exif";
 import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
@@ -51,8 +51,11 @@ const RATE_KEEP = 10;
 const RATE_WINDOW = 5;
 // Media info Dropbox is still computing is asked for again later, this many times (10 minutes apart, growing).
 const META_TRIES = 5;
-// A JPEG keeps its EXIF in its first segments; this many bytes are read when Dropbox has no capture time for it.
+// A picture keeps its EXIF in its first bytes (a JPEG's first segments, a HEIC's meta box); this many are read of each.
 const EXIF_BYTES = 128 * 1024;
+// What a HEIC with its Exif item farther in may cost: two more ranged reads, none longer than this.
+const EXIF_MORE_READS = 2;
+const EXIF_MORE_BYTES = 1024 * 1024;
 const META_WAIT = 10 * 60_000;
 // R2 objects deleted per alarm (two keys per photo).
 const TRASH_UNIT = 100;
@@ -153,6 +156,7 @@ export class Library extends DurableObject<Env> {
       getState: (k) => this.getState(k),
       setState: (k, v) => this.setState(k, v),
       tx: (f) => this.ctx.storage.transactionSync(f),
+      dateOrder: () => this.dateOrder(),
     };
   }
 
@@ -223,11 +227,23 @@ export class Library extends DurableObject<Env> {
         ["caption_after", "INTEGER NOT NULL DEFAULT 0"], ["caption_error", "TEXT"], ["caption_model", "TEXT"], ["caption", "TEXT"], ["tags", "TEXT"],
         // The file's modified time on the uploading device: a better date than the upload time.
         ["client_modified", "TEXT"],
+        // Every source of a date, kept apart (see capture.ts): taken_at and taken_source are derived from them.
+        ["date_media_info", "TEXT"], ["date_exif_original", "TEXT"], ["date_exif_digitized", "TEXT"], ["date_exif_modified", "TEXT"],
+        ["exif_offset", "TEXT"], ["date_gps", "TEXT"], ["date_filename", "TEXT"],
       ]) {
         if (!have.has(col)) this.sql.exec(`ALTER TABLE photos ADD COLUMN ${col} ${ddl}`);
       }
-      // Rows made before client_modified was kept get their metadata again: it brings the column and a better date.
-      const requeue = !have.has("client_modified") && this.rows("SELECT 1 FROM photos LIMIT 1").length > 0;
+      // Rows made before client_modified, or every source of a date, was kept get their metadata again: it brings the
+      // columns and a better date. What is known of the dates is put where it belongs meanwhile.
+      const requeue = (!have.has("client_modified") || !have.has("date_media_info")) && this.rows("SELECT 1 FROM photos LIMIT 1").length > 0;
+      if (requeue && !have.has("date_media_info")) {
+        this.sql.exec(`UPDATE photos SET
+          date_media_info = CASE WHEN taken_source = 'media_info' THEN taken_at END,
+          date_filename = CASE WHEN taken_source = 'filename' THEN taken_at END,
+          date_exif_original = CASE WHEN taken_source = 'exif' THEN taken_at END,
+          taken_source = CASE WHEN taken_source = 'exif' THEN 'exif_original' ELSE taken_source END
+          WHERE taken_source IN ('media_info', 'filename', 'exif')`);
+      }
       if (requeue) this.sql.exec("UPDATE photos SET meta_state = 'pending', meta_after = 0, meta_tries = 0 WHERE deleted_at IS NULL");
       if (!have.has("meta_after")) {
         // The first start on a database made by the listing-only version: videos have no thumbnails to wait for,
@@ -258,6 +274,7 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
           WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
+        ${DATE_SOURCES.filter((n) => n !== "modified").map((n) => `CREATE INDEX IF NOT EXISTS photos_date_${n} ON photos (${DATE_COLUMN[n]} DESC, id DESC) WHERE deleted_at IS NULL AND ${DATE_COLUMN[n]} IS NOT NULL;`).join("\n")}
         ${WORK_INDEXES}
         ${FACE_SCHEMA}
         ${CAPTION_SCHEMA}
@@ -522,18 +539,25 @@ export class Library extends DurableObject<Env> {
     const zero = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 0 END`;
     const video = VIDEO.has(ext);
     this.sql.exec(
-      `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
+         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
          ${["meta_state", "face_state", "render_state", "caption_state"].map(redo).join(", ")},
          ${["meta_tries", "meta_after", "render_tries", "render_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
-         client_modified = excluded.client_modified, kind = excluded.kind, deleted_at = NULL, seen_gen = excluded.seen_gen`,
+         client_modified = excluded.client_modified, kind = excluded.kind, deleted_at = NULL, seen_gen = excluded.seen_gen,
+         date_filename = excluded.date_filename`,
       e.id, e.path_lower, e.path_display ?? e.path_lower, e.rev, e.content_hash ?? null, e.size, e.server_modified, e.client_modified ?? null,
-      video ? "video" : "photo", video ? "unsupported" : "pending", gen ?? 0,
+      video ? "video" : "photo", video ? "unsupported" : "pending", gen ?? 0, dateFromName(e.path_lower),
+    );
+    // A rename, or a new modified time, can change the date of a photo that has one (new content has none yet).
+    const { at, source } = derived(this.dateOrder());
+    this.sql.exec(
+      `UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE dropbox_id = ? AND taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`,
+      e.id,
     );
   }
 
@@ -735,7 +759,7 @@ export class Library extends DurableObject<Env> {
   private async metaStep(dropbox: Dropbox): Promise<boolean> {
     const now = Date.now();
     const queue = this.rows(
-      "SELECT id, dropbox_id, path_lower, server_modified, content_hash, client_modified, meta_tries, taken_source FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
+      "SELECT id, dropbox_id, path_lower, server_modified, content_hash, client_modified, meta_tries, kind FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
       now, META_UNIT,
     );
     if (!queue.length) return false;
@@ -750,13 +774,13 @@ export class Library extends DurableObject<Env> {
           const began = Date.now();
           const md = await dropbox.metadata(r.dropbox_id as string);
           this.tally("meta", { calls: 1, dropboxMs: Date.now() - began, photos: 1 });
-          let exif: string | null = null;
+          let exif: ExifDates | null = null;
           if (this.wantsExif(r, md)) {
-            // Dropbox has no capture time for this JPEG: the file's own EXIF may. A failure here is the file's, as above.
+            // The file's own EXIF has more dates than Dropbox's media info. A failure here is the file's, as above.
             const readAt = Date.now();
-            const head = await dropbox.head(r.dropbox_id as string, EXIF_BYTES);
-            this.tally("meta", { calls: 1, dropboxMs: Date.now() - readAt });
-            exif = exifCapture(head);
+            const read = await this.readExif(dropbox, r.dropbox_id as string);
+            this.tally("meta", { calls: read.calls, dropboxMs: Date.now() - readAt });
+            exif = read.dates;
           }
           this.metaOutcome(r, md, exif);
           worked++;
@@ -785,16 +809,29 @@ export class Library extends DurableObject<Env> {
     return md.media_info?.[".tag"] === "pending" && (r.meta_tries as number) + 1 < META_TRIES;
   }
 
-  // A JPEG with no capture time from Dropbox, and none from EXIF already, is worth a look at its first bytes.
+  // Every photo is worth a look at its first bytes (not a video, and not before Dropbox has its media info).
   private wantsExif(r: Row, md: FileMetadata): boolean {
-    const info = md.media_info;
-    const timed = info?.[".tag"] === "metadata" && info.metadata?.time_taken && plausible(Date.parse(info.metadata.time_taken));
-    return !timed && !this.infoPending(r, md) && /\.jpe?g$/.test(r.path_lower as string) && rank(r.taken_source) < SOURCE_RANK.exif;
+    return r.kind === "photo" && !this.infoPending(r, md);
   }
 
-  // taken_at from the first source that has one: Dropbox's media info, the file's EXIF, a date in the file name, the
-  // file's modified time on the uploading device (unless that is after the upload), then the upload time.
-  private metaOutcome(r: Row, md: FileMetadata, exif: string | null): void {
+  // The EXIF dates of a file: its first bytes, and when the reader wants more of it (a HEIC keeps its Exif item where
+  // the encoder put it) up to EXIF_MORE_READS ranged reads of at most EXIF_MORE_BYTES. What cannot be read is no dates,
+  // not a failure; Dropbox's errors are thrown as ever.
+  private async readExif(dropbox: Dropbox, id: string): Promise<{ dates: ExifDates | null; calls: number }> {
+    const head = await dropbox.head(id, EXIF_BYTES);
+    const more: Chunk[] = [];
+    for (let calls = 1; ; calls++) {
+      const read = exifDates(head, more);
+      if (!read || !("need" in read)) return { dates: read, calls };
+      const [at, length] = read.need;
+      // A head shorter than asked for is the whole file: what it lacks is not there.
+      if (calls > EXIF_MORE_READS || length > EXIF_MORE_BYTES || (head.length < EXIF_BYTES && at >= head.length)) return { dates: null, calls };
+      more.push({ at, bytes: await dropbox.range(id, at, length) });
+    }
+  }
+
+  // Every source of a date is stored as it is found, then taken_at is the first of them in the owner's order (see capture.ts).
+  private metaOutcome(r: Row, md: FileMetadata, exif: ExifDates | null): void {
     const info = md.media_info;
     const tries = (r.meta_tries as number) + 1;
     if (this.infoPending(r, md)) {
@@ -804,29 +841,26 @@ export class Library extends DurableObject<Env> {
     }
     const media = info?.[".tag"] === "metadata" ? info.metadata : undefined;
     const fromInfo = media?.time_taken ? plausible(Date.parse(media.time_taken)) : null;
-    const clientModified = md.client_modified ?? (r.client_modified as string | null) ?? null;
-    const asClient = clientModified !== null && Date.parse(clientModified) <= Date.parse(r.server_modified as string) ? plausible(Date.parse(clientModified)) : null;
-    const candidates: [string | null, string][] = [
-      [fromInfo, "media_info"], [exif, "exif"], [dateFromName(r.path_lower as string), "filename"], [asClient, "client_modified"],
-      [plausible(Date.parse(r.server_modified as string)), "modified"],
-    ];
-    const [takenAt, source] = candidates.find(([t]) => t !== null) ?? candidates[candidates.length - 1];
     const positive = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n > 0 ? n : null);
     const lat = media?.location?.latitude;
     const lon = media?.location?.longitude;
     // 0,0 is what a missing fix is often written as; unknown stays NULL.
     const place = typeof lat === "number" && typeof lon === "number" && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat !== 0 || lon !== 0);
-    // What the runner already reported (EXIF) stays unless this source is better; a missing value keeps what is there.
-    const better = takenAt !== null && rank(source) >= rank(r.taken_source);
+    // What the runner already reported (EXIF) stays unless this read has it; a missing value keeps what is there.
+    const id = r.id as number;
+    const hash = (r.content_hash as string | null) ?? null;
     this.sql.exec(
       `UPDATE photos SET meta_state = 'done', meta_error = NULL, client_modified = COALESCE(?, client_modified),
-         taken_at = CASE WHEN ? THEN ? ELSE taken_at END, taken_source = CASE WHEN ? THEN ? ELSE taken_source END,
+         date_media_info = ?, date_filename = ?, date_exif_original = COALESCE(?, date_exif_original),
+         date_exif_digitized = COALESCE(?, date_exif_digitized), date_exif_modified = COALESCE(?, date_exif_modified),
+         exif_offset = COALESCE(?, exif_offset), date_gps = COALESCE(?, date_gps),
          lat = COALESCE(?, lat), lon = COALESCE(?, lon), width = COALESCE(?, width), height = COALESCE(?, height)
        WHERE id = ? AND content_hash IS ?`,
-      md.client_modified ?? null, better ? 1 : 0, takenAt, better ? 1 : 0, source, place ? lat : null, place ? lon : null,
-      positive(media?.dimensions?.width), positive(media?.dimensions?.height),
-      r.id as number, (r.content_hash as string | null) ?? null,
+      md.client_modified ?? null, fromInfo, dateFromName(r.path_lower as string), exif?.original ?? null, exif?.digitized ?? null, exif?.modified ?? null,
+      exif?.offset ?? null, exif?.gps ?? null, place ? lat : null, place ? lon : null,
+      positive(media?.dimensions?.width), positive(media?.dimensions?.height), id, hash,
     );
+    this.sql.exec(`UPDATE photos SET ${deriveDate(this.dateOrder())} WHERE id = ? AND content_hash IS ?`, id, hash);
   }
 
   // ---- the text index of rows that were there before it ----
@@ -876,6 +910,26 @@ export class Library extends DurableObject<Env> {
     const gone = ids.filter((id) => !back.has(id));
     if (gone.length) await this.env.BUCKET.delete(gone.flatMap(thumbKeys));
     this.sql.exec(`DELETE FROM r2_trash WHERE dropbox_id IN (${marks})`, ...ids);
+  }
+
+  // ---- the order of the date sources ----
+  private order: string[] | null = null;
+
+  dateOrder(): string[] {
+    return (this.order ??= completeOrder(JSON.parse(this.getState("date_order") ?? "[]")));
+  }
+
+  // The owner's order. Every dated photo takes its date from the first source in it that it has: no Dropbox call, one statement.
+  setDateOrder(value: unknown): string[] {
+    const order = completeOrder(value);
+    this.ctx.storage.transactionSync(() => {
+      this.setState("date_order", JSON.stringify(order));
+      const { at, source } = derived(order);
+      // Only the rows whose date changes are written: most keep theirs.
+      this.sql.exec(`UPDATE photos SET taken_at = ${at}, taken_source = ${source} WHERE taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`);
+    });
+    this.order = order;
+    return order;
   }
 
   // ---- exclusions ----
@@ -1304,6 +1358,7 @@ export class Library extends DurableObject<Env> {
       thumbs: counts.thumbs,
       meta: counts.meta,
       dates,
+      dateOrder: this.dateOrder(),
       faces: counts.faces,
       lastSyncAt: last === null ? null : Number(last),
       lastError: this.getState("last_error"),
@@ -1362,17 +1417,22 @@ export class Library extends DurableObject<Env> {
   }
 
   // The plain timeline: newest first by (taken_at, else server_modified), then id, in keyset pages; with `sort` "added",
-  // by server_modified (when it came to Dropbox) instead. `from` (inclusive) and `to` (exclusive) bound the taken date,
-  // whichever the sort; each is a date or a UTC time as ISO 8601.
+  // by server_modified (when it came to Dropbox) instead, or by one source of the date (see DATE_SOURCES), listing only
+  // the photos that have it. `from` (inclusive) and `to` (exclusive) bound what the sort is on; each is a date or a UTC
+  // time as ISO 8601.
   // `people` (person ids) keeps the photos with every one of them in it (`mode` "all") or any (`mode` "any").
   // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix).
   listPhotos(opts: {
     prefix: string | null; from?: string | null; to?: string | null; cursor: string | null; limit: number; people?: number[]; mode?: string | null;
     q?: string | null; sort?: string | null;
   }): PhotosResponse {
-    if (opts.sort && opts.sort !== "taken" && opts.sort !== "added") throw new Error("invalid sort");
-    const key = opts.sort === "added" ? "server_modified" : SORT_AT;
+    const sort = opts.sort || "taken";
+    // The column comes from a fixed table, never from the request.
+    const source = sort !== "modified" && Object.hasOwn(DATE_COLUMN, sort) ? DATE_COLUMN[sort] : null;
+    if (sort !== "taken" && sort !== "added" && !source) throw new Error("invalid sort");
+    const key = sort === "taken" ? SORT_AT : (source ?? "server_modified");
     const where = ["deleted_at IS NULL"];
+    if (source) where.push(`${source} IS NOT NULL`);
     const args: SqlStorageValue[] = [];
     if (opts.q) {
       // Words, all of which must appear in the caption, tags or path, the last as a prefix. Newest first, as ever.
@@ -1393,7 +1453,7 @@ export class Library extends DurableObject<Env> {
     for (const [name, op, value] of [["from", ">=", opts.from], ["to", "<", opts.to]] as const) {
       if (!value) continue;
       if (!/^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d)?Z?)?$/.test(value)) throw new Error(`invalid ${name}`);
-      where.push(`${SORT_AT} ${op} ?`);
+      where.push(`${key} ${op} ?`);
       args.push(value);
     }
     if (opts.prefix) {
@@ -1426,6 +1486,7 @@ export class Library extends DurableObject<Env> {
       lon: (r.lon as number | null) ?? null,
       serverModified: r.server_modified as string,
       clientModified: (r.client_modified as string | null) ?? null,
+      dates: { sources: Object.fromEntries(DATE_SOURCES.map((n) => [n, (r[DATE_COLUMN[n]] as string | null) ?? null])), exifOffset: (r.exif_offset as string | null) ?? null },
       thumbError: (r.error as string | null) ?? null,
       metaError: (r.meta_error as string | null) ?? null,
       caption: (r.caption as string | null) ?? null,

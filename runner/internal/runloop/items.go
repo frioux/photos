@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -281,22 +282,26 @@ func (r *Runner) render(ctx context.Context, it item) error {
 	if meta.Width > 0 && meta.Height > 0 {
 		args["width"], args["height"] = meta.Width, meta.Height
 	}
-	if plausibleTime(meta.TakenLocal) {
-		args["taken_at"] = meta.TakenLocal
+	// Every date the file carries goes up; the Worker decides which to trust.
+	sent := false
+	for k, v := range map[string]string{"exif_original": meta.ExifOriginal, "exif_digitized": meta.ExifDigitized, "exif_modified": meta.ExifModified} {
+		if plausibleTime(v) {
+			args[k], sent = v, true
+		}
+	}
+	if sent && meta.UTCOffset != "" {
+		args["exif_offset"] = meta.UTCOffset
+	}
+	if plausibleTime(strings.TrimSuffix(meta.GPSTime, "Z")) && strings.HasSuffix(meta.GPSTime, "Z") {
+		args["gps_time"] = meta.GPSTime
 	}
 	if g := meta.GPS; g != nil && (g.Lat != 0 || g.Lon != 0) && g.Lat >= -90 && g.Lat <= 90 && g.Lon >= -180 && g.Lon <= 180 {
 		args["lat"], args["lon"] = g.Lat, g.Lon
 	}
 	err = r.cloud.Call(ctx, "Finish", args, nil)
-	if _, ok := args["taken_at"]; ok && cloud.IsCode(err, "invalid") {
-		// The capture time is what the Worker most likely refuses; the size and place are kept.
-		r.log.Warn("the Worker refused the capture time; finishing without it", "photo", it.PhotoID, "err", err)
-		delete(args, "taken_at")
-		err = r.cloud.Call(ctx, "Finish", args, nil)
-	}
 	if cloud.IsCode(err, "invalid") && len(args) > 4 {
-		// Then any other metadata; the thumbnails are in place.
-		r.log.Warn("the Worker refused the EXIF; finishing without it", "photo", it.PhotoID, "err", err)
+		// The thumbnails are in place; never lose them over metadata.
+		r.log.Warn("the Worker refused the metadata; finishing without it", "photo", it.PhotoID, "err", err)
 		err = r.cloud.Call(ctx, "Finish", map[string]any{"kind": "render", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version}, nil)
 	}
 	if err != nil {
@@ -307,7 +312,7 @@ func (r *Runner) render(ctx context.Context, it item) error {
 	return nil
 }
 
-// plausibleTime is what the Worker accepts as a capture time: between 1990 and 24 hours from now.
+// plausibleTime is what the Worker accepts as an EXIF date: between 1990 and 24 hours from now.
 func plausibleTime(s string) bool {
 	t, err := time.Parse("2006-01-02T15:04:05", s)
 	return err == nil && t.Year() >= 1990 && t.Before(time.Now().Add(24*time.Hour))

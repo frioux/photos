@@ -9,9 +9,21 @@ export interface Filters {
   mode: "all" | "any";
   // Words to find in a photo's caption, tags, folders and file name (the last may be a prefix).
   q: string;
-  // Newest first by the date taken, or by the date added to Dropbox.
-  sort: "taken" | "added";
+  // Newest first by the best date ("taken"), by the date added to Dropbox, or by one source of the date (see SORTS).
+  sort: string;
 }
+
+// What the screens call each source of a photo's date (the API's `taken_source` names).
+export const DATE_LABELS: Record<string, string> = {
+  media_info: "Dropbox media info", exif_original: "EXIF original", exif_digitized: "EXIF digitized", exif_modified: "EXIF modified",
+  gps: "GPS time", filename: "File name", client_modified: "File modified", modified: "Added to Dropbox",
+};
+
+// The dates a timeline can be sorted (and bounded) by: the API's `sort` values, "taken" being the default.
+export const SORTS: [string, string][] = [
+  ["taken", "Best date"], ["added", DATE_LABELS.modified],
+  ...["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified"].map((k): [string, string] => [k, DATE_LABELS[k]]),
+];
 
 const DAY = /^\d{4}-\d\d-\d\d$/;
 // A real calendar day: 2019-13-01 and 2019-02-31 are not.
@@ -30,7 +42,7 @@ export function parseSearch(search: string): { filters: Filters; photo: number |
       people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
-      sort: q.get("sort") === "added" ? "added" : "taken",
+      sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
     },
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
   };
@@ -44,7 +56,7 @@ export function timelineUrl(f: Filters, photo: number | null = null): string {
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
   if (f.q.trim()) q.set("q", f.q.trim());
-  if (f.sort === "added") q.set("sort", "added");
+  if (f.sort !== "taken") q.set("sort", f.sort);
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
   return s ? `/?${s}` : "/";
@@ -67,7 +79,7 @@ export function apiQuery(f: Filters): string {
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1) q.set("mode", f.mode);
   if (f.q.trim()) q.set("q", f.q.trim());
-  if (f.sort === "added") q.set("sort", "added");
+  if (f.sort !== "taken") q.set("sort", f.sort);
   return q.toString();
 }
 

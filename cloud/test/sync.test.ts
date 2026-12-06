@@ -117,7 +117,7 @@ describe("change tracking", () => {
 
   it("resets the state of a file whose content changed, and only that file", async () => {
     await seeded();
-    await libraryRows("UPDATE photos SET thumb_state='done', meta_state='done', face_state='done', taken_at='2019-01-01T00:00:00Z', taken_source='media_info', width=10, lat=1.5");
+    await libraryRows("UPDATE photos SET thumb_state='done', meta_state='done', face_state='done', taken_at='2019-01-01T00:00:00Z', taken_source='media_info', date_media_info='2019-01-01T00:00:00Z', width=10, lat=1.5");
     fakeDropbox(page([file("a", "/Pics/a.jpg", "h2"), file("b", "/Pics/Trip/b.jpg", "h1")], "c2"));
     await sync();
     await settle();

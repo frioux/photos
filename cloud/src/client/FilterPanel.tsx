@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import type { FoldersResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { hasFilters, shortcut, span } from "./filters";
+import { hasFilters, shortcut, SORTS, span } from "./filters";
 import type { Filters } from "./filters";
 import { noFilters } from "./filters";
 import { PeoplePicker } from "./PeoplePicker";
@@ -75,13 +75,16 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
       {open && (
         <div class="panel stack">
           <div class="row">
-            <span class="muted">Sort by</span>
-            <button class={`btn small${filters.sort === "taken" ? " primary" : ""}`} aria-pressed={filters.sort === "taken"} onClick={() => set({ sort: "taken" })}>
-              Date taken
-            </button>
-            <button class={`btn small${filters.sort === "added" ? " primary" : ""}`} aria-pressed={filters.sort === "added"} onClick={() => set({ sort: "added" })}>
-              Date added
-            </button>
+            <label class="grow">
+              <span class="muted">Date</span>
+              <select class="input" value={filters.sort} onChange={(e) => set({ sort: (e.target as HTMLSelectElement).value })}>
+                {SORTS.map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
           <div class="row">
             <select class="input" value={year ?? ""} onChange={(e) => pickYear((e.target as HTMLSelectElement).value)} aria-label="Year">

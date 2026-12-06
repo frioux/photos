@@ -258,14 +258,24 @@ export class Dropbox {
 
   // The first `bytes` of the original (files/download honours Range). A server that ignores Range is read only as
   // far as `bytes`. A missing file is an ApiFailure with status 409.
-  async head(id: string, bytes: number): Promise<Uint8Array> {
+  head(id: string, bytes: number): Promise<Uint8Array> {
+    return this.range(id, 0, bytes);
+  }
+
+  // `length` bytes of the original from `start`: fewer if the file ends. A server that ignores Range sends the whole
+  // file: that is read only as far as `length` when it starts at 0, and otherwise is no answer (nothing, not a long read).
+  async range(id: string, start: number, length: number): Promise<Uint8Array> {
     for (let attempt = 0; ; attempt++) {
       const res = await http.fetch(`${CONTENT}/2/files/download`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${await this.accessToken()}`, "Dropbox-API-Arg": JSON.stringify({ path: id }), Range: `bytes=0-${bytes - 1}` },
+        headers: { Authorization: `Bearer ${await this.accessToken()}`, "Dropbox-API-Arg": JSON.stringify({ path: id }), Range: `bytes=${start}-${start + length - 1}` },
         signal: AbortSignal.timeout(DEADLINE_MS),
       });
-      if (res.status === 200 || res.status === 206) return readBytes(res, bytes, true);
+      if (res.status === 206 || (res.status === 200 && start === 0)) return readBytes(res, length, true);
+      if (res.status === 200) {
+        await res.body?.cancel();
+        return new Uint8Array();
+      }
       const text = await readCapped(res, 4096);
       if (res.status === 429) throw new RateLimited(retrySeconds(res, text));
       if (res.status === 416) return new Uint8Array(); // an empty file has no first bytes

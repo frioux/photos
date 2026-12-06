@@ -10,6 +10,8 @@ export interface Db {
   getState(key: string): string | null;
   setState(key: string, value: string | number | null): void;
   tx<T>(f: () => T): T;
+  // The owner's order of the date sources, complete.
+  dateOrder(): string[];
 }
 
 const DAY = 86_400_000;

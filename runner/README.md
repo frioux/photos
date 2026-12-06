@@ -12,7 +12,7 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | Package | Concern |
 | --- | --- |
 | `models` | registry of pinned model sets, resumable `.part` downloads, SHA-256 verify |
-| `decode` | JPEG/PNG/GIF/WebP/BMP/TIFF/HEIC to an upright RGBA; EXIF time (+offset), GPS, size |
+| `decode` | JPEG/PNG/GIF/WebP/BMP/TIFF/HEIC to an upright RGBA; EXIF dates (+offset, GPS clock), GPS, size |
 | `render` | `lg` (2048 px) and `sm` (640 px) JPEGs, Catmull-Rom resampling |
 | `ep` | ONNX Runtime init and the per-model execution-provider choice |
 | `faces` | SCRFD detection, 5-point alignment, embedding, 160 px crops, swappable recognition models |
@@ -112,8 +112,8 @@ go run . run [-kinds render,faces,reassign] [-faces buffalo_l] [-batch 8] [-work
 
 All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-json file` writes both).
 
-- `index`: per file `meta` (format, oriented size, EXIF orientation, capture time as written plus
-  `utc_offset` when present, GPS), `faces` (normalised 0..1 box and landmarks relative to the oriented
+- `index`: per file `meta` (format, oriented size, EXIF orientation, `exif_original`, `exif_digitized` and `exif_modified` as written,
+  `utc_offset` and `gps_time` (UTC) when present, GPS), `faces` (normalised 0..1 box and landmarks relative to the oriented
   image, det score, pixel size, optional embedding and crop file), `image_embedding`, `caption`, the
   model name+version+provider of each stage, and `timings_ms`. Faces are detected on the `lg` render,
   so the 40 px minimum applies at 2048 px long edge. Defaults: `-min-score 0.6`, `-min-size 40`.
@@ -207,8 +207,9 @@ starved and `next_at` also says when the quiet period of a wanted pass ends: the
 deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max-original-mb`.
 
 - `render`: `OriginalLink`, stream the original to a temp file, decode (HEIC included), render `lg` and
-  `sm`, `PUT` both, `Finish` with EXIF time, GPS and displayed size (a time or GPS the Worker would
-  refuse is left out; if `Finish` refuses the metadata anyway it is retried without it).
+  `sm`, `PUT` both, `Finish` with every EXIF date (`exif_original`, `exif_digitized`, `exif_modified`),
+  `exif_offset`, `gps_time`, GPS and displayed size (a date or GPS the Worker would refuse is left out; if
+  `Finish` answers `invalid` anyway it is retried with no metadata, so the thumbnails are never lost).
 - `faces`: `GET` the `lg` thumbnail, detect and embed, `StoreFaces`, `PUT` each crop, `Finish`.
 - Failures: a file that does not decode, is over the cap, or is gone from Dropbox is `permanent`;
   network errors, 5xx, `unavailable`, `internal` and everything else are temporary (the Worker's
