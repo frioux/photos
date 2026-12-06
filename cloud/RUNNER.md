@@ -405,3 +405,28 @@ which drops the runner's WebSocket; the runner reconnects on its own.
 - A Worker invocation has 128 MB of memory and a call a bounded CPU time: that is why pages and calls are capped.
 - `StoreFaces` is one transaction; a call that returns an error changed nothing.
 - Every download the runner makes needs a deadline and a size cap.
+
+## Typical faces of a person: `Representatives`
+
+You hold every embedding, so you know which faces are typical of a person. The Worker stores what you send as the faces it
+offers a user who wants to change a person's picture, and as the seeds of a rebuild; it never reads an embedding.
+
+**`Representatives`**: args `{"people": [{"person_id": 7, "faces": [501, 530, 502], "core": [501, 502]}]}`, at most **500**
+people a call. For each person:
+
+- `faces` (at most **12** face ids, most typical first): faces to suggest as the person's picture. Spread them over the years
+  so that a person who changed is shown at several ages, and leave out faces that are blurry, small or turned away.
+- `core` (at most **5** face ids): faces you are confident are one and the same individual, the most typical face and its
+  nearest look-alikes. A rebuild of a named person with no face a user placed keeps these (those still in the person) as seeds, and the
+  group that forms around them gets the person back, so a face that might be somebody else does not belong here.
+
+For each person that exists the Worker replaces both stored lists with the ids that are live faces of that person at that
+moment; other ids are dropped silently and a person who does not exist is skipped. An empty list clears it. The lists are
+checked again whenever they are read, because a face may have left the person since. Result: `{"stored": 480, "skipped": 20}`
+(`skipped` counts the people who do not exist). Errors: `invalid` for a list that is too long or an id that is not an integer.
+
+Send it for the people whose faces changed, after clustering and after the `reassign` pass, for example together with the
+similarity list. A person you have not sent gets a suggestion list of their sharpest faces (by detection score) from the Worker
+until you do. A user can also choose the picture; that face is then one a user placed, and it stays the person's picture
+while it is a live face of that person.
+

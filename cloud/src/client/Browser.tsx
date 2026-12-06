@@ -7,6 +7,7 @@ import { apiQuery, browseUrl, hasFilters, parseSearch, PERSON, PHOTOS } from "./
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
+import { choosePicture } from "./merge";
 import { faceUrl, forgetPeople, loadPeople } from "./people";
 import { PersonList, SelectedPeople } from "./PeoplePicker";
 import { go, navigate, useLocation } from "./router";
@@ -228,6 +229,19 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     onChanged?.();
     void fetchPage(null, true);
   };
+  const setAsPicture = async () => {
+    setActionError("");
+    try {
+      await choosePicture(person!, [...selected][0]);
+    } catch (e) {
+      setActionError(errorMessage(e));
+      return;
+    }
+    setSelected(new Set());
+    setSelecting(false);
+    onChanged?.();
+    void fetchPage(null, true);
+  };
   const ids = [...selected];
   // Confirm the chosen faces for the pinned person; with none pinned, where they already are (a face nobody has is skipped).
   const confirm = () => {
@@ -272,6 +286,11 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
             <button class="btn small clip" disabled={!confirmable} onClick={confirm}>
               {person !== undefined && personName ? `This is ${personName}` : "Confirm"}
             </button>
+            {person !== undefined && (
+              <button class="btn small" disabled={selected.size !== 1} onClick={() => void setAsPicture()}>
+                Use as picture
+              </button>
+            )}
             <button class="btn small" disabled={!selected.size} onClick={() => setPicking(!picking)} aria-expanded={picking}>
               Move to...
             </button>

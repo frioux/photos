@@ -6,7 +6,7 @@ import { FilterPanel } from "./FilterPanel";
 import { browseUrl, filterQuery, hasFilters, parseSearch, PEOPLE, PERSON } from "./filters";
 import type { Filters } from "./filters";
 import { PhotoViewer } from "./Lightbox";
-import { clearNotice, differentPair, FaceButton, mergePair, offerUndo, percent, RebuildControl, Side, undoChange, useUndone } from "./merge";
+import { ChangePicture, clearNotice, differentPair, FaceButton, mergePair, offerUndo, percent, RebuildControl, Side, undoChange, useUndone } from "./merge";
 import { Crop, PersonList, SelectedPeople, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
 import { go, navigate, useLocation } from "./router";
@@ -256,6 +256,7 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const [person, setPerson] = useState<PersonSummary | null>(null);
   const [error, setError] = useState("");
   const [merging, setMerging] = useState(false);
+  const [changing, setChanging] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
   // `version` loads the person and the look-alikes again; `listed` the faces.
@@ -343,6 +344,11 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
             <button class="btn small" onClick={() => void patch({ hidden: !person.hidden })}>
               {person.hidden ? "Show" : "Hide"}
             </button>
+            {person.coverFaceId !== null && (
+              <button class="btn small" aria-expanded={changing} onClick={() => (clearNotice(), setChanging(!changing))}>
+                Change picture
+              </button>
+            )}
             <button class="btn small" onClick={() => setMerging(true)}>
               Merge into...
             </button>
@@ -365,6 +371,13 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
               Cancel
             </button>
           </form>
+        )}
+        {edit && changing && (
+          <ChangePicture
+            id={id}
+            onCancel={() => setChanging(false)}
+            onDone={(p) => (setPerson(p), setChanging(false), setError(""), setListed((v) => v + 1))}
+          />
         )}
         {merging && (
           <section class="card stack">

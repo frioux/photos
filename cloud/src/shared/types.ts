@@ -214,6 +214,14 @@ export interface PersonSummary {
   coverFaceId: number | null;
 }
 
+// The faces to offer as a person's picture (GET /api/people/<id>/pictures), best first, and the one now.
+export interface PersonPictures {
+  cover: FaceRef | null;
+  faces: FaceRef[];
+  // The faces are the runner's choice of typical ones; false: only the sharpest, because it has not sent any yet.
+  fromRunner: boolean;
+}
+
 export interface PeopleResponse {
   // Named people (by name), then unnamed ones by size.
   people: PersonSummary[];

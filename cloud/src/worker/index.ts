@@ -206,7 +206,15 @@ route("GET", "/api/people/(\\d+)", async (request, env, [id]) => {
 route("PATCH", "/api/people/(\\d+)", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
   const body = await readJson(request);
-  return json(await library(env).patchPerson(Number(id), body.name, body.hidden));
+  return json(await library(env).patchPerson(Number(id), body.name, body.hidden, body.coverFaceId));
+});
+
+// The faces to offer as the person's picture, and the current one: { cover, faces, fromRunner } (see PersonPictures).
+route("GET", "/api/people/(\\d+)/pictures", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const pictures = await library(env).personPictures(Number(id));
+  if (!pictures) throw fail(404, "person not found");
+  return json(pictures);
 });
 
 // Body: { from: id | [ids] }. Each of `from` is merged into this person and deleted. Returns { person, entries }: the entries

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { BulkRebuildResult, FaceRef, MergeResult, PersonSummary, RebuildResult } from "../shared/types";
+import type { BulkRebuildResult, FaceRef, MergeResult, PersonPictures, PersonSummary, RebuildResult } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { faceUrl, forgetPeople, personLabel } from "./people";
 import { navigate, useLocation } from "./router";
@@ -151,6 +151,71 @@ export function RebuildControl({ ids, subject, label = "Rebuild", primary, onDon
         </button>
       </div>
     </div>
+  );
+}
+
+// ---- the picture ----
+
+// Makes a face the person's picture. The face is then one the user placed, so a rebuild keeps it.
+export async function choosePicture(personId: number, faceId: number): Promise<PersonSummary> {
+  clearNotice();
+  const p = await api<PersonSummary>("PATCH", `/api/people/${personId}`, { coverFaceId: faceId });
+  forgetPeople();
+  offerUndo("Picture changed.", []);
+  return p;
+}
+
+// The panel for changing a person's picture: the current one, then faces to pick from (tapping one sets it at once).
+// `onDone` gets the person as it is now.
+export function ChangePicture({ id, onDone, onCancel }: { id: number; onDone: (p: PersonSummary) => void; onCancel: () => void }) {
+  const [pictures, setPictures] = useState<PersonPictures | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api<PersonPictures>("GET", `/api/people/${id}/pictures`)
+      .then(setPictures)
+      .catch((e) => setError(errorMessage(e)));
+  }, [id]);
+  const pick = async (f: FaceRef) => {
+    setBusy(true);
+    setError("");
+    try {
+      onDone(await choosePicture(id, f.id));
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <section class="card stack picture">
+      <h2>Change picture</h2>
+      {error && <p class="error">{error}</p>}
+      {!pictures && !error && <p class="muted">Loading...</p>}
+      {pictures && (
+        <>
+          <div class="row center-y">
+            {pictures.cover ? <img class="current" src={faceUrl(pictures.cover.id)} alt="Current picture" draggable={false} /> : <span class="current crop empty" />}
+            <span class="muted grow">Current picture</span>
+          </div>
+          <h3>{pictures.fromRunner ? "Suggested" : "Sharpest faces"}</h3>
+          {pictures.faces.length === 0 && <p class="muted">No faces to suggest. Choose any face of this person with Select, then Use as picture.</p>}
+          <div class="picks">
+            {pictures.faces.map((f) => (
+              <button key={f.id} class="facebtn" disabled={busy} aria-label="Use this face as the picture" onClick={() => void pick(f)}>
+                <img src={faceUrl(f.id)} alt="" loading="lazy" draggable={false} />
+              </button>
+            ))}
+          </div>
+          <p class="muted">
+            {pictures.fromRunner ? "These are the most typical faces, from across the years. " : "Better suggestions come once the runner has looked at this person. "}
+            The picture is also what this person is rebuilt around, so choose a clear face that is really them. Any face can be chosen: select it on this page and tap Use as picture.
+          </p>
+        </>
+      )}
+      <button class="btn" disabled={busy} onClick={onCancel}>
+        Cancel
+      </button>
+    </section>
   );
 }
 

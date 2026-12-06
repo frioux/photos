@@ -1,6 +1,6 @@
-import type { BulkRebuildResult, MixedPerson, PeopleResponse, PersonSummary, PhotoFace, RebuildResult } from "../shared/types";
+import type { BulkRebuildResult, FaceRef, MixedPerson, PersonPictures, PeopleResponse, PersonSummary, PhotoFace, RebuildResult } from "../shared/types";
 import { oneLine } from "./http";
-import { int, invalid, list, num, obj, str } from "./rpc";
+import { int, invalid, list, num, obj, str, type Args } from "./rpc";
 
 type Row = Record<string, SqlStorageValue>;
 
@@ -49,13 +49,25 @@ const MIXED_MIN_TWICE = 3;
 const MIXED_MIN_SHARE = 0.02;
 // Most people one rebuild call takes.
 export const MAX_REBUILD = 200;
+// What Representatives takes: people a call, suggested pictures and core faces a person.
+export const MAX_REPRESENTATIVE_PEOPLE = 500;
+export const MAX_REPRESENTATIVES = 12;
+export const MAX_CORE = 5;
+// Suggested pictures when the runner has sent none: the sharpest faces.
+const SHARPEST = 8;
 
 export const FACE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT,
     hidden INTEGER NOT NULL DEFAULT 0,
-    cover_face_id INTEGER
+    cover_face_id INTEGER,
+    -- 1 while the cover is one a user chose (it stays while that face is live and in the person).
+    cover_chosen INTEGER NOT NULL DEFAULT 0,
+    -- Face ids as JSON, from the runner (Representatives): faces to suggest as the picture, most typical first, and a
+    -- few that are surely one individual, for rebuild seeds. Read only after checking each face is still in the person.
+    representatives TEXT,
+    core_faces TEXT
   );
   -- No foreign keys: the Library removes things in order, and a removed face stays as a marker (gone = 1, no
   -- embedding) until the runner has had time to hear of it.
@@ -457,21 +469,76 @@ export class FaceStore {
 
   // ---- people ----
 
-  // Gives each person a valid cover (their best face), and removes an unnamed person left with no faces.
+  // The ids of `stored` (JSON text of face ids, or null) that are live faces of person `id` now, in the stored order.
+  private liveOf(stored: unknown, id: number): number[] {
+    let wanted: unknown;
+    try {
+      wanted = typeof stored === "string" ? JSON.parse(stored) : [];
+    } catch {
+      wanted = [];
+    }
+    if (!Array.isArray(wanted) || !wanted.length) return [];
+    const live = new Set(this.db.rows(`SELECT id FROM faces WHERE person_id = ? AND gone = 0 AND id ${IN_LIST}`, id, JSON.stringify(wanted)).map((r) => r.id as number));
+    return wanted.filter((f): f is number => live.has(f as number));
+  }
+
+  // Gives each person a valid cover: a chosen one stays while it is live and theirs, else the first face the runner
+  // suggested that still is, else their sharpest face. Removes an unnamed person left with no faces.
   private touch(people: Set<number>): void {
     for (const id of people) {
-      const p = this.db.rows("SELECT name, cover_face_id FROM people WHERE id = ?", id)[0];
+      const p = this.db.rows("SELECT name, cover_face_id, representatives FROM people WHERE id = ?", id)[0];
       if (!p) continue;
       const ok = p.cover_face_id !== null && this.db.rows("SELECT 1 FROM faces WHERE id = ? AND person_id = ? AND gone = 0", p.cover_face_id as number, id).length > 0;
       if (ok) continue;
-      const best = this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id)[0];
-      if (best) this.db.rows("UPDATE people SET cover_face_id = ? WHERE id = ?", best.id as number, id);
+      const best = this.liveOf(p.representatives, id)[0] ?? (this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id)[0]?.id as number | undefined);
+      if (best !== undefined) this.db.rows("UPDATE people SET cover_face_id = ?, cover_chosen = 0 WHERE id = ?", best, id);
       else if (p.name === null) {
         this.db.rows("DELETE FROM people WHERE id = ?", id);
         this.db.rows("DELETE FROM face_rejections WHERE person_id = ?", id);
         this.forget(id);
-      } else this.db.rows("UPDATE people SET cover_face_id = NULL WHERE id = ?", id);
+      } else this.db.rows("UPDATE people SET cover_face_id = NULL, cover_chosen = 0 WHERE id = ?", id);
     }
+  }
+
+  // Representatives (the runner): replaces the suggested pictures and the core faces of each person that exists with the
+  // given faces that are live faces of that person now. Unknown people are skipped.
+  setRepresentatives(a: Args): { stored: number; skipped: number } {
+    const raw = list(a.people, "people", MAX_REPRESENTATIVE_PEOPLE).map((v, i) => {
+      const o = obj(v, `people[${i}]`);
+      const faces = (name: string, max: number) => list(o[name], `people[${i}].${name}`, max).map((f) => int(f, `people[${i}].${name}[]`));
+      return { person: int(o.person_id, `people[${i}].person_id`), faces: faces("faces", MAX_REPRESENTATIVES), core: faces("core", MAX_CORE) };
+    });
+    return this.db.tx(() => {
+      const owner = new Map(
+        this.db.rows(`SELECT id, person_id FROM faces WHERE gone = 0 AND id ${IN_LIST}`, JSON.stringify(raw.flatMap((p) => [...p.faces, ...p.core]))).map((r) => [r.id as number, r.person_id as number | null]),
+      );
+      let stored = 0;
+      for (const p of raw) {
+        if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", p.person).length) continue;
+        const mine = (ids: number[]) => JSON.stringify([...new Set(ids)].filter((f) => owner.get(f) === p.person));
+        this.db.rows("UPDATE people SET representatives = ?, core_faces = ? WHERE id = ?", mine(p.faces), mine(p.core), p.person);
+        stored++;
+      }
+      return { stored, skipped: raw.length - stored };
+    });
+  }
+
+  // The faces to offer as a person's picture and the current one: what the runner suggested that is still theirs, or,
+  // before it has sent any, their sharpest faces.
+  pictures(id: number): PersonPictures | null {
+    const p = this.db.rows("SELECT cover_face_id, representatives FROM people WHERE id = ?", id)[0];
+    if (!p) return null;
+    const refs = (list: number[]): FaceRef[] =>
+      list.length ? this.db.rows(`SELECT id, photo_id FROM faces WHERE id ${IN_LIST}`, JSON.stringify(list)).map((r) => ({ id: r.id as number, photoId: r.photo_id as number })) : [];
+    const order = (list: number[]) => {
+      const by = new Map(refs(list).map((r) => [r.id, r]));
+      return list.flatMap((f) => (by.has(f) ? [by.get(f)!] : []));
+    };
+    let ids = this.liveOf(p.representatives, id);
+    const fromRunner = ids.length > 0;
+    if (!fromRunner) ids = this.db.rows("SELECT id FROM faces f WHERE person_id = ? AND gone = 0 AND " + LIVE_PHOTO + " ORDER BY det_score DESC, id LIMIT ?", id, SHARPEST).map((r) => r.id as number);
+    const cover = p.cover_face_id === null ? [] : order([p.cover_face_id as number]);
+    return { cover: cover[0] ?? null, faces: order(ids), fromRunner };
   }
 
   // What is kept about the pairing of a person who is gone: their similarity pairs and "different people" decisions.
@@ -541,10 +608,16 @@ export class FaceStore {
 
   // Renames (an empty name clears it) and hides or shows.
   // A change asks for a reassign pass: who is named is what the runner's rule about moving faces rests on.
-  patchPerson(id: number, name: unknown, hidden: unknown, now: number): PersonSummary {
+  // `cover` is a face to make the person's picture. Choosing it is a user saying the face is this person: it is placed
+  // as `correct` places a face, and the cover stays while the face is live and in the person.
+  patchPerson(id: number, name: unknown, hidden: unknown, cover: unknown, now: number): PersonSummary {
     return this.db.tx(() => {
       const before = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", id)[0];
       if (!before) throw new Error("not found: person");
+      if (cover !== undefined) {
+        if (typeof cover !== "number" || !Number.isInteger(cover)) throw new Error("invalid coverFaceId");
+        if (!this.db.rows("SELECT 1 FROM faces WHERE id = ? AND person_id = ? AND gone = 0", cover, id).length) throw new Error("invalid: that face is not in this person");
+      }
       if (name !== undefined) {
         if (name !== null && typeof name !== "string") throw new Error("invalid name");
         const n = name === null ? "" : oneLine(name);
@@ -554,6 +627,10 @@ export class FaceStore {
       if (hidden !== undefined) {
         if (typeof hidden !== "boolean") throw new Error("invalid hidden");
         this.db.rows("UPDATE people SET hidden = ? WHERE id = ?", hidden ? 1 : 0, id);
+      }
+      if (typeof cover === "number") {
+        this.correct([cover], { personId: id }, now);
+        this.db.rows("UPDATE people SET cover_face_id = ?, cover_chosen = 1 WHERE id = ?", cover, id);
       }
       const after = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", id)[0];
       if (after.name !== before.name || after.hidden !== before.hidden) this.markReassign(now);
@@ -711,19 +788,24 @@ export class FaceStore {
 
   // Takes a mixed-up person apart: the faces a user did not place become unassigned (as a face nobody has placed
   // is), so the runner places them again; no "not this person" is recorded, because some are really this person.
-  // The faces a user placed stay. A named person is never deleted, and never left empty while it has a face: with no
-  // face a user placed it keeps its cover face (else its best) as the seed the runner's group forms around, still
-  // an automatic face. An unnamed person left with no faces is deleted. The released faces are logged, for Undo.
+  // The faces a user placed stay (a cover a user chose is one). A named person is never deleted, and never left empty
+  // while it has a face: with no face a user placed it keeps, as the seeds the runner's group forms around and still
+  // automatic faces, the core faces the runner sent that are still its (up to 5), else its cover face (else its best).
+  // An unnamed person left with no faces is deleted. The released faces are logged, for Undo.
   private release(id: number, rev: number, now: number, userId: string): { result: RebuildResult; entry: number | null } {
-    const p = this.db.rows("SELECT name, hidden, cover_face_id FROM people WHERE id = ?", id)[0];
-    let seed = -1;
+    const p = this.db.rows("SELECT name, hidden, cover_face_id, core_faces FROM people WHERE id = ?", id)[0];
+    let seeds: number[] = [];
     if (p.name !== null && !this.db.rows("SELECT 1 FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'user' LIMIT 1", id).length) {
-      const cover = p.cover_face_id === null ? [] : this.db.rows("SELECT id FROM faces WHERE id = ? AND person_id = ? AND gone = 0", p.cover_face_id as number, id);
-      const best = cover.length ? cover : this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id);
-      if (best.length) seed = best[0].id as number;
+      seeds = this.liveOf(p.core_faces, id).slice(0, MAX_CORE);
+      if (!seeds.length) {
+        const cover = p.cover_face_id === null ? [] : this.db.rows("SELECT id FROM faces WHERE id = ? AND person_id = ? AND gone = 0", p.cover_face_id as number, id);
+        const best = cover.length ? cover : this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 ORDER BY det_score DESC LIMIT 1", id);
+        seeds = best.map((r) => r.id as number);
+      }
     }
-    const released = this.db.rows("SELECT id FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id != ?", id, seed).map((r) => r.id as number);
-    this.db.rows("UPDATE faces SET person_id = NULL, assigned_by = NULL, assign_score = NULL, rev = ? WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id != ?", rev, id, seed);
+    const keep = JSON.stringify(seeds);
+    const released = this.db.rows(`SELECT id FROM faces WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id NOT ${IN_LIST}`, id, keep).map((r) => r.id as number);
+    this.db.rows(`UPDATE faces SET person_id = NULL, assigned_by = NULL, assign_score = NULL, rev = ? WHERE person_id = ? AND gone = 0 AND assigned_by = 'auto' AND id NOT ${IN_LIST}`, rev, id, keep);
     const kept = this.faceCount(id);
     const gone = kept === 0 && p.name === null;
     if (gone) {

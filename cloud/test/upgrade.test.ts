@@ -406,6 +406,7 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
     const names = (q: string) => rows(q).map((r) => r.name);
     expect(names("SELECT name FROM pragma_table_info('faces')")).toContain("model");
+    expect(names("SELECT name FROM pragma_table_info('people')")).toEqual(expect.arrayContaining(["cover_chosen", "representatives", "core_faces"]));
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["person_similarity", "person_different", "change_log", "people_changes"]));
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(
       expect.arrayContaining(["person_similarity_a", "person_similarity_b", "person_similarity_score", "person_different_b", "change_log_person"]),
@@ -446,6 +447,11 @@ it("upgrades git HEAD's people and faces tables in place: the model column, the 
     expect(fresh).toMatchObject({ name: null, faces: 5 });
     expect(rows("SELECT person_a, person_b FROM person_different")).toEqual([{ person_a: 1, person_b: fresh.id }]);
     expect((await call("PullFaces", { since: "", embeddings: false })).faces.find((f: { id: number }) => f.id === 3)).toMatchObject({ person_id: fresh.id, assigned_by: "auto", rejected: [1, 3] });
+
+    // The new columns work on the old rows: stored typical faces, and a chosen picture.
+    expect(await call("Representatives", { people: [{ person_id: 1, faces: [2, 1, 8], core: [1] }] })).toEqual({ stored: 1, skipped: 0 });
+    expect(lib.personPictures(1)).toMatchObject({ faces: [{ id: 2 }, { id: 1 }], fromRunner: true });
+    expect(lib.patchPerson(1, undefined, undefined, 2).coverFaceId).toBe(2);
 
     // Starting again on the upgraded database changes nothing.
     new Library(state, workerEnv);

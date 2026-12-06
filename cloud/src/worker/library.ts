@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  BulkRebuildResult, Change, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  BulkRebuildResult, Change, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -270,6 +270,13 @@ export class Library extends DurableObject<Env> {
       // Faces made before the model was kept per face report their photo's.
       const faceColumns = this.rows("SELECT name FROM pragma_table_info('faces')");
       if (faceColumns.length && !faceColumns.some((r) => r.name === "model")) this.sql.exec("ALTER TABLE faces ADD COLUMN model TEXT");
+      // People made before covers could be chosen and the runner sent typical faces.
+      const peopleColumns = new Set(this.rows("SELECT name FROM pragma_table_info('people')").map((r) => r.name));
+      if (peopleColumns.size) {
+        for (const [col, ddl] of [["cover_chosen", "INTEGER NOT NULL DEFAULT 0"], ["representatives", "TEXT"], ["core_faces", "TEXT"]]) {
+          if (!peopleColumns.has(col)) this.sql.exec(`ALTER TABLE people ADD COLUMN ${col} ${ddl}`);
+        }
+      }
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
       if (attention && !String(attention.sql).includes("caption_state")) this.sql.exec("DROP INDEX photos_attention");
@@ -1063,6 +1070,7 @@ export class Library extends DurableObject<Env> {
     Assign: (a) => this.faces.assign(list(a.assignments, "assignments", MAX_ASSIGNMENTS)),
     Clusters: (a) => this.faces.clusters(list(a.groups, "groups", MAX_GROUPS) as unknown[][]),
     Report: (a) => this.report(a),
+    Representatives: (a) => this.faces.setRepresentatives(a),
     SimilarityReplace: (a) => this.merging.replaceSimilarity(a),
     PullDifferent: (a) => {
       const since = a.since === undefined || a.since === null ? "" : typeof a.since === "string" ? a.since : invalidArg("since");
@@ -1325,10 +1333,14 @@ export class Library extends DurableObject<Env> {
     return this.faces.person(id);
   }
 
-  patchPerson(id: number, name: unknown, hidden: unknown): PersonSummary {
-    const person = this.faces.patchPerson(id, name, hidden, Date.now());
+  patchPerson(id: number, name: unknown, hidden: unknown, coverFaceId: unknown): PersonSummary {
+    const person = this.faces.patchPerson(id, name, hidden, coverFaceId, Date.now());
     this.nudgeRunner();
     return person;
+  }
+
+  personPictures(id: number): PersonPictures | null {
+    return this.faces.pictures(id);
   }
 
   mergePeople(target: number, from: number[], userId: string): MergeResult {
