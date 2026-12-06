@@ -6,6 +6,7 @@ import { apiQuery, hasFilters, parseSearch, timelineUrl } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout } from "./layout";
 import { Lightbox } from "./Lightbox";
+import { useDebounced } from "./hooks";
 import { SelectedPeople } from "./PeoplePicker";
 import { go, navigate, useLocation } from "./router";
 
@@ -32,6 +33,28 @@ function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: nu
       )}
       {photo.kind === "video" && <span class="badge">&#9654; video</span>}
     </button>
+  );
+}
+
+// How long typing pauses before the search runs.
+const SEARCH_DELAY = 350;
+
+// The search box. What is typed reaches the URL (and so the list) after a pause; a search that arrives from outside, a
+// tag tapped in the lightbox or the back button, replaces what is shown.
+function SearchBox({ q, onSearch }: { q: string; onSearch: (q: string) => void }) {
+  const [text, setText] = useState(q);
+  useEffect(() => setText(q), [q]);
+  const typed = useDebounced(text, SEARCH_DELAY);
+  useEffect(() => {
+    if (typed.trim() !== q.trim()) onSearch(typed);
+  }, [typed]);
+  return (
+    <form class="search" role="search" onSubmit={(e) => (e.preventDefault(), onSearch(text))}>
+      <input
+        class="input" type="search" enterkeyhint="search" placeholder="Search captions, tags and folders" aria-label="Search" maxLength={200}
+        autocomplete="off" autocapitalize="off" spellcheck={false} value={text} onInput={(e) => setText((e.target as HTMLInputElement).value)}
+      />
+    </form>
   );
 }
 
@@ -90,6 +113,7 @@ export function Timeline({ user }: { user: User }) {
     navigate(timelineUrl(filters, data.photos[index].id));
   };
   const setFilters = (f: Filters) => navigate(timelineUrl(f), true);
+  const setQuery = (q: string) => navigate(timelineUrl({ ...filters, q }), true);
 
   return (
     <div class="screen wide">
@@ -106,6 +130,7 @@ export function Timeline({ user }: { user: User }) {
           {user.name}
         </a>
       </header>
+      <SearchBox q={filters.q} onSearch={setQuery} />
       <SelectedPeople filters={filters} onChange={setFilters} />
       <div
         class="scroll grid"
@@ -141,7 +166,7 @@ export function Timeline({ user }: { user: User }) {
           )}
           {data.loading && !data.error && <p class="muted">Loading...</p>}
           {!data.loading && !data.error && data.photos.length === 0 && (
-            <p class="muted">{hasFilters(filters) ? "No photos match these filters." : "No photos yet. Link Dropbox from the account screen and wait for the first crawl."}</p>
+            <p class="muted">{hasFilters(filters) || filters.q.trim() ? "No photos match." : "No photos yet. Link Dropbox from the account screen and wait for the first crawl."}</p>
           )}
         </div>
       </div>
@@ -153,6 +178,7 @@ export function Timeline({ user }: { user: User }) {
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
           onMove={(id) => navigate(timelineUrl(filters, id), true)}
+          onSearch={(q) => (setOpen(false), navigate(timelineUrl({ ...filters, q })))}
           onClose={() => (open ? (setOpen(false), history.back()) : navigate(timelineUrl(filters), true))}
         />
       )}

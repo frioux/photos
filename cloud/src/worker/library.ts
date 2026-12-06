@@ -10,6 +10,7 @@ import {
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { base64url, type Env } from "./http";
 import { dateFromName, DAY, plausible, rank } from "./capture";
+import { CAPTION_SCHEMA, Captions, ftsQuery } from "./captions";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, PULL_DEFAULT, PULL_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
 import { thumbVersion, Work, WORK_INDEXES } from "./work";
@@ -38,6 +39,7 @@ const META_WAIT = 10 * 60_000;
 // R2 objects deleted per alarm (two keys per photo).
 const TRASH_UNIT = 100;
 const FAILED_LISTED = 50;
+const FTS_UNIT = 5000;
 const MAX_FOLDERS = 1000;
 // A runner with no socket that has not reported for this long (s) is taken to be asleep; one with a socket is live
 // while it has given a sign of life (a ping, or the socket's opening) within LIVE ms.
@@ -112,6 +114,7 @@ export class Library extends DurableObject<Env> {
   private client: { sealed: string; dropbox: Dropbox } | null = null;
   private faces = new FaceStore(this.db());
   private work = new Work(this.db(), this.env.BUCKET, this.faces);
+  private captions = new Captions(this.db(), this.env.BUCKET, () => this.env.ANTHROPIC_API_KEY);
   // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
   private runnerWork = false;
 
@@ -162,7 +165,14 @@ export class Library extends DurableObject<Env> {
           face_tries INTEGER NOT NULL DEFAULT 0,
           face_after INTEGER NOT NULL DEFAULT 0,
           face_error TEXT,
-          face_model TEXT
+          face_model TEXT,
+          caption_state TEXT NOT NULL DEFAULT 'pending',
+          caption_tries INTEGER NOT NULL DEFAULT 0,
+          caption_after INTEGER NOT NULL DEFAULT 0,
+          caption_error TEXT,
+          caption_model TEXT,
+          caption TEXT,
+          tags TEXT
         );
         -- Photos whose R2 thumbnails are to be deleted (purged, or under a new exclude prefix).
         CREATE TABLE IF NOT EXISTS r2_trash (dropbox_id TEXT PRIMARY KEY);
@@ -180,6 +190,9 @@ export class Library extends DurableObject<Env> {
         ["render_state", "TEXT NOT NULL DEFAULT 'pending'"], ["render_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["render_after", "INTEGER NOT NULL DEFAULT 0"], ["render_error", "TEXT"],
         ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
+        // The captions (see captions.ts): the same four columns, the model, and what it said (tags are JSON).
+        ["caption_state", "TEXT NOT NULL DEFAULT 'pending'"], ["caption_tries", "INTEGER NOT NULL DEFAULT 0"],
+        ["caption_after", "INTEGER NOT NULL DEFAULT 0"], ["caption_error", "TEXT"], ["caption_model", "TEXT"], ["caption", "TEXT"], ["tags", "TEXT"],
       ]) {
         if (!have.has(col)) this.sql.exec(`ALTER TABLE photos ADD COLUMN ${col} ${ddl}`);
       }
@@ -189,18 +202,29 @@ export class Library extends DurableObject<Env> {
         this.sql.exec("UPDATE photos SET thumb_state = 'unsupported' WHERE kind = 'video' AND thumb_state = 'pending'");
         if (this.getState("listing_gen") !== null) this.setState("want_sync", 1);
       }
+      // The index of the photos in need of attention was made before captions: it is made again to include them.
+      const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
+      if (attention && !String(attention.sql).includes("caption_state")) this.sql.exec("DROP INDEX photos_attention");
+      const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_failed;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
-          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed');
+          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
         ${WORK_INDEXES}
         ${FACE_SCHEMA}
+        ${CAPTION_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
+      // The text index of a Library made before it existed is filled in by the alarm, a bounded unit at a time.
+      const top = this.rows("SELECT MAX(id) AS id FROM photos")[0].id as number | null;
+      if (!hadText && top !== null) {
+        this.setState("fts_backfill", JSON.stringify({ at: 0, max: top }));
+        await this.wake();
+      }
     });
   }
 
@@ -322,17 +346,25 @@ export class Library extends DurableObject<Env> {
       console.error(e);
       delay = 60_000;
     }
+    // The text index of old rows, and the captions: neither needs Dropbox, and neither is held up by its limits.
+    try {
+      this.ftsBackfill();
+      await this.captions.step();
+    } catch (e) {
+      console.error(e);
+      delay = Math.max(delay, 60_000);
+    }
     this.flushWake();
     // An alarm handler that throws is retried a few times and then dropped: always finish by arming it.
-    const next = this.nextWorkAt();
-    if (next !== null) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + delay));
+    const wanted = [this.nextWorkAt(), this.captions.nextAt()].filter((x): x is number => x !== null);
+    if (wanted.length) await this.ctx.storage.setAlarm(Math.max(Math.min(...wanted), Date.now() + delay));
   }
 
   // When the alarm should next run: now while a sync, clean-up, thumbnail or metadata unit is waiting, later when
   // the only work is media info Dropbox asked to be re-requested; null when nothing is left.
   private nextWorkAt(): number | null {
     const now = Date.now();
-    if (this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
+    if (this.getState("fts_backfill") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
     if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
     if (this.rows("SELECT 1 FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL LIMIT 1").length) return now;
     const meta = this.rows("SELECT meta_after FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL ORDER BY meta_after LIMIT 1")[0];
@@ -401,9 +433,9 @@ export class Library extends DurableObject<Env> {
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, seen_gen)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error"].map(keep).join(", ")},
-         ${["meta_state", "face_state", "render_state"].map(redo).join(", ")},
-         ${["meta_tries", "meta_after", "render_tries", "render_after", "face_tries", "face_after"].map(zero).join(", ")},
+         ${["taken_at", "taken_source", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
+         ${["meta_state", "face_state", "render_state", "caption_state"].map(redo).join(", ")},
+         ${["meta_tries", "meta_after", "render_tries", "render_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
@@ -641,6 +673,38 @@ export class Library extends DurableObject<Env> {
     );
   }
 
+  // ---- the text index of rows that were there before it ----
+  // A bounded unit of photos at a time, up to ~3 s per alarm. New and changed rows are kept by triggers.
+  private ftsBackfill(): void {
+    const state = JSON.parse(this.getState("fts_backfill") ?? "null") as { at: number; max: number } | null;
+    if (!state) return;
+    const deadline = Date.now() + 3000;
+    let at = state.at;
+    while (Date.now() < deadline) {
+      const last = this.rows("SELECT MAX(id) AS id FROM (SELECT id FROM photos WHERE id > ? AND id <= ? ORDER BY id LIMIT ?)", at, state.max, FTS_UNIT)[0].id as number | null;
+      if (last === null) {
+        this.setState("fts_backfill", null);
+        return;
+      }
+      this.sql.exec(
+        `INSERT INTO photo_text (rowid, caption, tags, path)
+         SELECT id, COALESCE(caption, ''), COALESCE(tags, ''), path_display FROM photos
+         WHERE id > ? AND id <= ? AND NOT EXISTS (SELECT 1 FROM photo_text WHERE rowid = photos.id)`,
+        at, last,
+      );
+      at = last;
+      this.setState("fts_backfill", JSON.stringify({ at, max: state.max }));
+    }
+  }
+
+  // ---- captions ----
+  // The cap on photos sent to be captioned per UTC day (0 pauses the stage).
+  async setCaptionCap(perDay: unknown): Promise<number> {
+    const n = this.captions.setCap(perDay);
+    await this.ctx.storage.setAlarm(Date.now());
+    return n;
+  }
+
   // ---- R2 clean-up ----
   private async trashStep(): Promise<void> {
     const crops = this.rows("SELECT face_id FROM face_trash LIMIT ?", TRASH_UNIT).map((r) => r.face_id as number);
@@ -690,7 +754,10 @@ export class Library extends DurableObject<Env> {
     Claim: (a) => this.work.claim(a),
     Finish: async (a) => {
       const r = await this.work.finish(a);
-      if (a.kind === "render") this.runnerWork = true; // faces can be claimed now
+      if (a.kind === "render") {
+        this.runnerWork = true; // faces can be claimed now
+        if (this.captions.enabled()) await this.wake(); // and a caption can be asked for
+      }
       return r;
     },
     Fail: (a) => this.work.fail(a),
@@ -913,9 +980,10 @@ export class Library extends DurableObject<Env> {
       runner: this.runnerStatus(),
       queues: this.work.depths({ render: renderFailed, faces: counts.faces.failed ?? 0 }),
       people: this.faces.stats(),
+      captions: this.captions.status(),
       failed: this.rows(
-        `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, error, meta_error, render_error, face_error FROM photos
-         WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed')
+        `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, caption_state, error, meta_error, render_error, face_error, caption_error FROM photos
+         WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
          ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
@@ -923,6 +991,7 @@ export class Library extends DurableObject<Env> {
         ...(r.meta_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "metadata" as const, error: (r.meta_error as string | null) ?? "failed" }] : []),
         ...(r.render_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "render" as const, error: (r.render_error as string | null) ?? "failed" }] : []),
         ...(r.face_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "faces" as const, error: (r.face_error as string | null) ?? "failed" }] : []),
+        ...(r.caption_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "captions" as const, error: (r.caption_error as string | null) ?? "failed" }] : []),
       ]).slice(0, FAILED_LISTED),
     };
   }
@@ -944,24 +1013,38 @@ export class Library extends DurableObject<Env> {
          face_error = CASE WHEN face_state = 'failed' THEN NULL ELSE face_error END,
          face_tries = CASE WHEN face_state = 'failed' THEN 0 ELSE face_tries END,
          face_after = CASE WHEN face_state = 'failed' THEN 0 ELSE face_after END,
-         face_state = CASE WHEN face_state = 'failed' THEN 'pending' ELSE face_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed') RETURNING id`,
+         face_state = CASE WHEN face_state = 'failed' THEN 'pending' ELSE face_state END,
+         caption_error = CASE WHEN caption_state = 'failed' THEN NULL ELSE caption_error END,
+         caption_tries = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_tries END,
+         caption_after = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_after END,
+         caption_state = CASE WHEN caption_state = 'failed' THEN 'pending' ELSE caption_state END
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed') RETURNING id`,
     ).length;
     if (changed) this.nudgeRunner();
     this.setState("work_failures", null);
     this.setState("work_stopped", null);
-    if (this.getState("refresh_token")) await this.ctx.storage.setAlarm(Date.now());
+    this.setState("caption_next_at", null);
+    if (this.getState("refresh_token") || this.captions.enabled()) await this.ctx.storage.setAlarm(Date.now());
     return changed;
   }
 
   // The plain timeline: newest first by (taken_at, else server_modified), then id, in keyset pages.
   // `from` (inclusive) and `to` (exclusive) bound the sort date; each is a date or a UTC time as ISO 8601.
   // `people` (person ids) keeps the photos with every one of them in it (`mode` "all") or any (`mode` "any").
+  // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix).
   listPhotos(opts: {
     prefix: string | null; from?: string | null; to?: string | null; cursor: string | null; limit: number; people?: number[]; mode?: string | null;
+    q?: string | null;
   }): PhotosResponse {
     const where = ["deleted_at IS NULL"];
     const args: SqlStorageValue[] = [];
+    if (opts.q) {
+      // Words, all of which must appear in the caption, tags or path, the last as a prefix. Newest first, as ever.
+      const match = ftsQuery(opts.q);
+      if (match === null) return { photos: [], nextCursor: null };
+      where.push("id IN (SELECT rowid FROM photo_text WHERE photo_text MATCH ?)");
+      args.push(match);
+    }
     if (opts.people?.length) {
       const mode = opts.mode ?? "all";
       if (mode !== "all" && mode !== "any") throw new Error("invalid mode");
@@ -1008,6 +1091,8 @@ export class Library extends DurableObject<Env> {
       serverModified: r.server_modified as string,
       thumbError: (r.error as string | null) ?? null,
       metaError: (r.meta_error as string | null) ?? null,
+      caption: (r.caption as string | null) ?? null,
+      tags: r.tags ? (JSON.parse(r.tags as string) as string[]) : [],
       faces: this.faces.photoFaces(id),
     };
   }

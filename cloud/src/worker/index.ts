@@ -113,9 +113,20 @@ route("GET", "/api/photos", async (request, env) => {
     return json(
       await library(env).listPhotos({
         prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null, cursor: q.get("cursor") || null, limit,
-        people: peopleParam(q.get("people")), mode: q.get("mode"),
+        people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null,
       }),
     );
+  } catch (e) {
+    throw libraryFailure(e);
+  }
+});
+
+// The owner sets how many photos per UTC day may be sent to Anthropic to be captioned (0 pauses it). Body: { perDay }.
+route("PUT", "/api/captions/cap", async (request, env) => {
+  await requireUser(request, env, "owner");
+  const { perDay } = await readJson(request);
+  try {
+    return json({ perDay: await library(env).setCaptionCap(perDay) });
   } catch (e) {
     throw libraryFailure(e);
   }

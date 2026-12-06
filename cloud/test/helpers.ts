@@ -3,6 +3,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
 import worker from "../src/worker/index";
 import type { Directory } from "../src/worker/directory";
+import { llm } from "../src/worker/captions";
 import { http, encryptSecret } from "../src/worker/dropbox";
 import type { Entry, Page } from "../src/worker/dropbox";
 import { sha256Hex, type Env } from "../src/worker/http";
@@ -33,12 +34,16 @@ export async function reset(): Promise<void> {
     for (const t of ["users", "credentials", "challenges", "sessions", "invites"]) state.storage.sql.exec(`DELETE FROM ${t}`);
   });
   await runInDurableObject(libraryStub(), async (_l: Library, state) => {
-    for (const t of ["photos", "sync_state", "exclude_prefixes", "r2_trash", "people", "faces", "face_rejections", "face_trash", "runner_report"]) state.storage.sql.exec(`DELETE FROM ${t}`);
+    for (const t of ["photos", "sync_state", "exclude_prefixes", "r2_trash", "people", "faces", "face_rejections", "face_trash", "runner_report", "caption_batches", "caption_batch_photos", "caption_usage"]) state.storage.sql.exec(`DELETE FROM ${t}`);
     await state.storage.deleteAlarm();
   });
   const stored = await workerEnv.BUCKET.list();
   if (stored.objects.length) await workerEnv.BUCKET.delete(stored.objects.map((o) => o.key));
   http.fetch = () => Promise.reject(new Error("unexpected Dropbox call"));
+  llm.fetch = () => Promise.reject(new Error("unexpected Anthropic call"));
+  llm.maxRetries = 0;
+  // The caption stage is off unless a test turns it on.
+  await runInDurableObject(libraryStub(), (l: Library) => void delete (l as unknown as { env: Env }).env.ANTHROPIC_API_KEY);
 }
 
 export const cred = (id: string) => ({ id, publicKey: new Uint8Array([1]), counter: 0, transports: [] });

@@ -69,7 +69,7 @@ runner when claimed. Kinds:
 | `faces` | the photo has a thumbnail (`done`) and its faces are `pending` | reads the `lg` thumbnail, detects and embeds faces, uploads crops |
 | `reassign` | not a photo: library-wide, wanted after users correct faces | recomputes automatic assignments over everything it holds (below) |
 
-Videos are in no queue. Later kinds (`embed`, `caption`) will be more entries of the same shape.
+Videos are in no queue. A later kind (`embed`, image embeddings) will be one more entry of the same shape. Captions are not the runner's: the Worker makes them (see `README.md`).
 
 ### `Claim`
 

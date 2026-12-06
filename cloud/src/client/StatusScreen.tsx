@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { QueueDepth, Status, User, WorkState } from "../shared/types";
+import type { CaptionStatus, QueueDepth, Status, User, WorkState } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -37,6 +37,93 @@ function Queue({ title, q }: { title: string; q: QueueDepth }) {
   );
 }
 
+const dollars = (n: number) => `$${n.toFixed(n < 1 ? 4 : 2)}`;
+
+// Captions from Claude Haiku (sent in batches by the Worker): progress, spend, and the daily cap the owner can change.
+function Captions({ c, owner, onChanged }: { c: CaptionStatus; owner: boolean; onChanged: () => Promise<void> }) {
+  const [cap, setCap] = useState(String(c.perDay));
+  useEffect(() => setCap(String(c.perDay)), [c.perDay]);
+  const save = useAction(async () => {
+    await api("PUT", "/api/captions/cap", { perDay: Number(cap) });
+    await onChanged();
+  });
+  if (!c.enabled) {
+    return (
+      <section class="card">
+        <h2>Captions</h2>
+        <p class="muted">Off. They start when the ANTHROPIC_API_KEY secret is set.</p>
+      </section>
+    );
+  }
+  const valid = /^[0-9]{1,8}$/.test(cap) && Number(cap) !== c.perDay;
+  return (
+    <>
+      <Counts title="Captions" counts={c.counts} />
+      <section class="card stack">
+        <h2>Caption batches</h2>
+        <ul class="kv">
+          <li>
+            <span>Ready for the next batch</span>
+            <b>{count(c.queued)}</b>
+          </li>
+          <li>
+            <span>
+              In {count(c.batches)} open {c.batches === 1 ? "batch" : "batches"} at Anthropic
+            </span>
+            <b>{count(c.inBatch)}</b>
+          </li>
+          {c.waiting > 0 && (
+            <li>
+              <span>Waiting to retry</span>
+              <b>{count(c.waiting)}</b>
+            </li>
+          )}
+          <li>
+            <span>Sent today (UTC), of the cap</span>
+            <b>
+              {count(c.today)} of {count(c.perDay)}
+            </b>
+          </li>
+        </ul>
+        {c.capReached && <p class="error">The daily cap is reached: no more photos are sent until tomorrow (UTC) or the cap is raised.</p>}
+        {c.error && <p class="error">{c.error}</p>}
+        {owner && (
+          <form class="cap-form" onSubmit={(e) => (e.preventDefault(), valid && void save.run())}>
+            <label for="cap">Photos per day</label>
+            <input id="cap" class="input" inputMode="numeric" value={cap} onInput={(e) => setCap((e.target as HTMLInputElement).value)} />
+            <button class="btn small" disabled={!valid || save.busy}>
+              Set
+            </button>
+            <span class="muted">0 pauses captions</span>
+          </form>
+        )}
+        {save.error && <p class="error">{save.error}</p>}
+        <h3>Spend</h3>
+        <ul class="kv">
+          <li>
+            <span>Answers received</span>
+            <b>{count(c.messages)}</b>
+          </li>
+          <li>
+            <span>Tokens in / out</span>
+            <b>
+              {count(c.inputTokens)} / {count(c.outputTokens)}
+            </b>
+          </li>
+          <li>
+            <span>Per photo, in / out</span>
+            <b>{c.avgInputTokens === null ? "not yet known" : `${count(Math.round(c.avgInputTokens))} / ${count(Math.round(c.avgOutputTokens ?? 0))}`}</b>
+          </li>
+          <li>
+            <span>Estimated cost (batch price)</span>
+            <b>{dollars(c.costUsd)}</b>
+          </li>
+        </ul>
+      </section>
+    </>
+  );
+}
+
 export function StatusScreen({ user }: { user: User }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
@@ -51,7 +138,7 @@ export function StatusScreen({ user }: { user: User }) {
 
   useEffect(() => void load(), []);
   // Work in progress is worth watching (while the page is on screen); otherwise the refresh button will do.
-  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) + status.queues.render.leased + status.queues.faces.leased > 0);
+  const working = !!status && (status.crawling || (status.thumbs.pending ?? 0) + (status.meta.pending ?? 0) + status.queues.render.leased + status.queues.faces.leased + status.captions.inBatch + status.captions.queued > 0);
   useEffect(() => {
     if (!working) return;
     const t = setInterval(() => document.visibilityState === "visible" && void load(), 10_000);
@@ -62,7 +149,7 @@ export function StatusScreen({ user }: { user: User }) {
     await api("POST", "/api/status/retry");
     await load();
   });
-  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.faces.failed ?? 0);
+  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.faces.failed ?? 0) + (status?.captions.counts.failed ?? 0);
 
   return (
     <div class="screen">
@@ -179,6 +266,7 @@ export function StatusScreen({ user }: { user: User }) {
               </ul>
             </section>
             <Counts title="Faces" counts={status.faces} />
+            <Captions c={status.captions} owner={user.role === "owner"} onChanged={load} />
             <section class="card">
               <h2>People</h2>
               <ul class="kv">

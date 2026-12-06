@@ -169,3 +169,12 @@ select.input { appearance: auto; }
 .lightbox .facepanel .btn, .lightbox .facepanel .item { color: #fff; background: #2a2d34; border-color: #343843; }
 .lightbox .facepanel .item.folder { background: none; }
 .lightbox .link { color: #6db3ff; }
+
+/* ---- search and captions ---- */
+.search { flex: none; padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); }
+.search .input { font-size: 16px; } /* 16px keeps iOS Safari from zooming the page when the box is focused */
+.lightbox .caption { margin: 2px 0; font-size: 15px; line-height: 1.35; }
+.lightbox .qtags { display: flex; flex-wrap: wrap; gap: 6px; }
+.lightbox .qtag { min-height: 32px; padding: 0 12px; border-radius: 16px; border: 0; background: #2a2d34; color: #cfe4ff; font: inherit; font-size: 13px; cursor: pointer; }
+.cap-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cap-form .input { width: 8em; flex: none; }

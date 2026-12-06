@@ -29,6 +29,7 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 | `DROPBOX_APP_KEY` | The app key from the Dropbox app console. |
 | `DROPBOX_APP_SECRET` | The app secret. Also verifies webhook signatures. |
 | `RUNNER_TOKEN` | Any long random string. The home runner's bearer token for `/runner/*`; unset, those routes refuse everything. See `RUNNER.md`. |
+| `ANTHROPIC_API_KEY` | An Anthropic API key. Turns on captions (below); unset, the caption stage is off, the status screen says so, and nothing is ever sent to Anthropic. |
 
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
@@ -89,3 +90,49 @@ test/upgrade.test.ts runs that path. `GET /api/people`, `PATCH /api/people/{id}`
 `GET /api/people/{id}/faces`, `PATCH /api/faces[/{id}]` (editor or owner), `GET /face/<id>` (crops), `GET /api/photos?people=1,2&mode=all|any`.
 The alarm's work loop: after the sync and clean-up steps it runs thumbnail and metadata units concurrently (one thumbnail
 batch in flight, four metadata lanes) until `workBudgetMs` (20 s) is spent, nothing is left or a step fails.
+
+## Captions and text search
+
+Each photo with a thumbnail gets a caption (one or two plain sentences on what is visibly there, no names) and 5 to 15
+lowercase tags from Claude Haiku 5.5 (`claude-haiku-5-5`). The Worker does it, not the runner, so new photos are captioned
+while the home machine sleeps, and **the 640 px thumbnail of every photo is sent to Anthropic**. Set the secret before
+deploying (`wrangler secret put ANTHROPIC_API_KEY`); `src/worker/captions.ts` is the whole stage.
+
+- **Batches.** Requests go through the Message Batches API at half price (usually done in under an hour, at most 24). The
+  `sm` JPEG from R2 is sent as a base64 image block with `output_config: {effort: "low", format: <JSON schema>}` (thinking
+  is on by default on this model; low effort keeps it small) and `max_tokens` 1024. A batch is at most **100 photos and
+  12 MB of base64**: the API allows 256 MB, but the Worker holds the images, the request JSON and its encoding at once in
+  128 MB, and a 640 px JPEG is 30 to 100 KB, so a batch is normally 5 to 13 MB. A batch is sent when 100 photos are ready or
+  when the first ready one has waited **10 minutes** (so a new photo waits at most ten minutes plus the batch's own time).
+  Up to 10 batches are open at once. The `caption_batches` and `caption_batch_photos` tables record each batch and its
+  photos; a photo in an open batch is never sent again, and a restart mid-batch loses nothing (a request that died
+  with the object, before Anthropic answered, is put back, and could rarely cost one batch twice).
+- **Polling.** The one alarm looks at open batches every **2 minutes** (and arms itself for that, not in a loop), then streams the
+  results of an ended batch and applies them one by one, in any order, by `custom_id` (the photo id). Per result:
+  `succeeded` with `end_turn` is stored; `refusal` fails the photo for good; `max_tokens` (truncated), an answer that
+  is not a caption, or an `errored` result other than `invalid_request_error` are failures that retry after 1, 5, 25
+  and 125 minutes and then stay failed (`invalid_request_error` is failed at once); `expired` and `canceled` were never
+  processed, so the photo goes in the next batch with no try counted. A failed photo is listed on the status screen
+  and put back by Retry failed (editor or owner). A changed `content_hash` clears the caption and tags and captions the
+  photo again; a result for the old content is thrown away.
+- **API trouble** (a bad or revoked key, rate limits, 5xx, no network) is the stage's, not the photos': it backs off
+  (1 minute doubling to 30; a refused key waits 30 minutes; a 429's `Retry-After` is honoured) and the status screen shows
+  the error. A batch Anthropic refuses as invalid (400, 413, 422) is halved until the bad photo is alone, and that photo is failed.
+- **Spend.** Tokens of every answer that came back are summed (`caption_usage`, per UTC day). The status screen shows
+  them, the average per photo and an estimated cost at the batch price: Haiku 5.5 is $0.10 per million input tokens and
+  $0.50 per million output, half that in a batch (`INPUT_USD_PER_MTOK`, `OUTPUT_USD_PER_MTOK`, `BATCH_DISCOUNT`). A 640 x 480
+  photo is 23 x 18 = 414 image tokens (28 px patches), so with the prompt about 600 tokens in and about 100 to 150 out: roughly
+  $0.00006 a photo at the batch price, about $6 for 100,000. Measure it on the first batches.
+- **The cap.** At most 60,000 photos per UTC day are sent (`CAP_DEFAULT`); the owner changes it on the status screen
+  (`PUT /api/captions/cap {perDay}`; 0 pauses). When it is reached nothing more is sent until the next UTC day and the status screen says so.
+
+Search is SQLite FTS5 in the `Library` object (`photo_text`: caption, tags, and the whole path, so folders and the file
+name too), kept in step by triggers on `photos`: the caption stage, a rename, a delete and a purge all update it. A
+Library from before it existed has it filled in by the alarm, a few thousand rows at a time. `GET /api/photos?q=beach dog`
+keeps photos that have every word (the last word also as a prefix), newest first, combined with `people`, `from`/`to`,
+`prefix` and `cursor`. The words are quoted one by one, so nothing typed is search syntax; a `q` with no letter or digit in
+it finds nothing, and one over 200 characters is a 400. There is no relevance ranking. `GET /api/photos/{id}` returns `caption` and `tags`.
+The timeline has the search box (the query is in the URL as `q`), and the lightbox shows the caption and tags, which search when tapped.
+
+Image-embedding search (the runner's SigLIP vectors) would be one more per-photo kind in `work.ts` and a vector ranking
+beside this text filter; nothing for it is built here.

@@ -104,7 +104,7 @@ export function FilterPanel({ filters, onChange }: { filters: Filters; onChange:
           <PeoplePicker filters={filters} onChange={onChange} />
           <Folders prefix={filters.prefix} onPick={(prefix) => set({ prefix })} />
           <div class="row">
-            <button class="btn" disabled={!active} onClick={() => onChange(noFilters)}>
+            <button class="btn" disabled={!active} onClick={() => onChange({ ...noFilters, q: filters.q })}>
               Clear filters
             </button>
             <button class="btn primary" onClick={() => setOpen(false)}>

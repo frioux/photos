@@ -49,7 +49,7 @@ export type WorkState = "pending" | "done" | "failed" | "unsupported";
 export interface FailedItem {
   id: number;
   path: string;
-  stage: "thumbnail" | "metadata" | "render" | "faces";
+  stage: "thumbnail" | "metadata" | "render" | "faces" | "captions";
   error: string;
 }
 
@@ -80,6 +80,34 @@ export interface RunnerStatus {
   report: RunnerReport | null;
 }
 
+// The caption stage (Claude Haiku through the Batches API, run by the Worker), its spend and its daily cap.
+export interface CaptionStatus {
+  // The ANTHROPIC_API_KEY secret is set; when it is not, the stage is off.
+  enabled: boolean;
+  // Photos (not videos) by caption state.
+  counts: Partial<Record<WorkState, number>>;
+  // Ready for the next batch, and waiting out a retry wait.
+  queued: number;
+  waiting: number;
+  // Photos in open batches, and how many batches that is.
+  inBatch: number;
+  batches: number;
+  // Answers received, with their tokens (thinking is part of the output), and the average per answer.
+  messages: number;
+  inputTokens: number;
+  outputTokens: number;
+  avgInputTokens: number | null;
+  avgOutputTokens: number | null;
+  // An estimate from the list price at the batch discount.
+  costUsd: number;
+  // The cap on photos sent per UTC day, and how many went today.
+  perDay: number;
+  today: number;
+  capReached: boolean;
+  // The last time the API could not be used, until a step works.
+  error: string | null;
+}
+
 export interface Status {
   linked: boolean;
   // A full listing of the account (first crawl, or a reset) is under way.
@@ -97,6 +125,7 @@ export interface Status {
   runner: RunnerStatus;
   queues: Record<WorkKind, QueueDepth>;
   people: { named: number; suggested: number; hidden: number; faces: number; unassigned: number };
+  captions: CaptionStatus;
 }
 
 export interface PhotoRow {
@@ -142,6 +171,9 @@ export interface PhotoDetail extends PhotoRow {
   serverModified: string;
   thumbError: string | null;
   metaError: string | null;
+  // What the caption stage saw in the photo, and its search tags; null and [] until it has.
+  caption: string | null;
+  tags: string[];
   faces: PhotoFace[];
 }
 

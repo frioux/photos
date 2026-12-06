@@ -2,6 +2,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
 import { encryptSecret } from "../src/worker/dropbox";
 import { Library } from "../src/worker/library";
+import type { Env } from "../src/worker/http";
+import { fakeAnthropic, result, sentImage } from "./anthropic-fake";
 import { alarmAt, fakeDropbox, file, mediaInfo, fileInfo, page, reset, workerEnv } from "./helpers";
 
 beforeEach(reset);
@@ -203,5 +205,136 @@ it("upgrades the deployed schema in place: the runner's columns, people and face
     new Library(state, workerEnv);
     await new Promise((r) => setTimeout(r, 20));
     expect(rows("SELECT COUNT(*) AS n FROM photos")).toEqual([{ n: 5 }]);
+  });
+});
+
+// The schema exactly as git HEAD (the runner's columns, no captions or text index) creates it.
+const FACES_SCHEMA = `
+  CREATE TABLE sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE exclude_prefixes (prefix TEXT PRIMARY KEY);
+  CREATE TABLE photos (
+    id INTEGER PRIMARY KEY,
+    dropbox_id TEXT NOT NULL UNIQUE,
+    path_lower TEXT NOT NULL,
+    path_display TEXT NOT NULL,
+    rev TEXT NOT NULL,
+    content_hash TEXT,
+    size INTEGER NOT NULL,
+    server_modified TEXT NOT NULL,
+    taken_at TEXT,
+    taken_source TEXT,
+    lat REAL, lon REAL,
+    width INTEGER, height INTEGER,
+    kind TEXT NOT NULL,
+    thumb_state TEXT NOT NULL DEFAULT 'pending',
+    meta_state TEXT NOT NULL DEFAULT 'pending',
+    face_state TEXT NOT NULL DEFAULT 'pending',
+    deleted_at TEXT,
+    error TEXT,
+    meta_error TEXT,
+    meta_tries INTEGER NOT NULL DEFAULT 0,
+    meta_after INTEGER NOT NULL DEFAULT 0,
+    seen_gen INTEGER NOT NULL DEFAULT 0,
+    render_state TEXT NOT NULL DEFAULT 'pending',
+    render_tries INTEGER NOT NULL DEFAULT 0,
+    render_after INTEGER NOT NULL DEFAULT 0,
+    render_error TEXT,
+    face_tries INTEGER NOT NULL DEFAULT 0,
+    face_after INTEGER NOT NULL DEFAULT 0,
+    face_error TEXT,
+    face_model TEXT
+  );
+  CREATE TABLE r2_trash (dropbox_id TEXT PRIMARY KEY);
+  CREATE INDEX photos_timeline ON photos (COALESCE(taken_at, server_modified) DESC, id DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX photos_path ON photos (path_lower);
+  CREATE INDEX photos_hash ON photos (content_hash);
+  CREATE INDEX photos_deleted ON photos (deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX photos_states ON photos (thumb_state, meta_state, face_state) WHERE deleted_at IS NULL;
+  CREATE INDEX photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
+  CREATE INDEX photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
+  CREATE INDEX photos_attention ON photos (id)
+    WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed');
+  CREATE INDEX photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
+  CREATE INDEX photos_render_todo ON photos (render_after, id) WHERE render_state = 'pending' AND thumb_state = 'unsupported' AND kind = 'photo' AND deleted_at IS NULL;
+  CREATE INDEX photos_faces_todo ON photos (face_after, id) WHERE face_state = 'pending' AND thumb_state = 'done' AND kind = 'photo' AND deleted_at IS NULL;
+`;
+
+it("upgrades git HEAD's schema in place: caption columns, the text index filled in by the alarm, and the stage working over the old rows", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-captions"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
+    const add = (id: string, path: string, kind: string, extra: Record<string, string | number | null> = {}) => {
+      const cols = { dropbox_id: `id:${id}`, path_lower: path.toLowerCase(), path_display: path, rev: "r", content_hash: `h-${id}`, size: 10,
+        server_modified: "2020-01-02T03:04:05Z", taken_at: "2019-01-01T00:00:00Z", taken_source: "media_info", kind, thumb_state: "done", meta_state: "done", ...extra };
+      sql.exec(`INSERT INTO photos (${Object.keys(cols).join(", ")}) VALUES (${Object.keys(cols).map(() => "?").join(", ")})`, ...Object.values(cols));
+    };
+    add("p1", "/Trips/Italy 2019/IMG_0001.jpg", "photo", { face_state: "done", face_model: "m1" });
+    add("p2", "/Trips/Spain/IMG_0002.jpg", "photo", { taken_at: "2019-02-01T00:00:00Z" });
+    add("heic", "/Trips/Italy 2019/IMG_0003.heic", "photo", { thumb_state: "unsupported" });
+    add("clip", "/Trips/Italy 2019/clip.mov", "video", { thumb_state: "unsupported" });
+    add("gone", "/Trips/Italy 2019/gone.jpg", "photo", { deleted_at: "2026-12-01T00:00:00Z" });
+    add("bad", "/Trips/Spain/bad.jpg", "photo", { thumb_state: "failed", error: "thumbnail boom" });
+    for (const id of ["p1", "p2"]) await workerEnv.BUCKET.put(`thumbs/id:${id}/sm.jpg`, `sm-of-${id}`, { customMetadata: { version: `h-${id}` } });
+    sql.exec("INSERT INTO sync_state (key, value) VALUES ('cursor', 'c9')");
+    const before = sql.exec("SELECT * FROM photos ORDER BY id").toArray();
+
+    const env = { ...workerEnv, ANTHROPIC_API_KEY: "sk-ant-test" } as Env;
+    const lib = new Library(state, env);
+    await new Promise((r) => setTimeout(r, 20)); // the constructor's migration runs behind blockConcurrencyWhile
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    const names = (q: string) => rows(q).map((r) => r.name);
+
+    expect(names("SELECT name FROM pragma_table_info('photos')")).toEqual(
+      expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
+    );
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "caption_batches", "caption_batch_photos", "caption_usage"]));
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
+    // The index of photos in need of attention now knows about captions.
+    expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
+    // Every old column and row is as it was; the new columns are at their defaults.
+    const after = rows("SELECT * FROM photos ORDER BY id");
+    for (const [i, b] of before.entries()) expect(after[i]).toMatchObject(b);
+    expect(after.map((r) => [r.caption_state, r.caption_tries, r.caption_after, r.caption, r.tags])).toEqual(after.map(() => ["pending", 0, 0, null, null]));
+    expect(rows("SELECT value FROM sync_state WHERE key = 'cursor'")).toEqual([{ value: "c9" }]);
+
+    // The text index of the old rows is filled in by the alarm that the upgrade arms, with no one asking.
+    for (let i = 0; i < 100 && rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'").length; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'")).toEqual([]);
+    expect(rows("SELECT COUNT(*) AS n FROM photo_text")).toEqual([{ n: 6 }]);
+    const found = (q: string) => lib.listPhotos({ prefix: null, cursor: null, limit: 10, q }).photos.map((p) => p.dropboxId);
+    expect(found("italy")).toEqual(["id:clip", "id:heic", "id:p1"]); // the deleted one is in the index but not in results
+    expect(found("spain img")).toEqual(["id:p2"]);
+    // New rows are kept by the triggers from now on.
+    sql.exec("INSERT INTO photos (dropbox_id, path_lower, path_display, rev, size, server_modified, kind) VALUES ('id:new', '/new folder/x.jpg', '/New Folder/x.jpg', 'r', 1, '2021-01-01T00:00:00Z', 'photo')");
+    expect(found("folder")).toEqual(["id:new"]);
+
+    // The caption stage works over the old rows: the two photos with thumbnails are sent, nothing else.
+    const fake = fakeAnthropic();
+    await lib.alarm();
+    sql.exec("UPDATE sync_state SET value = '1' WHERE key = 'caption_first_at'");
+    await lib.alarm();
+    expect(fake.created()).toHaveLength(1);
+    expect(fake.last().requests.map((r) => sentImage(r)).sort()).toEqual(["sm-of-p1", "sm-of-p2"]);
+    fake.end(fake.last(), (rs) => rs.map((r) => result.ok(r.custom_id, { caption: "An old photo of a cathedral", tags: ["cathedral"] })));
+    sql.exec("DELETE FROM sync_state WHERE key IN ('caption_poll_at', 'caption_next_at')");
+    await lib.alarm();
+    expect(rows("SELECT dropbox_id, caption_state FROM photos WHERE caption_state = 'done' ORDER BY id")).toEqual([
+      { dropbox_id: "id:p1", caption_state: "done" }, { dropbox_id: "id:p2", caption_state: "done" },
+    ]);
+    expect(found("cathedral")).toEqual(["id:p2", "id:p1"]); // newest first: p1 was taken in 2019-01, p2 in 2019-02
+    expect(lib.status()).toMatchObject({ photos: 6, captions: { enabled: true, counts: { done: 2, pending: 3 }, messages: 2, inputTokens: 960, outputTokens: 260 } });
+    expect(lib.status().failed.map((f) => f.stage)).toEqual(["thumbnail"]);
+
+    // Starting again on the upgraded database changes nothing.
+    new Library(state, env);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT COUNT(*) AS n FROM photos")).toEqual([{ n: 7 }]);
+    expect(rows("SELECT COUNT(*) AS n FROM photo_text")).toEqual([{ n: 7 }]);
+    expect(rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'")).toEqual([]);
+    await state.storage.deleteAlarm();
   });
 });

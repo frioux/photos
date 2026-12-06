@@ -19,7 +19,7 @@ export const waitAfter = (tries: number): number => 60_000 * 5 ** (tries - 1);
 // Per-photo work. A kind owns four columns of `photos`: `<state>` (pending | done | failed), `<prefix>_tries` (claims
 // in this round), `<prefix>_after` (not claimable before this time, ms: a lease while the runner holds the photo, a
 // wait after a failure) and `<prefix>_error`. The photo is in the queue when `where` holds and the state is pending.
-// A later kind (`embed`, `caption`) is one more entry here and the same four columns.
+// A later kind (`embed`) is one more entry here and the same four columns. Captions are the Worker's own (captions.ts).
 interface Kind {
   state: string;
   tries: string;

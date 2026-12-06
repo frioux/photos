@@ -15,6 +15,8 @@ export interface Env {
   DROPBOX_APP_SECRET?: string;
   // Bearer token of the home runner (/runner/*). Unset: every /runner route refuses.
   RUNNER_TOKEN?: string;
+  // Anthropic API key for the captions (Claude Haiku through the Batches API). Unset: the caption stage is off.
+  ANTHROPIC_API_KEY?: string;
 }
 
 export type Handler = (request: Request, env: Env, params: string[]) => Promise<Response>;

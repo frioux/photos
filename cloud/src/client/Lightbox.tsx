@@ -79,9 +79,10 @@ export function Lightbox(props: {
   hasMore: boolean;
   loadMore: () => void;
   onMove: (id: number) => void;
+  onSearch: (q: string) => void;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onMove, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onMove, onSearch, onClose } = props;
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
   const next = at >= 0 && at < photos.length - 1 ? photos[at + 1] : null;
@@ -203,6 +204,16 @@ export function Lightbox(props: {
               {source && <span class={`tag${source.low ? " warn" : ""}`}>{source.label}</span>}
             </div>
             <div class="path">{detail.path}</div>
+            {detail.caption && <p class="caption">{detail.caption}</p>}
+            {detail.tags.length > 0 && (
+              <div class="qtags">
+                {detail.tags.map((t) => (
+                  <button key={t} class="qtag" onClick={() => onSearch(t)}>
+                    {t}
+                  </button>
+                ))}
+              </div>
+            )}
             <div class="links">
               <a href={`/api/photos/${id}/original`} target="_blank" rel="noopener">
                 Open original
