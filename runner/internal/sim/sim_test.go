@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/mirror"
 )
 
@@ -90,7 +91,7 @@ func TestSiblingsDissolvedFromOneBlobComeBackAsTwoGroupsUnderTheRulesAndOneWitho
 	if base.Violating != base.Pairs || base.Pairs == 0 || twice != 60 {
 		t.Fatalf("the blob is all violations: %+v twice %d", base, twice)
 	}
-	common := Params{MinSim: 0.4, K: 40, Merge: 0.4, MaxShared: 2, MinFaces: 5, Rounds: 3}
+	common := Params{MinSim: 0.4, K: 40, Merge: 0.4, MaxShared: 2, MaxSharedFrac: cluster.NoLimit, MinFaces: 5, Rounds: 3}
 	rules := common
 	rules.SamePhoto = true
 	got := w.Run(rules, &Cache{}, nil)

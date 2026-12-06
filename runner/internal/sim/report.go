@@ -73,7 +73,7 @@ func (r Report) WriteSummary(w io.Writer) {
 	for i, x := range r.Runs {
 		p := x.Params
 		shared := "-"
-		if p.MaxShared > 0 || p.MaxSharedFrac > 0 {
+		if p.MaxShared >= 0 || p.MaxSharedFrac >= 0 {
 			shared = fmt.Sprintf("%d/%.2f", p.MaxShared, p.MaxSharedFrac)
 		}
 		fmt.Fprintf(w, "%-4d %-6s %-6.2f %-6d %-6.2f %-6d %-6.2f %-6s %7d %9s %7.1f%% %8d %8.3f%% %9d %8d %6.0f\n", i+1, onOff(p.SamePhoto), p.DupSim, days(p.Window), p.MinSim, p.K, p.Merge, shared,

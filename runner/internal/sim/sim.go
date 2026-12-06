@@ -250,12 +250,12 @@ func (w *World) Baseline(dupSim float32) (Violations, int) {
 // Params are one set of rules and thresholds. Zero values are the defaults named in each field.
 type Params struct {
 	SamePhoto bool          `json:"same_photo"`
-	DupSim    float32       `json:"dupsim"`     // default 0.6
+	DupSim    float32       `json:"dupsim"`     // default cluster.DefaultDupSim
 	Window    time.Duration `json:"window_ns"`  // 0: no date rule
 	NoUndated bool          `json:"no_undated"` // undated faces take no part where a date matters
 
-	K       int     `json:"k"`       // clustering neighbours (default 10)
-	MinSim  float32 `json:"minsim"`  // clustering link (default 0.4)
+	K       int     `json:"k"`       // clustering neighbours (default cluster.DefaultClusterK)
+	MinSim  float32 `json:"minsim"`  // clustering link (default cluster.DefaultClusterMinSim)
 	Either  bool    `json:"either"`  // link when either face is among the other's neighbours
 	MinSize int     `json:"minsize"` // smallest group (default 5)
 
@@ -263,8 +263,8 @@ type Params struct {
 	AssignMinSim float32 `json:"assign_minsim"` // default 0.5
 
 	Merge         float32 `json:"merge"`           // merge score threshold; 0: no merging
-	MaxShared     int     `json:"max_shared"`      // 0: no limit
-	MaxSharedFrac float32 `json:"max_shared_frac"` // 0: no limit
+	MaxShared     int     `json:"max_shared"`      // cluster.NoLimit: no limit (0 allows no shared photo)
+	MaxSharedFrac float32 `json:"max_shared_frac"` // cluster.NoLimit: no limit
 	MinFaces      int     `json:"merge_min_faces"` // faces taking part on each side (default 5)
 	Cohesion      float32 `json:"cohesion"`        // 0: not required
 	Margin        float32 `json:"margin"`          // default 0.05
@@ -274,13 +274,13 @@ type Params struct {
 
 func (p *Params) defaults() {
 	if p.DupSim == 0 {
-		p.DupSim = 0.6
+		p.DupSim = cluster.DefaultDupSim
 	}
 	if p.K == 0 {
-		p.K = 10
+		p.K = cluster.DefaultClusterK
 	}
 	if p.MinSim == 0 {
-		p.MinSim = 0.4
+		p.MinSim = cluster.DefaultClusterMinSim
 	}
 	if p.MinSize == 0 {
 		p.MinSize = 5
@@ -292,10 +292,10 @@ func (p *Params) defaults() {
 		p.AssignMinSim = 0.5
 	}
 	if p.MinFaces == 0 {
-		p.MinFaces = 5
+		p.MinFaces = cluster.DefaultMergeMinFaces
 	}
 	if p.Margin == 0 {
-		p.Margin = 0.05
+		p.Margin = cluster.DefaultMergeMargin
 	}
 	if p.Rounds == 0 {
 		p.Rounds = 4
@@ -591,7 +591,7 @@ func (s *runState) merge(round int) bool {
 		return false
 	}
 	picked := cluster.PickMerges(pairs, cluster.MergeLimits{MinScore: p.Merge, MaxShared: p.MaxShared, MaxSharedFrac: p.MaxSharedFrac,
-		MinFaces: p.MinFaces, Cohesion: p.Cohesion, Margin: p.Margin, Anchored: s.anchored})
+		MinFaces: p.MinFaces, Cohesion: p.Cohesion, Margin: p.Margin, Anchored: s.anchored, Max: cluster.NoLimit})
 	for _, m := range picked {
 		from, into := m.A, m.B
 		nf, ni := len(by[from].IDs), len(by[into].IDs)

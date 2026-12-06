@@ -9,13 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/frioux/photos/runner/internal/cluster"
+	"github.com/frioux/photos/runner/internal/runloop"
 	"github.com/frioux/photos/runner/internal/sim"
 )
 
 // cmdFacesSim replays the same-photo and same-time rules (cluster.ClusterConstrained, MatchConstrained,
 // MergeScores) on the mirror of the library, in memory, and reports what they would have done. It only reads: with
 // -offline it makes no call at all, otherwise only the three Pulls that faces-audit makes. Nothing is written
-// to the Worker and `run` does not use these rules yet.
+// to the Worker. `run` uses the same rules and defaults.
 func cmdFacesSim(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("faces-sim", flag.ContinueOnError)
 	var src mirrorSource
@@ -24,22 +26,22 @@ func cmdFacesSim(ctx context.Context, args []string) error {
 	holdout := fs.Float64("holdout", 0.5, "share of photos with two or more faces hidden from the same-photo rules and used only to score")
 	jsonOut := fs.String("json", "", "also write the report as JSON here")
 	detail := fs.Int("detail", 15, "dissolved people whose destinations are listed for each run")
-	window := fs.String("window", "365", "days within which faces are compared, 0 for off (comma-separated list: one run per value)")
+	window := fs.String("window", dayList(cluster.DefaultWindow), "days within which faces are compared, 0 for off (comma-separated list: one run per value)")
 	samePhoto := fs.String("samephoto", "on", "same-photo rule: on, off (list)")
-	dupSim := fs.String("dupsim", "0.6", "cosine from which two faces of a photo are one face (list)")
+	dupSim := fs.String("dupsim", num(cluster.DefaultDupSim), "cosine from which two faces of a photo are one face (list)")
 	undated := fs.String("undated", "keep", "undated faces: keep (within every window) or skip (take no part where a date matters) (list)")
-	minSim := fs.String("minsim", "0.4", "smallest cosine of a clustering link (list)")
-	k := fs.String("k", "10", "clustering neighbours (list)")
+	minSim := fs.String("minsim", num(cluster.DefaultClusterMinSim), "smallest cosine of a clustering link (list)")
+	k := fs.String("k", num(cluster.DefaultClusterK), "clustering neighbours (list)")
 	mutual := fs.String("mutual", "on", "clustering link needs both faces to be neighbours: on, off (list)")
 	minSize := fs.Int("minsize", 5, "smallest new group")
 	assignK := fs.String("assign-k", "5", "neighbours that must agree on a person (list)")
 	assignMin := fs.String("assign-minsim", "0.5", "cosine the nearest neighbour must reach to assign (list)")
-	merge := fs.String("merge", "0.62", "merge score threshold, 0 for no merging (list)")
-	maxShared := fs.String("maxshared", "2", "most photos two merged people may share, 0 for no limit (list)")
-	sharedFrac := fs.String("sharedfrac", "0.1", "most shared photos as a share of the smaller side's photos, 0 for no limit (list)")
-	minFaces := fs.Int("minfaces", 5, "faces that must take part on each side of a merge")
+	merge := fs.String("merge", num(runloop.DefaultMergeThreshold), "merge score threshold, 0 for no merging (list)")
+	maxShared := fs.String("maxshared", num(cluster.DefaultMergeMaxShared), "most photos two merged people may share, -1 for no limit (list)")
+	sharedFrac := fs.String("sharedfrac", num(cluster.DefaultMergeSharedFrac), "most shared photos as a share of the smaller side's photos, -1 for no limit (list)")
+	minFaces := fs.Int("minfaces", cluster.DefaultMergeMinFaces, "faces that must take part on each side of a merge")
 	cohesion := fs.String("cohesion", "0", "merge score must be this share of the higher cohesion, 0 for off (list)")
-	margin := fs.Float64("margin", 0.05, "an unplaced person's next best merge must score this much less")
+	margin := fs.Float64("margin", cluster.DefaultMergeMargin, "an unplaced person's next best merge must score this much less")
 	rounds := fs.Int("rounds", 4, "most rounds of assign, cluster and merge")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -152,6 +154,11 @@ func cmdFacesSim(ctx context.Context, args []string) error {
 	}
 	return nil
 }
+
+// num and dayList spell a default as a flag's text.
+func num[T float32 | float64 | int](v T) string { return strconv.FormatFloat(float64(v), 'g', -1, 32) }
+
+func dayList(d time.Duration) string { return num(d.Hours() / 24) }
 
 func floatList(name, s string) ([]float64, error) {
 	var out []float64

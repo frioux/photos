@@ -14,7 +14,28 @@ import (
 // one face found twice). Same time: siblings look alike at the same age but are never the same age on the same day,
 // so evidence that a face is a person comes from that person's faces dated within Window of the photo.
 // Everything works with all, some or no faces dated. With a zero Window and a zero DupSim they are the plain rules.
-// Nothing here is used by the run loop yet.
+
+// The defaults of the run loop and faces-sim, defined once. They were measured on the real library (75,791 faces, a
+// blob of 27,237 faces of several children and adults), with held-out photos: the same-photo rule with a DupSim of
+// 0.6 and a window of 365 days cut mix-ups in one photo from 12% of pairs to about 0.45%, and clustering with K 30
+// and MinSim 0.5 brought the dissolved blob back as about 20 groups covering 90% of its faces (K 10 needed 270).
+const (
+	DefaultWindow        = 365 * 24 * time.Hour
+	DefaultDupSim        = 0.6
+	DefaultClusterK      = 30
+	DefaultClusterMinSim = 0.5
+)
+
+// The defaults of the automatic merge: how many faces of each person must take part, how many photos two people may
+// share (and at most what fraction of the smaller one's photos), how far the best match must lead the runner-up for
+// a person nobody has placed a face in, and how many merges one pass makes.
+const (
+	DefaultMergeMinFaces   = 5
+	DefaultMergeMaxShared  = 2
+	DefaultMergeSharedFrac = 0.1
+	DefaultMergeMargin     = 0.05
+	DefaultMergesPerPass   = 25
+)
 
 // Meta is what the constrained rules know of a face besides its embedding.
 type Meta struct {
@@ -436,8 +457,11 @@ type MergeScoreOptions struct {
 	// Candidates choose the pairs worth scoring: Similarities, on all faces without the rules (its Sample, Floor
 	// and so on).
 	Candidates SimOptions
-	Sample     int // faces per person in the constrained score (default 96), a deterministic spread
-	Best       int // best this-many cosines averaged (default 3)
+	// Pairs, when not nil, are the candidate pairs already found by Similarities on the same people; Candidates
+	// is then not run, and only the pairs of Pairs are scored.
+	Pairs  []PairScore
+	Sample int // faces per person in the constrained score (default 96), a deterministic spread
+	Best   int // best this-many cosines averaged (default 3)
 }
 
 // MergeScore is how alike two people are when only faces within the window and not of one photo are compared.
@@ -487,7 +511,10 @@ func MergeScores(people []DatedPerson, o MergeScoreOptions) []MergeScore {
 		plain[i] = people[i].Person
 		byID[people[i].ID] = &people[i]
 	}
-	cand := Similarities(plain, o.Candidates)
+	cand := o.Pairs
+	if cand == nil {
+		cand = Similarities(plain, o.Candidates)
+	}
 	if cand == nil {
 		return nil
 	}
@@ -658,11 +685,16 @@ func (o *MergeScoreOptions) score(a, b *preparedPerson) MergeScore {
 	return r
 }
 
-// MergeLimits say which scored pairs are merged. Zero means no limit for each, except MinScore.
+// NoLimit says, for a MergeLimits field that is a maximum, that there is none. Zero is a limit: no shared photo
+// allowed, no merge made.
+const NoLimit = -1
+
+// MergeLimits say which scored pairs are merged. MaxShared, MaxSharedFrac and Max are limits, so a zero is a limit
+// of none; say NoLimit for no limit. For the other fields zero means the test is off.
 type MergeLimits struct {
 	MinScore      float32 // the pair's Score must reach this
-	MaxShared     int     // at most this many shared photos
-	MaxSharedFrac float32 // Shared at most this fraction of the photos of the side with fewer
+	MaxShared     int     // at most this many shared photos (or NoLimit)
+	MaxSharedFrac float32 // Shared at most this fraction of the photos of the side with fewer (or NoLimit)
 	MinFaces      int     // each side has at least this many faces that took part
 	// Cohesion: Score must be at least this fraction of the higher of the two cohesions (a side with no
 	// cohesion is ignored).
@@ -673,7 +705,7 @@ type MergeLimits struct {
 	// of them is never merged (the Worker never merges two named people).
 	Anchored map[int64]bool
 	Refused  func(a, b int64) bool // pairs the caller will not merge (may be nil)
-	Max      int                   // at most this many merges (0: no limit)
+	Max      int                   // at most this many merges (or NoLimit)
 }
 
 // PickMerges picks the merges: pairs that pass every limit, best first, each person once per call.
@@ -700,13 +732,13 @@ func PickMerges(pairs []MergeScore, l MergeLimits) []MergeScore {
 	used := map[int64]bool{}
 	var out []MergeScore
 	for _, p := range sorted {
-		if l.Max > 0 && len(out) == l.Max {
+		if l.Max >= 0 && len(out) >= l.Max {
 			break
 		}
 		switch {
 		case p.Score <= 0 || p.Score < l.MinScore,
-			l.MaxShared > 0 && p.Shared > l.MaxShared,
-			l.MaxSharedFrac > 0 && p.Shared > 0 && float32(p.Shared) > l.MaxSharedFrac*float32(min(p.PhotosA, p.PhotosB)),
+			l.MaxShared >= 0 && p.Shared > l.MaxShared,
+			l.MaxSharedFrac >= 0 && p.Shared > 0 && float32(p.Shared) > l.MaxSharedFrac*float32(min(p.PhotosA, p.PhotosB)),
 			l.MinFaces > 0 && (p.UsedA < l.MinFaces || p.UsedB < l.MinFaces),
 			l.Anchored[p.A] && l.Anchored[p.B],
 			l.Refused != nil && l.Refused(p.A, p.B),

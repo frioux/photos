@@ -321,7 +321,7 @@ func TestMergeScoresRefuseSiblingsWhoSharePhotosAndMergeFragments(t *testing.T) 
 		t.Fatalf("fragment: %+v", frag)
 	}
 	// Scores alone would merge both; the shared photos refuse the siblings.
-	l := MergeLimits{MinScore: sib.Score - 0.01}
+	l := MergeLimits{MinScore: sib.Score - 0.01, MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit}
 	if got := PickMerges(scores, l); len(got) != 2 {
 		t.Fatalf("scores alone: %d merges", len(got))
 	}
@@ -330,11 +330,11 @@ func TestMergeScoresRefuseSiblingsWhoSharePhotosAndMergeFragments(t *testing.T) 
 	if len(got) != 1 || got[0].A != 3 {
 		t.Fatalf("MaxShared: %+v", got)
 	}
-	l = MergeLimits{MinScore: sib.Score - 0.01, MaxSharedFrac: 0.1}
+	l = MergeLimits{MinScore: sib.Score - 0.01, MaxShared: NoLimit, MaxSharedFrac: 0.1, Max: NoLimit}
 	if got := PickMerges(scores, l); len(got) != 1 {
 		t.Fatalf("MaxSharedFrac: %+v", got)
 	}
-	l = MergeLimits{MinScore: 0.2, MinFaces: 13}
+	l = MergeLimits{MinScore: 0.2, MinFaces: 13, MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit}
 	if got := PickMerges(scores, l); len(got) != 1 || got[0].A != 1 {
 		t.Fatalf("MinFaces: %+v", got)
 	}
@@ -406,24 +406,39 @@ func TestPickMergesMarginCohesionAndEachPersonOnce(t *testing.T) {
 		{A: 6, B: 7, Score: 0.7},
 		{A: 6, B: 8, Score: 0.5},
 	}
-	if got := PickMerges(pairs, MergeLimits{MinScore: 0.6}); len(got) != 3 || got[0].A != 1 || got[1].A != 4 {
+	if got := PickMerges(pairs, MergeLimits{MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit, MinScore: 0.6}); len(got) != 3 || got[0].A != 1 || got[1].A != 4 {
 		t.Fatalf("each person once: %+v", got)
 	}
 	// 1 has a runner up within the margin: both pairs of 1 are refused; 2 and 3 are exempt only if anchored.
-	if got := PickMerges(pairs, MergeLimits{MinScore: 0.6, Margin: 0.05}); len(got) != 2 || got[0].A != 4 || got[1].A != 6 {
+	if got := PickMerges(pairs, MergeLimits{MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit, MinScore: 0.6, Margin: 0.05}); len(got) != 2 || got[0].A != 4 || got[1].A != 6 {
 		t.Fatalf("margin: %+v", got)
 	}
-	if got := PickMerges(pairs, MergeLimits{MinScore: 0.6, Margin: 0.05, Anchored: map[int64]bool{1: true}}); len(got) == 0 || got[0].A != 1 {
+	if got := PickMerges(pairs, MergeLimits{MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit, MinScore: 0.6, Margin: 0.05, Anchored: map[int64]bool{1: true}}); len(got) == 0 || got[0].A != 1 {
 		t.Fatalf("anchored side is exempt: %+v", got)
 	}
 	// 4 and 5: cross 0.7 is under 0.85 of the higher cohesion 0.9.
-	if got := PickMerges(pairs, MergeLimits{MinScore: 0.6, Cohesion: 0.85}); len(got) != 2 || got[1].A != 6 {
+	if got := PickMerges(pairs, MergeLimits{MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: NoLimit, MinScore: 0.6, Cohesion: 0.85}); len(got) != 2 || got[1].A != 6 {
 		t.Fatalf("cohesion: %+v", got)
 	}
-	if got := PickMerges(pairs, MergeLimits{MinScore: 0.6, Anchored: map[int64]bool{6: true, 7: true}, Max: 1}); len(got) != 1 {
+	if got := PickMerges(pairs, MergeLimits{MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: 1, MinScore: 0.6, Anchored: map[int64]bool{6: true, 7: true}}); len(got) != 1 {
 		t.Fatalf("anchored pair and Max: %+v", got)
 	}
 }
 
 func cosf(x float64) float64 { return math.Cos(x) }
 func sinf(x float64) float64 { return math.Sin(x) }
+
+func TestPickMergesZeroIsALimit(t *testing.T) {
+	pairs := []MergeScore{{A: 1, B: 2, Score: 0.8, Shared: 1, PhotosA: 50, PhotosB: 50}, {A: 3, B: 4, Score: 0.7}}
+	got := PickMerges(pairs, MergeLimits{MinScore: 0.6, MaxShared: 0, MaxSharedFrac: NoLimit, Max: NoLimit})
+	if len(got) != 1 || got[0].A != 3 {
+		t.Fatalf("no shared photo allowed: %+v", got)
+	}
+	got = PickMerges(pairs, MergeLimits{MinScore: 0.6, MaxShared: NoLimit, MaxSharedFrac: 0, Max: NoLimit})
+	if len(got) != 1 || got[0].A != 3 {
+		t.Fatalf("no share allowed: %+v", got)
+	}
+	if got = PickMerges(pairs, MergeLimits{MinScore: 0.6, MaxShared: NoLimit, MaxSharedFrac: NoLimit, Max: 0}); len(got) != 0 {
+		t.Fatalf("no merge allowed: %+v", got)
+	}
+}
