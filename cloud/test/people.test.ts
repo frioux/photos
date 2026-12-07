@@ -1,11 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FacesResponse, PeopleResponse, PersonSummary, PhotosResponse } from "../src/shared/types";
 import worker from "../src/worker/index";
-import { call, libraryRows, ORIGIN, reset, signIn, workerEnv } from "./helpers";
+import { call, J, libraryRows, ORIGIN, reset, signIn, workerEnv } from "./helpers";
 import { face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
-const J = (r: Response) => r.json() as Promise<any>;
 
 // Photos with faces, by name: [name, taken_at, path, [axis of each face]]
 async function library() {

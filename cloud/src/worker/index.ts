@@ -453,7 +453,9 @@ function csrfBlocked(request: Request, env: Env, path: string): boolean {
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
-    void tellObjects(env, ctx);
+    // Awaited, so an older object has reset before this request's own calls reach it, not in the middle of them.
+    // Only the first request of an isolate waits: later ones find the objects told, and a failed call is swallowed.
+    await tellObjects(env, ctx);
     const url = new URL(request.url);
     try {
       if (url.pathname === "/webhook/dropbox") return await dropboxWebhook(request, env);

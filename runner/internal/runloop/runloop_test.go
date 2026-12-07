@@ -565,7 +565,7 @@ func TestAPanicIsAFailedPhotoNotADeadRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	fails := fw.callsOf("Fail")
-	if len(fails) != 1 || fails[0].args["permanent"] != true || !strings.Contains(fails[0].args["error"].(string), "panic: corrupt") {
+	if len(fails) != 1 || fails[0].args["permanent"] != false || !strings.Contains(fails[0].args["error"].(string), "panic: corrupt") {
 		t.Fatalf("%v", fails)
 	}
 }

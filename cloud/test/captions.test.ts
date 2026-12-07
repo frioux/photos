@@ -10,7 +10,7 @@ import { ftsQuery } from "../src/worker/captions";
 import { waitAfter } from "../src/worker/work";
 import { fakeAnthropic, result, sentImage, USAGE } from "./anthropic-fake";
 import type { BatchRequest } from "./anthropic-fake";
-import { alarmAt, call, deleted, fakeDropbox, file, fire, libraryRows, libraryStub, link, page, reset, settle, signIn, workerEnv } from "./helpers";
+import { alarmAt, call, deleted, fakeDropbox, file, fire, J, libraryRows, libraryStub, link, page, reset, settle, signIn, workerEnv } from "./helpers";
 import { photoRow, seed } from "./runner-helpers";
 import type { Seed } from "./runner-helpers";
 
@@ -22,7 +22,6 @@ beforeEach(async () => {
 const viewerCookie = async () => (viewer ??= (await signIn("Vi", "viewer")).cookie);
 
 const KEY = "sk-ant-test";
-const J = (r: Response) => r.json() as Promise<any>;
 
 // The caption stage is on for this test.
 const enable = () => runInDurableObject(libraryStub(), (l: Library) => void ((l as unknown as { env: Env }).env.ANTHROPIC_API_KEY = KEY));
@@ -356,6 +355,8 @@ describe("polling and results", () => {
     // A request that never came back: its rows are there, but no batch id.
     const [c] = [await photo("c")];
     await sql(`INSERT INTO caption_batches (seq, batch_id, submitted_at) VALUES (50, NULL, ${Date.now()}); INSERT INTO caption_batch_photos (photo_id, seq, content_hash) VALUES (${c}, 50, 'h-c')`);
+    await sql("UPDATE caption_usage SET submitted = submitted + 1"); // counted before the request that died
+    expect(await libraryRows("SELECT submitted FROM caption_usage")).toEqual([{ submitted: 3 }]);
     fake.end(batch);
     await age();
     // A new instance on the same storage is the object after a restart: it knows nothing but what is stored.
@@ -368,6 +369,7 @@ describe("polling and results", () => {
     for (const id of ids) expect(await row(id)).toMatchObject({ caption_state: "done" });
     expect(await libraryRows("SELECT * FROM caption_batches")).toEqual([]); // the dead request's row is gone
     expect(await libraryRows("SELECT * FROM caption_batch_photos")).toEqual([]);
+    expect(await libraryRows("SELECT submitted FROM caption_usage")).toEqual([{ submitted: 2 }]); // c is not counted against the day
     // c was put back, not lost and not stuck: it goes in the next batch.
     await send();
     expect(fake.created()).toHaveLength(2);

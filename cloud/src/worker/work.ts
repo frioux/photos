@@ -390,7 +390,9 @@ export class Work {
   // A failed try: it waits and is tried again, until MAX_TRIES (or `permanent`) leaves it failed until someone retries it.
   fail(a: Args): { state: "pending" | "failed"; retry_at: number | null } {
     const kind = str(a.kind, "kind", 20);
-    const error = str(a.error, "error", 2000).slice(0, 300);
+    // A runner may send a long stderr tail: it is cut, not refused, so the failure is still recorded.
+    if (typeof a.error !== "string" || !a.error) throw invalid("error: expected a non-empty string");
+    const error = a.error.slice(0, 300);
     const t = this.now();
     if (kind === "reassign") {
       this.reassignCurrent(a);

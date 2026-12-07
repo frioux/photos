@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BUILD_ID, checkBuild, isNewerBuild } from "../src/worker/build";
 import type { Directory } from "../src/worker/directory";
 import type { Library } from "../src/worker/library";
-import { directoryStub, libraryStub } from "./helpers";
+import { directoryStub, libraryStub, ORIGIN, workerEnv } from "./helpers";
 
 describe("build identity", () => {
   it("orders builds by their timestamp", () => {
@@ -40,5 +40,19 @@ describe("build identity", () => {
 
   it("reports the build on the status", async () => {
     await runInDurableObject(libraryStub(), (l: Library) => expect(l.status().build).toBe(BUILD_ID));
+  });
+
+  it("tells the objects before it answers the first request of an isolate, and a failing object does not fail the request", async () => {
+    vi.resetModules(); // a new isolate: nothing is told yet
+    const { default: fresh } = await import("../src/worker/index");
+    let told = false;
+    const slow = (fails: boolean) => ({
+      idFromName: (n: string) => n,
+      get: () => ({ checkBuild: async () => { await new Promise((r) => setTimeout(r, 30)); told = true; if (fails) throw new Error("reset"); } }),
+    });
+    const env = { ...workerEnv, DIRECTORY: slow(false), LIBRARY: slow(true) } as unknown as typeof workerEnv;
+    const res = await fresh.fetch(new Request(`${ORIGIN}/nothing`), env);
+    expect(told).toBe(true);
+    expect(res.status).toBe(404);
   });
 });

@@ -273,3 +273,30 @@ export function jpegWithExif(opts: ExifOpts = {}): Uint8Array {
   const size = body.length + 2;
   return new Uint8Array([0xff, 0xd8, 0xff, 0xe1, size >> 8, size & 255, ...body, 0xff, 0xda, 0, 2]);
 }
+
+// A response body, untyped.
+export const J = (r: Response) => r.json() as Promise<any>;
+
+// The Library's own status, read inside the object.
+export const status = () => runInDurableObject(libraryStub(), (l: Library) => l.status());
+
+// Runs `f` inside the Library, with its Durable Object state (where the sockets are).
+export const inLibrary = <R>(f: (l: Library, ctx: DurableObjectState) => R | Promise<R>) =>
+  runInDurableObject(libraryStub(), (l: Library) => f(l, (l as unknown as { ctx: DurableObjectState }).ctx));
+
+// A WebSocket to the Worker at `path` with `headers`: what it has received, how it closed, and `next(n)`, which waits for the nth message.
+export async function connect(path: string, headers: Record<string, string>) {
+  const res = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers: { ...headers, Upgrade: "websocket" } }), workerEnv);
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  const messages: string[] = [];
+  const closed: { code: number; reason: string }[] = [];
+  ws.addEventListener("message", (e) => messages.push(e.data as string));
+  ws.addEventListener("close", (e) => closed.push({ code: e.code, reason: e.reason }));
+  const next = async (n = messages.length + 1) => {
+    for (let i = 0; i < 200 && messages.length < n; i++) await new Promise((r) => setTimeout(r, 5));
+    return messages[n - 1];
+  };
+  return { ws, messages, closed, next };
+}

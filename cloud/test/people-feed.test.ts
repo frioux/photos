@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import { call, J, libraryRows, reset, signIn } from "./helpers";
 import { err, face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
-const J = (r: Response) => r.json() as Promise<any>;
 
 let axis = 0;
 async function faces(n: number): Promise<number[]> {

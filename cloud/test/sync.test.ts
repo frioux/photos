@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Library } from "../src/worker/library";
 import type { PhotosResponse, Status } from "../src/shared/types";
 import {
-  alarmAt, call, cursorReset, deleted, fakeDropbox, file, fileInfo, fire, folder, libraryRows, libraryStub, link, page, raw, rateLimited,
-  reset, revokedDropbox, serverError, settle, signIn,
+  alarmAt, call, cursorReset, deleted, fakeDropbox, file, fileInfo, fire, folder, libraryRows, libraryStub, link, page, rateLimited, raw, reset,
+  revokedDropbox, serverError, settle, signIn, status,
 } from "./helpers";
 
 // These tests are about the listing; the fake Dropbox answers thumbnails and metadata with the defaults, and
@@ -19,7 +19,6 @@ const live = () => libraryRows<{ id: number; dropbox_id: string; path_lower: str
 );
 const paths = async () => (await live()).map((r) => r.path_lower).sort();
 const row = async (id: string) => (await libraryRows(`SELECT * FROM photos WHERE dropbox_id = 'id:${id}'`))[0];
-const status = () => runInDurableObject(libraryStub(), (l: Library) => l.status());
 // Asks for a sync (as a webhook or the cron would) and waits for it to finish or to wait for later.
 const sync = async () => {
   await runInDurableObject(libraryStub(), (l: Library) => l.requestSync());
@@ -518,9 +517,11 @@ describe("indexes and settings", () => {
 
   it("answers the status counts from indexes", async () => {
     const plan = async (query: string) => (await libraryRows<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`)).map((r) => r.detail).join(" | ");
-    const counts = await plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4, 5");
+    // The queries status() runs: SHOWN also reads trashed_at, so the indexes hold it.
+    const counts = await plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5");
     expect(counts).toContain("COVERING INDEX photos_status");
     expect(counts).not.toContain("TEMP B-TREE");
+    expect(await plan("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1")).toContain("COVERING INDEX photos_source");
     expect(await plan("SELECT COUNT(*) AS n FROM faces WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL")).toContain("COVERING INDEX faces_unassigned");
     expect(await plan("SELECT COUNT(*) AS n FROM faces WHERE gone = 0")).toMatch(/COVERING INDEX faces_(photo|person|cover|unassigned)/);
   });

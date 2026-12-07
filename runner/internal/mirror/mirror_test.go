@@ -312,7 +312,7 @@ func TestPhotoDatesArriveAreTrustedBySourceAndSurviveTheCache(t *testing.T) {
 	}{
 		{1, true, true, want, "exif_original"},
 		{2, true, true, want, "filename"},
-		{3, true, false, want, "exif_modified"}, // the fraction is dropped
+		{3, true, true, want, "exif_modified"}, // the fraction is dropped
 		{4, true, true, want, "gps"},
 		{5, true, false, time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), "modified"},
 		{6, false, false, time.Time{}, ""},

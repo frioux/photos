@@ -308,6 +308,11 @@ export class Library extends DurableObject<Env> {
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
       if (attention && !String(attention.sql).includes("video_state")) this.sql.exec("DROP INDEX photos_attention");
+      // The indexes status() counts from were made without trashed_at, so they could not cover its queries: made again.
+      for (const name of ["photos_status", "photos_source"]) {
+        const index = this.rows("SELECT sql FROM sqlite_master WHERE name = ?", name)[0];
+        if (index && !String(index.sql).includes("trashed_at")) this.sql.exec(`DROP INDEX ${name}`);
+      }
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
@@ -315,11 +320,11 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_added ON photos (server_modified DESC, id DESC) WHERE deleted_at IS NULL;
         -- What status() counts the dates by.
-        CREATE INDEX IF NOT EXISTS photos_source ON photos (taken_source) WHERE deleted_at IS NULL;
+        CREATE INDEX IF NOT EXISTS photos_source ON photos (taken_source, trashed_at, deleted_at) WHERE deleted_at IS NULL;
         CREATE INDEX IF NOT EXISTS photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_failed;
-        -- What status() groups by; deleted_at is in it only so the index covers the query.
-        CREATE INDEX IF NOT EXISTS photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, deleted_at) WHERE deleted_at IS NULL;
+        -- What status() groups by; trashed_at and deleted_at are in it only so the index covers the query (SHOWN reads both).
+        CREATE INDEX IF NOT EXISTS photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, trashed_at, deleted_at) WHERE deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_states;
         DROP INDEX IF EXISTS photos_hash;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)

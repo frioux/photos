@@ -234,9 +234,14 @@ export class Captions {
     return at === null ? null : Math.max(at, this.num("caption_next_at"));
   }
 
-  // A request that died with the object may or may not have made a batch: its photos go back to the queue.
+  // A request that died with the object may or may not have made a batch: its photos go back to the queue, and are
+  // given back to the day they were counted in.
   private releaseUnsent(): void {
     this.db.tx(() => {
+      for (const b of this.db.rows("SELECT seq, submitted_at FROM caption_batches WHERE batch_id IS NULL")) {
+        const n = this.db.rows("SELECT COUNT(*) AS n FROM caption_batch_photos WHERE seq = ?", b.seq as number)[0].n as number;
+        this.db.rows("UPDATE caption_usage SET submitted = MAX(0, submitted - ?) WHERE day = ?", n, day(b.submitted_at as number));
+      }
       this.db.rows("DELETE FROM caption_batch_photos WHERE seq IN (SELECT seq FROM caption_batches WHERE batch_id IS NULL)");
       this.db.rows("DELETE FROM caption_batches WHERE batch_id IS NULL");
     });

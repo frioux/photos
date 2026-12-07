@@ -645,9 +645,9 @@ export class FaceStore {
 
   // Merges each of `from` into `target`: their faces move (keeping who decided), the names of rejections follow,
   // and an unnamed target takes the first named source's name. The sources are deleted. "Different people"
-  // decisions about a source pass to the target, and so do its similarity pairs: the target keeps its own and takes
-  // the source's (the higher score where both had one). The scores were taken before the merge, but they still say
-  // who is worth a look until the runner compares people again. A user's merge (`by.userId`) wants a reassign pass; an
+  // decisions about a source pass to the target (they are a user's word, kept). Similarity pairs are the runner's
+  // scores, not decisions: those of each source (forgotten with it) and of the target, whose faces changed, are
+  // dropped, and the runner computes them again. A user's merge (`by.userId`) wants a reassign pass; an
   // automatic one (`by.score`, applied for a runner's proposal) does not. Each source is logged, with exactly the
   // faces it moved, so that it can be undone; the entries' ids are returned (a source with no faces leaves none).
   merge(target: number, from: number[], now: number, by: { score: number } | { userId: string }): { person: PersonSummary; entries: number[] } {
@@ -658,6 +658,7 @@ export class FaceStore {
       const sources = [...new Set(from)].filter((f) => f !== target);
       for (const f of sources) if (!this.db.rows("SELECT 1 FROM people WHERE id = ?", f).length) throw new Error("not found: person");
       if (!sources.length) throw new Error("invalid: nothing to merge");
+      this.db.rows("DELETE FROM person_similarity WHERE person_a = ? OR person_b = ?", target, target);
       let name = t.name as string | null;
       for (const f of sources) {
         const s = this.db.rows("SELECT name, hidden FROM people WHERE id = ?", f)[0];
@@ -682,17 +683,6 @@ export class FaceStore {
            WHERE other != ? ORDER BY other`,
           target, target, f, f, f, target,
         );
-        for (const r of this.db.rows("SELECT * FROM person_similarity WHERE person_a = ? OR person_b = ?", f, f)) {
-          const [other, mine, theirs] = r.person_a === f ? [r.person_b as number, r.faces_a, r.faces_b] : [r.person_a as number, r.faces_b, r.faces_a];
-          if (other === target) continue;
-          const swap = other < target;
-          this.db.rows(
-            `INSERT INTO person_similarity (generation, person_a, person_b, score, faces_a, faces_b) VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT (generation, person_a, person_b) DO UPDATE SET score = excluded.score, faces_a = excluded.faces_a, faces_b = excluded.faces_b
-             WHERE excluded.score > person_similarity.score`,
-            r.generation, swap ? other : target, swap ? target : other, r.score, swap ? theirs : mine, swap ? mine : theirs,
-          );
-        }
         // What was logged about the source now concerns the target. Whether the target took a name is no longer known.
         this.db.rows("UPDATE change_log SET person_id = ?, took_name = 0 WHERE person_id = ?", target, f);
         this.forget(f);

@@ -3,6 +3,7 @@ package decode
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -273,5 +274,24 @@ func TestPNGAndWebPExifChunks(t *testing.T) {
 	webp = append(webp, tiff...)
 	if got := tiffBlock(webp); !bytes.HasPrefix(got, tiff) {
 		t.Fatalf("webp: got %q", got)
+	}
+}
+
+// Only a file that is itself no picture is ErrNotImage; a file that cannot be read is the disk's trouble and is
+// tried again.
+func TestOpenSaysWhetherTheFileOrTheDiskIsAtFault(t *testing.T) {
+	dir := t.TempDir()
+	junk := filepath.Join(dir, "junk.jpg")
+	if err := os.WriteFile(junk, []byte("this is not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(junk); !errors.Is(err, ErrNotImage) {
+		t.Errorf("a corrupt file: %v", err)
+	}
+	if _, err := Open(filepath.Join(dir, "gone.jpg")); err == nil || errors.Is(err, ErrNotImage) {
+		t.Errorf("a missing file: %v", err)
+	}
+	if _, err := Open(dir); err == nil || errors.Is(err, ErrNotImage) {
+		t.Errorf("a directory: %v", err)
 	}
 }

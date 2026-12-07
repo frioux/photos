@@ -587,3 +587,20 @@ it("moves the log of automatic merges into the log of changes, keeping ids, and 
     await state.storage.deleteAlarm();
   });
 });
+
+it("replaces the status indexes made before they held trashed_at, which could not cover status()", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("old-indexes"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    sql.exec("DROP INDEX photos_status");
+    sql.exec("DROP INDEX photos_source");
+    sql.exec("CREATE INDEX photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, deleted_at) WHERE deleted_at IS NULL");
+    sql.exec("CREATE INDEX photos_source ON photos (taken_source) WHERE deleted_at IS NULL");
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20)); // the constructor's migration runs behind blockConcurrencyWhile
+    const plan = (q: string) => sql.exec(`EXPLAIN QUERY PLAN ${q}`).toArray().map((r) => r.detail).join(" | ");
+    expect(plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5")).toContain("COVERING INDEX photos_status");
+    expect(plan("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1")).toContain("COVERING INDEX photos_source");
+  });
+});

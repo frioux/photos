@@ -100,9 +100,6 @@ func Init(libPath string) error {
 	return initErr
 }
 
-// Version is the loaded ONNX Runtime version.
-func Version() string { return ort.GetVersion() }
-
 // NewSession opens a model with the best provider that works and reports
 // which one it was. Providers that fail to initialise are skipped, so a Mac
 // without CoreML support, or a Linux box without CUDA, still runs on CPU.

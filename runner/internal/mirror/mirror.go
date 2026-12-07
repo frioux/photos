@@ -52,10 +52,10 @@ type Face struct {
 func (f *Face) HasDate() bool { return !f.Taken.IsZero() }
 
 // pictureSources are the date sources that come from the picture itself, as the Worker names them (capture.ts):
-// the date a camera or Dropbox read from the file's metadata, a GPS fix, or a date in the file's name. The file's
-// modified time, the EXIF modified time and the upload time say when a file was touched or copied, not when the
-// shot was taken, so they are left out.
-var pictureSources = map[string]bool{"media_info": true, "exif_original": true, "exif_digitized": true, "gps": true, "filename": true}
+// the date a camera or Dropbox read from the file's metadata (the three EXIF times, exif_modified among them, as
+// the Worker counts them), a GPS fix, or a date in the file's name. The file's modified time and the upload time
+// say when a file was touched or copied, not when the shot was taken, so they are left out.
+var pictureSources = map[string]bool{"media_info": true, "exif_original": true, "exif_digitized": true, "exif_modified": true, "gps": true, "filename": true}
 
 // DateTrusted is true when the face's date is known and comes from the picture itself, so that two
 // photos' dates can be compared to say how far apart the shots were.
@@ -191,6 +191,16 @@ func Open(path, model string) (m *Mirror, note string) {
 	m.faces, m.watermark, m.different, m.diffMark, m.loaded = c.faces, c.watermark, c.different, c.diffMark, true
 	m.people, m.peopleMark = c.people, c.peopleMark
 	return m, ""
+}
+
+// Reset forgets everything held, as an empty cache would: the next Sync pulls it all again.
+func (m *Mirror) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.faces, m.watermark, m.loaded = map[int64]*Face{}, "", false
+	m.different, m.diffMark = map[[2]int64]bool{}, ""
+	m.people, m.peopleMark = map[int64]PersonInfo{}, ""
+	m.touch()
 }
 
 // Len is the number of faces held.

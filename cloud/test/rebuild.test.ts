@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { MergeSuggestion, MixedPerson, SimilarPerson } from "../src/shared/types";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import { call, J, libraryRows, reset, signIn } from "./helpers";
 import { face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
-const J = (r: Response) => r.json() as Promise<any>;
 
 let axis = 0;
 // A photo with `n` faces; returns the photo id and the faces.

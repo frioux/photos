@@ -64,6 +64,7 @@ type fakeWorker struct {
 	failMethods          map[string]bool     // calls of these methods answer an error
 	failPull             bool                // PullFaces answers an error
 	pulls                int                 // PullFaces calls so far
+	rejectSince          bool                // PullFaces answers invalid to any watermark but "" (a cache the Worker no longer accepts)
 	failPullNth          int                 // when not 0, the PullFaces call with this number (from 1) answers an error, once
 	taken                map[int64]time.Time // photo id -> the date the Worker holds, from an EXIF source; PullFaces sends it
 
@@ -558,7 +559,9 @@ func (f *fakeWorker) dispatch(method string, a map[string]any) (res any, errv ma
 		}
 	case "PullFaces":
 		f.pulls++
-		if f.failPull || (f.failPullNth > 0 && f.pulls == f.failPullNth) {
+		if since, _ := a["since"].(string); f.rejectSince && since != "" {
+			errv = fail("invalid", "since: not a watermark")
+		} else if f.failPull || (f.failPullNth > 0 && f.pulls == f.failPullNth) {
 			errv = fail("invalid", "the Worker is unwell")
 		} else {
 			res, errv = f.pull(a)

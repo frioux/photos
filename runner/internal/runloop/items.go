@@ -144,7 +144,7 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 		if p := recover(); p != nil {
 			r.log.Error("panic while processing", "kind", it.Kind, "photo", it.PhotoID, "panic", p, "stack", string(debug.Stack()))
 			out, ids, err = failed, nil, fmt.Errorf("panic: %v", p)
-			r.fail(hard, it, err, true)
+			r.fail(hard, it, err, false) // our own bug is not the photo's fault: the fixed binary must reach it
 			h.settle()
 		}
 	}()
@@ -256,8 +256,11 @@ func (r *Runner) render(ctx context.Context, it item) error {
 		defer func() { <-r.cpu }()
 		var err error
 		img, err = decode.Open(path)
-		if err != nil {
+		if errors.Is(err, decode.ErrNotImage) {
 			return permanent("not a decodable image: %v", err)
+		}
+		if err != nil {
+			return fmt.Errorf("reading the original: %w", err) // the disk's trouble, not the photo's: tried again
 		}
 		var err1, err2 error
 		lg, _, _, err1 = render.JPEG(img.RGBA, render.Lg)

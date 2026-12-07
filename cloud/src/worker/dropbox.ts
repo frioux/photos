@@ -264,7 +264,7 @@ export class Dropbox {
       const tag = e?.failure?.[".tag"];
       if (!tag) return { error: "Dropbox returned no thumbnail", unsupported: false };
       const nested = tag === "path" ? `/${(e!.failure!.path as { ".tag"?: string } | undefined)?.[".tag"] ?? "?"}` : "";
-      return { error: `thumbnail ${tag}${nested}`, unsupported: tag !== "path" };
+      return { error: `thumbnail ${tag}${nested}`, unsupported: tag !== "path" && tag !== "other" };
     });
   }
 

@@ -173,7 +173,8 @@ All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-js
 
 ### Assignment and clustering rules (`internal/cluster`)
 
-Assignment follows the sketch: of the assigned faces, those of people the face was rejected from are
+Assignment follows the sketch (this is the plain rule; `run` applies it through `Matcher.MatchConstrained`, with the same-photo and
+same-time rules below, and the plain rule is not exported, so nothing can pick it up by mistake): of the assigned faces, those of people the face was rejected from are
 left out; the 5 nearest must all be one person and the nearest must reach similarity 0.5. Fewer than
 5 assigned faces: the rule applies to those there are. Clustering links two faces when each is in the
 other's 10 nearest and their cosine distance is at most 0.6, takes connected components, and keeps
@@ -183,7 +184,7 @@ with `faces-eval` on real photos.
 
 **Three tiers: what users said first, then so a fragment can be absorbed.** An unnamed group made by clustering is provisional, but
 if all groups voted, a face in a fragment of a known person would have its own group-mates for nearest
-neighbours and stay put. So `cluster.Matcher` votes in three tiers. An *anchor* is a face of a person a
+neighbours and stay put. So `cluster.Matcher` (through `MatchConstrained`; with an empty `Constraints` and `Occupancy` it is the plain rule) votes in three tiers. An *anchor* is a face of a person a
 user has placed (a face a user put in them or a person the Worker's `PullPeople` says is named). Tier 1, only for a face whose person has a face a user placed (*confirmed*): over confirmed faces alone, if the nearest one of another person reaches 0.5 and beats the nearest of the face's own person by 0.05, the face moves to that person; if the own person reaches 0.5 and beats every other by 0.05, the face stays and no later tier is consulted; otherwise the next tiers decide. This is what separates look-alikes (siblings) whose automatic faces were mingled and would otherwise vouch for each other in tier 2; a person with no confirmed face skips the tier. Tier 2: the 5 nearest *anchors* must agree on one person and the nearest reach 0.5: the face moves
 to that person, from an unnamed group or from nowhere. Tier 3, only for a face that is in no anchored person
 (unassigned, or in a provisional group): the plain rule over every assigned face, which is how an
@@ -212,7 +213,7 @@ photo ids the results are the plain rules' (tested).
   `ClusterLinks(vecs, meta, knn, ConstrainedOptions)` then links mutual (or `Either`) neighbours with cosine at least `MinSim`
   strongest first, and refuses a link when the joined component would hold two faces of one photo under `DupSim` (per-component
   photo to faces maps, the small merged into the large); `ClusterConstrained` is both. 30,000 faces take about 25 seconds (27,000 about 5 on an M2 Pro).
-- `Matcher.MatchConstrained(q, Meta, current, AssignOptions, Constraints, *Occupancy)` is `Match` where the neighbours of a dated
+- `Matcher.MatchConstrained(q, Meta, current, AssignOptions, Constraints, *Occupancy)` is the three-tier match, the one entry point, where the neighbours of a dated
   face are the assigned faces within the window (`Assigned.Meta` carries their dates) and a person with a different face of the same photo
   (per the `Occupancy`, built by `NewOccupancy(assigned)`) is never proposed. Several unassigned faces of a photo may want one person:
   `Occupancy.Accept(proposals, dupSim)` applies proposals best score first, re-checking each against what the person has in the

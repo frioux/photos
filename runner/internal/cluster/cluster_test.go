@@ -74,33 +74,33 @@ func TestAssign(t *testing.T) {
 	q := axis(16, 1)
 	q[0] = 0.05
 	q = unit(q)
-	p, sim, ok := Assign(q, as, AssignOptions{})
+	p, sim, ok := NewIndex(as).assign(q, AssignOptions{}, nil)
 	if !ok || p != 2 || sim < 0.9 {
 		t.Fatalf("got %d %v %v", p, sim, ok)
 	}
 	// Rejected people are never proposed, even if nearest.
-	if p, _, ok := Assign(q, as, AssignOptions{Rejected: map[int64]bool{2: true}}); ok && p == 2 {
+	if p, _, ok := NewIndex(as).assign(q, AssignOptions{Rejected: map[int64]bool{2: true}}, nil); ok && p == 2 {
 		t.Fatal("proposed rejected person")
 	}
 	// Below the similarity threshold: no proposal.
-	if _, _, ok := Assign(axis(16, 5), as, AssignOptions{}); ok {
+	if _, _, ok := NewIndex(as).assign(axis(16, 5), AssignOptions{}, nil); ok {
 		t.Fatal("assigned an unrelated face")
 	}
 	// Neighbours that disagree: a face midway between the two people.
 	mid := make([]float32, 16)
 	mid[0], mid[1] = 1, 1
 	mid = unit(mid)
-	if _, _, ok := Assign(mid, as, AssignOptions{MinSim: 0.3}); ok {
+	if _, _, ok := NewIndex(as).assign(mid, AssignOptions{MinSim: 0.3}, nil); ok {
 		t.Fatal("assigned despite disagreement")
 	}
-	if _, _, ok := Assign(q, nil, AssignOptions{}); ok {
+	if _, _, ok := NewIndex(nil).assign(q, AssignOptions{}, nil); ok {
 		t.Fatal("assigned with nothing to match")
 	}
 }
 
 func TestAssignFewerThanK(t *testing.T) {
 	as := []Assigned{{Vec: axis(4, 0), Person: 7}, {Vec: axis(4, 0), Person: 7}}
-	if p, _, ok := Assign(axis(4, 0), as, AssignOptions{}); !ok || p != 7 {
+	if p, _, ok := NewIndex(as).assign(axis(4, 0), AssignOptions{}, nil); !ok || p != 7 {
 		t.Fatal("two agreeing faces should assign")
 	}
 }
@@ -163,10 +163,10 @@ func TestClusterMutualKStopsChaining(t *testing.T) {
 func TestAssignLeavesOutTheFaceItself(t *testing.T) {
 	a := axis(4, 0)
 	as := []Assigned{{ID: 1, Vec: a, Person: 7}, {ID: 2, Vec: axis(4, 1), Person: 7}}
-	if p, _, ok := Assign(a, as, AssignOptions{}); !ok || p != 7 {
+	if p, _, ok := NewIndex(as).assign(a, AssignOptions{}, nil); !ok || p != 7 {
 		t.Fatal("without Self the face finds itself")
 	}
-	if _, _, ok := NewIndex(as).Assign(a, AssignOptions{Self: 1}); ok {
+	if _, _, ok := NewIndex(as).assign(a, AssignOptions{Self: 1}, nil); ok {
 		t.Fatal("a face was matched to itself")
 	}
 }

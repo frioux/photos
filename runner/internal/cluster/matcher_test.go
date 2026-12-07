@@ -70,7 +70,7 @@ func TestFragmentOfAKnownPersonIsAbsorbedAndStrangersAreNot(t *testing.T) {
 		to = map[int64]int{}
 		for _, id := range ids {
 			f := byID[id]
-			if p, _, ok := m.Match(f.Vec, f.Person, AssignOptions{Self: f.ID}); ok && p != f.Person {
+			if p, _, ok := m.match(f.Vec, f.Person, AssignOptions{Self: f.ID}, nil); ok && p != f.Person {
 				to[p]++
 			}
 		}
@@ -81,7 +81,7 @@ func TestFragmentOfAKnownPersonIsAbsorbedAndStrangersAreNot(t *testing.T) {
 	stuck := 0
 	for _, id := range fragment {
 		f := byID[id]
-		if p, _, ok := idx.Assign(f.Vec, AssignOptions{Self: f.ID}); !ok || p == f.Person {
+		if p, _, ok := idx.assign(f.Vec, AssignOptions{Self: f.ID}, nil); !ok || p == f.Person {
 			stuck++
 		}
 	}
@@ -103,7 +103,7 @@ func TestFragmentOfAKnownPersonIsAbsorbedAndStrangersAreNot(t *testing.T) {
 	for _, id := range autoAlice {
 		for _, f := range w2.faces {
 			if f.ID == id {
-				if p, _, ok := m2.Match(f.Vec, 1, AssignOptions{Self: f.ID}); ok && p != 1 {
+				if p, _, ok := m2.match(f.Vec, 1, AssignOptions{Self: f.ID}, nil); ok && p != 1 {
 					t.Errorf("an anchored person's face went to %d", p)
 				}
 			}
@@ -117,12 +117,12 @@ func TestUnplacedGroupsStillGainFacesByTheirOwnRule(t *testing.T) {
 	w := &world{}
 	w.add(20, false, many(rng, dana, 8, 0.5)...) // an unnamed group, no anchors anywhere
 	m := NewMatcher(w.faces)
-	p, _, ok := m.Match(faceNear(rng, dana, 0.5), 0, AssignOptions{})
+	p, _, ok := m.match(faceNear(rng, dana, 0.5), 0, AssignOptions{}, nil)
 	if !ok || p != 20 {
 		t.Fatalf("a new face of an unnamed group's person: %d %v", p, ok)
 	}
 	// A face rejected from that group is not offered it.
-	if _, _, ok := m.Match(faceNear(rng, dana, 0.5), 0, AssignOptions{Rejected: map[int64]bool{20: true}}); ok {
+	if _, _, ok := m.match(faceNear(rng, dana, 0.5), 0, AssignOptions{Rejected: map[int64]bool{20: true}}, nil); ok {
 		t.Fatal("proposed a rejected person")
 	}
 }
@@ -166,7 +166,7 @@ func TestConfirmedFacesDecideBetweenLookAlikes(t *testing.T) {
 					opt = o(id)
 					opt.Self = f.ID
 				}
-				if p, _, ok := m.Match(f.Vec, f.Person, opt); ok && p != f.Person {
+				if p, _, ok := m.match(f.Vec, f.Person, opt, nil); ok && p != f.Person {
 					to[p]++
 				}
 			}

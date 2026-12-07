@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PersonPictures } from "../src/shared/types";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import { call, J, libraryRows, reset, signIn } from "./helpers";
 import { err, face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
-const J = (r: Response) => r.json() as Promise<any>;
 
 let axis = 0;
 // An unnamed group of `n` faces made by clustering, the faces' detection scores rising with their order.

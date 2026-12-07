@@ -292,8 +292,16 @@ export function Lightbox(props: {
   const showsImage = row && (row.kind === "video" || row.thumbState === "done");
   const source = detail?.takenSource ? SOURCES[detail.takenSource] : null;
 
+  // The dialog takes focus when it opens (without scrolling the page behind), and gives it back to what had it.
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement;
+    dialog.current?.focus({ preventScroll: true });
+    return () => before instanceof HTMLElement && before.isConnected && before.focus({ preventScroll: true });
+  }, []);
+
   return (
-    <div class="lightbox" role="dialog" aria-modal="true">
+    <div class="lightbox" role="dialog" aria-modal="true" tabIndex={-1} ref={dialog}>
       <div
         class="stage"
         onTouchStart={(e) => {

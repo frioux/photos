@@ -3,12 +3,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
 import type { Library } from "../src/worker/library";
 import type { PhotoDetail, Status } from "../src/shared/types";
-import { call, libraryRows, libraryStub, ORIGIN, reset, signIn, workerEnv } from "./helpers";
+import { call, connect as socket, inLibrary, J, libraryRows, libraryStub, ORIGIN, reset, signIn, workerEnv } from "./helpers";
 import { bearer, err, face, findFaces, JPEG, ok, photoRow, put, rpc, runnerFetch, seed } from "./runner-helpers";
 
 beforeEach(reset);
 
-const J = (r: Response) => r.json() as Promise<any>;
 const status = async (cookie: string) => (await J(await call("GET", "/api/status", undefined, cookie))) as Status;
 
 describe("authentication", () => {
@@ -189,6 +188,16 @@ describe("leases, failures and retries", () => {
     await libraryRows(`UPDATE photos SET render_tries = 5, render_after = 0 WHERE id = ${b}`);
     expect((await ok("Claim", { kinds: ["render"] })).items).toEqual([]);
     expect(await photoRow(b)).toMatchObject({ render_state: "failed", render_error: "leased 5 times without a result" });
+  });
+
+  it("keeps the first 300 characters of a longer error, and refuses an empty or missing one", async () => {
+    const id = await seed("a", { thumb: "unsupported" });
+    const [item] = (await ok("Claim", { kinds: ["render"] })).items;
+    const args = { kind: "render", photo_id: id, attempt: 1, version: item.version };
+    await err("Fail", { ...args, error: "" }, "invalid");
+    await err("Fail", { ...args, error: 5 }, "invalid");
+    await ok("Fail", { ...args, error: "x".repeat(2500) });
+    expect((await photoRow(id)).render_error).toBe("x".repeat(300));
   });
 
   it("starts over when the file's content changes while it is leased", async () => {
@@ -545,21 +554,7 @@ describe("the report and the runner's status", () => {
 });
 
 describe("the socket", () => {
-  async function connect() {
-    const res = await runnerFetch("/runner/ws", { headers: { Upgrade: "websocket" } });
-    expect(res.status).toBe(101);
-    const ws = res.webSocket!;
-    ws.accept();
-    const messages: string[] = [];
-    const closed: number[] = [];
-    ws.addEventListener("message", (e) => messages.push(e.data as string));
-    ws.addEventListener("close", (e) => closed.push(e.code));
-    const next = async (n = messages.length + 1) => {
-      for (let i = 0; i < 200 && messages.length < n; i++) await new Promise((r) => setTimeout(r, 5));
-      return messages[n - 1];
-    };
-    return { ws, messages, closed, next };
-  }
+  const connect = () => socket("/runner/ws", bearer);
 
   it("answers calls with the same shapes as HTTP, and pings without a call", async () => {
     const a = await seed("a", { thumb: "unsupported" });
@@ -582,7 +577,7 @@ describe("the socket", () => {
     const one = await connect();
     const two = await connect();
     for (let i = 0; i < 100 && !one.closed.length; i++) await new Promise((r) => setTimeout(r, 5));
-    expect(one.closed).toEqual([1000]);
+    expect(one.closed).toEqual([{ code: 1000, reason: "replaced" }]);
     two.ws.send("ping");
     expect(await two.next()).toBe("pong");
     const { cookie } = await signIn("Vi", "viewer");
@@ -618,14 +613,13 @@ describe("the socket", () => {
     // Dropbox giving up on a file: the Library notes it for the runner (pushed at the end of the alarm that did it).
     await runInDurableObject(libraryStub(), async (l: Library) => {
       await (l as unknown as { thumbOutcome(r: unknown, s: string, e: string | null): Promise<void> }).thumbOutcome({ id: a, dropbox_id: "id:a", content_hash: "h-a" }, "unsupported", "x");
-      (l as unknown as { flushWake(): void }).flushWake();
     });
+    await runInDurableObject(libraryStub(), (l: Library) => l.alarm());
     await next(before + 3);
     expect(wakes()).toBe(before + 3);
   });
 });
 
-const inLibrary = <R>(f: (l: Library) => R | Promise<R>) => runInDurableObject(libraryStub(), (l: Library) => f(l));
 // The knobs tests turn are put back, and a wake left pending or a socket left open by an earlier test is forgotten.
 beforeEach(() =>
   inLibrary((l) => {

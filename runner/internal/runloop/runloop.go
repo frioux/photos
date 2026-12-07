@@ -128,6 +128,7 @@ type Runner struct {
 	pending           []int64 // faces stored and not yet assigned
 	newSinceCluster   int
 	clusterCursor     int64 // the last face id of the clustering window before
+	mirrorReset       bool  // the cache was thrown away and no sync has worked since
 	clusterMore       bool  // the sweep of the unassigned faces has windows left
 	newSinceSim       int
 	lastSimilarity    time.Time
@@ -264,6 +265,11 @@ func (r *Runner) loop(soft, hard context.Context) error {
 				continue
 			}
 			synced = true
+			// What is owed to clustering is only in memory: a restart between a batch's faces being stored and
+			// its pass leaves faces nobody placed and nothing to say so. Each process sweeps once.
+			if r.newSinceCluster == 0 && len(r.mir.Unassigned()) > 0 {
+				r.newSinceCluster = 1
+			}
 			r.warnForeign()
 			r.logPeople()
 		}
@@ -499,18 +505,28 @@ func (r *Runner) syncPeople(ctx context.Context) error {
 	return err
 }
 
-// syncMirror is PullFaces from the watermark until there is no more.
+// syncMirror is PullFaces from the watermark until there is no more. An error that waiting will not cure (a
+// watermark the Worker no longer accepts, say) means the cache is at fault, and it is disposable: it is thrown
+// away and pulled again from empty, once until a sync works. Unauthorized is the token's fault, not the cache's.
 func (r *Runner) syncMirror(ctx context.Context) error {
 	before := r.mir.Len()
 	t0 := time.Now()
-	err := r.mir.Sync(ctx, func(ctx context.Context, since string, limit int, emb bool) (mirror.Page, error) {
+	pull := func(ctx context.Context, since string, limit int, emb bool) (mirror.Page, error) {
 		var p mirror.Page
 		err := r.cloud.Call(ctx, "PullFaces", map[string]any{"since": since, "limit": limit, "embeddings": emb}, &p)
 		return p, err
-	})
+	}
+	err := r.mir.Sync(ctx, pull)
+	if err != nil && !cloud.Temporary(err) && !cloud.IsCode(err, "unauthorized") && !r.mirrorReset {
+		r.log.Warn("the Worker refused the face cache's place; pulling every face again", "err", err)
+		r.mirrorReset = true
+		r.mir.Reset()
+		err = r.mir.Sync(ctx, pull)
+	}
 	if err != nil {
 		return err
 	}
+	r.mirrorReset = false
 	if err := r.syncPeople(ctx); err != nil {
 		return err
 	}

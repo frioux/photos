@@ -5,8 +5,8 @@ import type { Entry } from "../src/worker/dropbox";
 import { heicHead } from "./heic-fixture";
 import type { FoldersResponse, PhotoDetail, PhotosResponse, Status } from "../src/shared/types";
 import {
-  alarmAt, allThumbs, call, deleted, fakeDropbox, file, fileInfo, fire, jpegWithExif, libraryRows, libraryStub, link, mediaInfo, notFound, page, pendingInfo,
-  rateLimited, reset, settle, signIn, thumbBytes, thumbEntries, thumbFail, thumbOk, workerEnv,
+  alarmAt, allThumbs, call, deleted, fakeDropbox, file, fileInfo, fire, jpegWithExif, libraryRows, libraryStub, link, mediaInfo, notFound, page,
+  pendingInfo, rateLimited, reset, settle, signIn, status, thumbBytes, thumbEntries, thumbFail, thumbOk, workerEnv,
 } from "./helpers";
 
 beforeEach(async () => {
@@ -38,7 +38,6 @@ const row = async (id: string) => (await libraryRows(`SELECT * FROM photos WHERE
 const decode = (b: ArrayBuffer) => new TextDecoder().decode(b);
 const text = async (key: string) => decode(await (await workerEnv.BUCKET.get(key))!.arrayBuffer());
 const keys = async () => (await workerEnv.BUCKET.list()).objects.map((o) => o.key).sort();
-const status = () => runInDurableObject(libraryStub(), (l: Library) => l.status());
 const big = (id: string, path: string) => ({ ...file(id, path), size: 30 * 1024 * 1024 });
 
 describe("thumbnails", () => {
@@ -71,12 +70,13 @@ describe("thumbnails", () => {
 
   it("marks what Dropbox cannot convert unsupported and other failures failed, each with its reason", async () => {
     const fake = await crawl(
-      [file("a", "/a.jpg"), file("h", "/h.heic"), file("c", "/c.jpg"), file("m", "/m.jpg"), big("g", "/g.jpg"), file("v", "/v.mov")],
+      [file("a", "/a.jpg"), file("h", "/h.heic"), file("c", "/c.jpg"), file("m", "/m.jpg"), file("o", "/o.jpg"), big("g", "/g.jpg"), file("v", "/v.mov")],
       (f) => {
         f.on.thumbs = allThumbs({
           "id:h": thumbFail("unsupported_extension"),
           "id:c": thumbFail("conversion_error"),
           "id:m": thumbFail("path", "not_found"),
+          "id:o": thumbFail("other"), // Dropbox's own trouble, not a property of the file: it is tried again, not sent to the runner
         });
       },
     );
@@ -84,6 +84,7 @@ describe("thumbnails", () => {
     expect(await row("h")).toMatchObject({ thumb_state: "unsupported", error: "thumbnail unsupported_extension" });
     expect(await row("c")).toMatchObject({ thumb_state: "unsupported", error: "thumbnail conversion_error" });
     expect(await row("m")).toMatchObject({ thumb_state: "failed", error: "thumbnail path/not_found" });
+    expect(await row("o")).toMatchObject({ thumb_state: "failed", error: "thumbnail other" });
     // Over 20 MB is not even asked about; a video has no thumbnail to ask for.
     expect(await row("g")).toMatchObject({ thumb_state: "unsupported" });
     expect((await row("g")).error).toContain("20 MB");
@@ -942,6 +943,22 @@ describe("status and retry", () => {
     });
     const owner = await signIn("Owner", "owner");
     expect((await call("POST", "/api/status/retry", undefined, owner.cookie)).status).toBe(200);
+  });
+});
+
+describe("a thumbnail call that keeps failing", () => {
+  it("blames the photos at the head of the queue after the sixth failure, so the rest go on", async () => {
+    await crawl([file("a", "/a.jpg"), file("b", "/b.jpg")], (f) => {
+      f.on.thumbs = () => new Response("down", { status: 503 });
+    });
+    // The crawl's own alarm was failure one; each of these is another, and the sixth gives up on the head photos.
+    for (let i = 0; i < 6; i++) {
+      if ((await status()).thumbs.failed) break;
+      await fire();
+    }
+    expect((await status()).thumbs.failed).toBe(2);
+    expect(await row("a")).toMatchObject({ thumb_state: "failed" });
+    expect((await row("a")).error).toContain("503");
   });
 });
 

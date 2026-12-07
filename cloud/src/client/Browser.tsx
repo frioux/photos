@@ -34,10 +34,14 @@ interface Loaded {
 }
 
 // The pages and scroll offset of the last list shown, so People and back lands where you were. Dropped after
-// KEEP_MS (photos change under it) and when the screen, mode or filters differ.
+// KEEP_MS (photos change under it) and when the screen, mode or filters differ. The last KEPT_LISTS are kept, by key, so
+// that a person's page opened from the timeline does not push the timeline out.
 const KEEP_MS = 5 * 60_000;
+// The most face ids one correction request takes (the server's limit).
+const CORRECTION_IDS = 500;
 // `bin` is the count of restores when it was kept: after a restore the photos it lacks are loaded again.
-let kept: { key: string; data: Loaded; top: number; at: number; bin: number } | null = null;
+const KEPT_LISTS = 3;
+const kept = new Map<string, { data: Loaded; top: number; at: number; bin: number }>();
 
 const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
 
@@ -137,7 +141,8 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
-  const back = kept && kept.key === shownKey && kept.bin === restoredCount() && Date.now() - kept.at < KEEP_MS ? kept : null;
+  const k = kept.get(shownKey);
+  const back = k && k.bin === restoredCount() && Date.now() - k.at < KEEP_MS ? k : null;
   const [data, setData] = useState<Loaded>(
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
@@ -220,7 +225,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   useEffect(() => {
     if (seenRestored.current === restored) return;
     seenRestored.current = restored;
-    void fetchPage(null, true);
+    reload();
   }, [restored]);
 
   // Choosing is of faces or of photos, not both: switching what is listed ends it.
@@ -238,7 +243,10 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   useEffect(
     () => () => {
       const l = latest.current;
-      kept = l.data.photos.length ? { key: l.key, data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() } : null;
+      kept.delete(l.key);
+      if (!l.data.photos.length) return;
+      kept.set(l.key, { data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() });
+      if (kept.size > KEPT_LISTS) kept.delete(kept.keys().next().value!);
     },
     [],
   );
@@ -303,19 +311,37 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     if (picking) loadPeople(true).then((r) => setPeople(r.people)).catch((e) => setActionError(errorMessage(e)));
   }, [picking]);
 
-  // Each body corrects the faces it names. Afterwards the people are asked for again and the list is loaded again.
+  // Each body corrects the faces it names, in requests of at most CORRECTION_IDS (the server's limit). Afterwards the
+  // people are asked for again and the list is loaded again. When a request fails, the faces of the ones before it are
+  // corrected: the list is loaded again, and only the faces not yet corrected stay selected.
   const act = async (bodies: Record<string, unknown>[]) => {
     setActionError("");
+    const done = new Set<number>();
+    let error = "";
     try {
-      for (const body of bodies) await api("PATCH", "/api/faces", body);
+      for (const first of bodies) {
+        let body = first;
+        const ids = body.ids as number[];
+        for (let i = 0; i < ids.length; i += CORRECTION_IDS) {
+          const chunk = ids.slice(i, i + CORRECTION_IDS);
+          const r = await api<{ person: { id: number } | null }>("PATCH", "/api/faces", { ...body, ids: chunk });
+          // A new person is made by the first request; the rest of the faces go to that person, not to a namesake.
+          if (body.newPerson !== undefined && r.person) body = { personId: r.person.id };
+          chunk.forEach((id) => done.add(id));
+        }
+      }
     } catch (e) {
-      setActionError(errorMessage(e));
-      return;
+      error = errorMessage(e);
     }
+    if (error) setActionError(error);
+    if (!done.size) return;
     forgetPeople();
-    setSelected(new Set());
-    setSelecting(false);
-    setPicking(false);
+    if (error) setSelected((s) => new Set([...s].filter((i) => !done.has(i))));
+    else {
+      setSelected(new Set());
+      setSelecting(false);
+      setPicking(false);
+    }
     onChanged?.();
     reload();
   };
@@ -440,6 +466,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
       <div
         class="scroll grid"
         ref={box}
+        inert={openId !== null}
         onScroll={(e) => {
           const top = (e.currentTarget as HTMLElement).scrollTop;
           setView((v) => (Math.abs(v.top - top) < 1 ? v : { ...v, top }));

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import { call, J, libraryRows, reset, signIn } from "./helpers";
 import { face, findFaces, seed } from "./runner-helpers";
 
 let owner: { cookie: string };
@@ -7,7 +7,6 @@ beforeEach(async () => {
   await reset();
   owner = await signIn("Owner", "owner");
 });
-const J = (r: Response) => r.json() as Promise<any>;
 
 // Photos by path; the ones under /Pics/Private and /Pics/Private/Deep, each with one face.
 async function library() {

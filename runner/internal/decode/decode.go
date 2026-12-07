@@ -4,6 +4,7 @@ package decode
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -65,7 +66,11 @@ type Image struct {
 	Meta Meta
 }
 
-// Open reads and decodes a file.
+// ErrNotImage marks an error that is about the file's bytes (too large, or not a picture any decoder reads), as
+// opposed to failing to read it: only these will never fix themselves.
+var ErrNotImage = errors.New("not a decodable image")
+
+// Open reads and decodes a file. Errors that are the file's own fault wrap ErrNotImage; a failed open or read does not.
 func Open(path string) (*Image, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -77,11 +82,11 @@ func Open(path string) (*Image, error) {
 		return nil, err
 	}
 	if len(data) > MaxFileBytes {
-		return nil, fmt.Errorf("%s: larger than %d bytes", path, MaxFileBytes)
+		return nil, fmt.Errorf("%w: %s: larger than %d bytes", ErrNotImage, path, MaxFileBytes)
 	}
 	img, err := Decode(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrNotImage, path, err)
 	}
 	return img, nil
 }

@@ -210,7 +210,7 @@ func TestMatchConstrainedWindowAndSamePhoto(t *testing.T) {
 	q := faceNear(rng, id, 0.2)
 	qm := Meta{Photo: 900, Taken: at(3652)}
 	o := AssignOptions{}
-	if p, _, ok := m.Match(q, 0, o); !ok || p != 1 {
+	if p, _, ok := m.match(q, 0, o, nil); !ok || p != 1 {
 		t.Fatalf("plain rule: %v %v", p, ok)
 	}
 	if p, _, ok := m.MatchConstrained(q, qm, 0, o, Constraints{}, nil); !ok || p != 1 {

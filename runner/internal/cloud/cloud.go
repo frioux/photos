@@ -123,9 +123,6 @@ func (c *Client) socket() *socket {
 	return c.sock
 }
 
-// Connected says whether the socket is up.
-func (c *Client) Connected() bool { return c.socket() != nil }
-
 type request struct {
 	ID     *int64 `json:"id,omitempty"`
 	Method string `json:"method"`

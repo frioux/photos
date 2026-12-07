@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Change, MergeSuggestion, PersonSummary, SimilarPerson } from "../src/shared/types";
-import { call, libraryRows, reset, signIn } from "./helpers";
+import { call, J, libraryRows, reset, signIn } from "./helpers";
 import { err, face, findFaces, ok, seed } from "./runner-helpers";
 
 beforeEach(reset);
-const J = (r: Response) => r.json() as Promise<any>;
 
 let axis = 0;
 // An unnamed group of `n` faces made by clustering (each face its own photo and its own axis). Returns the person and faces.
@@ -179,18 +178,15 @@ describe("different people", () => {
     expect(await libraryRows(`SELECT COUNT(*) AS n FROM person_different WHERE person_a = ${b.id} OR person_b = ${b.id}`)).toEqual([{ n: 0 }]);
   });
 
-  it("passes a merged-away person's similarity pairs to the survivor, drops an emptied person's, and asks for a reassign pass", async () => {
+  it("drops the similarity pairs of a merged-away person and of the survivor, whose faces changed, drops an emptied person's, and asks for a reassign pass", async () => {
     const ed = await signIn("Ed", "editor");
     const [a, b, c, d] = [await group(), await group(), await group(), await group()];
     await replace([pair(a.id, b.id, 0.9), pair(a.id, c.id, 0.6, [a.faces[0]], [c.faces[0]]), pair(b.id, c.id, 0.7, [b.faces[1]], [c.faces[1]]), pair(b.id, d.id, 0.5), pair(a.id, d.id, 0.65)]);
     await call("POST", `/api/people/${a.id}/merge`, { from: b.id }, ed.cookie);
-    // The survivor still has someone to be compared with: its own pairs and the other's, the higher score of the two.
-    expect(await libraryRows("SELECT person_a, person_b, score FROM person_similarity ORDER BY score DESC")).toEqual([
-      { person_a: a.id, person_b: c.id, score: 0.7 },
-      { person_a: a.id, person_b: d.id, score: 0.65 },
-    ]);
+    // The survivor's faces changed and the other is gone: every pair of either is dropped until the runner compares again.
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM person_similarity")).toEqual([{ n: 0 }]);
     const similar: SimilarPerson[] = (await J(await call("GET", `/api/people/${a.id}/similar`, undefined, ed.cookie))).similar;
-    expect(similar[0]).toMatchObject({ person: { id: c.id }, score: 0.7, mine: [{ id: b.faces[1] }], theirs: [{ id: c.faces[1] }] });
+    expect(similar).toEqual([]);
     expect(await libraryRows("SELECT value FROM sync_state WHERE key = 'reassign_seq'")).toEqual([{ value: "1" }]);
     await replace([pair(a.id, c.id, 0.8)]);
     await call("PATCH", "/api/faces", { ids: c.faces, newPerson: "Cee" }, ed.cookie); // the group empties and goes

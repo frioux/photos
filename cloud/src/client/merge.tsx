@@ -176,7 +176,6 @@ export async function choosePicture(personId: number, faceId: number): Promise<P
   clearNotice();
   const p = await api<PersonSummary>("PATCH", `/api/people/${personId}`, { coverFaceId: faceId });
   forgetPeople();
-  offerUndo("Picture changed.", []);
   return p;
 }
 

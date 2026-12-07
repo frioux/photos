@@ -72,16 +72,6 @@ type AssignOptions struct {
 	Self int64
 }
 
-// Assign proposes a person for a face: the K nearest assigned faces, leaving
-// out those of rejected people, must all belong to one person and the nearest
-// must be at least MinSim similar. With fewer than K assigned faces in the
-// library the rule applies to those there are. ok is false when there is no
-// proposal. Matching faces rather than a per-person centroid lets one person
-// span ages.
-func Assign(q []float32, assigned []Assigned, o AssignOptions) (person int64, sim float32, ok bool) {
-	return NewIndex(assigned).Assign(q, o)
-}
-
 // Index is a corpus of assigned faces prepared for many queries.
 type Index struct {
 	assigned []Assigned
@@ -89,7 +79,7 @@ type Index struct {
 	stamps   []int64 // the dates of assigned, for the constrained rules
 }
 
-// NewIndex prepares assigned for Assign queries.
+// NewIndex prepares assigned for assign queries.
 func NewIndex(assigned []Assigned) *Index {
 	corpus := make([][]float32, len(assigned))
 	stamps := make([]int64, len(assigned))
@@ -100,13 +90,15 @@ func NewIndex(assigned []Assigned) *Index {
 	return &Index{assigned, corpus, stamps}
 }
 
-// Assign is the package-level Assign against the prepared corpus; it is safe
-// for concurrent use.
-func (x *Index) Assign(q []float32, o AssignOptions) (person int64, sim float32, ok bool) {
-	return x.assign(q, o, nil)
-}
-
-// assign is Assign, with the assigned faces the gate allows when it is not nil.
+// assign proposes a person for a face: the K nearest assigned faces, leaving
+// out those of rejected people, must all belong to one person and the nearest
+// must be at least MinSim similar. With fewer than K assigned faces in the
+// library the rule applies to those there are. ok is false when there is no
+// proposal. Matching faces rather than a per-person centroid lets one person
+// span ages. Only the assigned faces the gate allows are seen when it is not nil.
+// It is safe for concurrent use. Production goes through Matcher.MatchConstrained,
+// which also applies the same-photo and same-time rules; this plain rule is what
+// the unconstrained tests and that one share.
 func (x *Index) assign(q []float32, o AssignOptions, g *gate) (person int64, sim float32, ok bool) {
 	assigned, corpus := x.assigned, x.corpus
 	if o.K == 0 {
@@ -163,7 +155,7 @@ type Matcher struct {
 	hasConfirmed map[int64]bool
 }
 
-// NewMatcher prepares assigned for Match queries.
+// NewMatcher prepares assigned for MatchConstrained queries.
 func NewMatcher(assigned []Assigned) *Matcher {
 	m := &Matcher{all: NewIndex(assigned), anchored: map[int64]bool{}, hasConfirmed: map[int64]bool{}}
 	var anchors []Assigned
@@ -184,13 +176,9 @@ func NewMatcher(assigned []Assigned) *Matcher {
 // Anchored says whether people has a user-placed face (see Assigned.Anchor).
 func (m *Matcher) Anchored(person int64) bool { return m.anchored[person] }
 
-// Match proposes a person for a face currently in `current` (0 for none). It is
-// safe for concurrent use.
-func (m *Matcher) Match(q []float32, current int64, o AssignOptions) (person int64, sim float32, ok bool) {
-	return m.match(q, current, o, nil)
-}
-
-// match is Match, seeing only the assigned faces the gate allows when it is not nil.
+// match proposes a person for a face currently in `current` (0 for none), seeing
+// only the assigned faces the gate allows when it is not nil. It is safe for
+// concurrent use.
 func (m *Matcher) match(q []float32, current int64, o AssignOptions, g *gate) (person int64, sim float32, ok bool) {
 	if current != 0 && m.hasConfirmed[current] {
 		if p, s, decided := m.byConfirmed(q, current, o, g); decided {

@@ -3,12 +3,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { FacesResponse, PeopleResponse, PersonPictures, PhotoDetail, PhotosResponse, Status, TrashListResponse } from "../src/shared/types";
 import type { Library } from "../src/worker/library";
 import {
-  alarmAt, call, deleteOk, fakeDropbox, file, fileAs, fire, libraryRows, libraryStub, link, missingScope, notFound, page, pathLookup, pathWrite, reset, settle,
-  signIn,
+  alarmAt, call, deleteOk, fakeDropbox, file, fileAs, fire, J, libraryRows, libraryStub, link, missingScope, notFound, page, pathLookup, pathWrite,
+  reset, settle, signIn,
 } from "./helpers";
 import { face, findFaces, ok, photoRow, seed } from "./runner-helpers";
 
-const J = (r: Response) => r.json() as Promise<any>;
 const HOUR = 60 * 60_000;
 
 beforeEach(async () => {

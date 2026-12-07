@@ -3,12 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
 import type { Library } from "../src/worker/library";
 import type { Status } from "../src/shared/types";
-import { alarmAt, call, libraryRows, libraryStub, ORIGIN, reset, signIn, workerEnv } from "./helpers";
+import { alarmAt, call, connect, inLibrary, libraryRows, libraryStub, ORIGIN, reset, signIn, workerEnv } from "./helpers";
 import { runnerFetch, seed } from "./runner-helpers";
 
 const TOKEN = { Authorization: "Bearer test-wake-token" };
-const inLibrary = <R>(f: (l: Library, ctx: DurableObjectState) => R | Promise<R>) =>
-  runInDurableObject(libraryStub(), (l: Library) => f(l, (l as unknown as { ctx: DurableObjectState }).ctx));
 const wakeFetch = (headers: Record<string, string> = TOKEN, env = workerEnv) => worker.fetch(new Request(`${ORIGIN}/wake`, { headers }), env);
 const answer = async () => (await (await wakeFetch()).json()) as { wake: boolean; reason: string };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -20,21 +18,6 @@ beforeEach(async () => {
   });
 });
 
-async function connect(path: string, headers: Record<string, string>) {
-  const res = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers: { ...headers, Upgrade: "websocket" } }), workerEnv);
-  expect(res.status).toBe(101);
-  const ws = res.webSocket!;
-  ws.accept();
-  const messages: string[] = [];
-  const closed: { code: number; reason: string }[] = [];
-  ws.addEventListener("message", (e) => messages.push(e.data as string));
-  ws.addEventListener("close", (e) => closed.push({ code: e.code, reason: e.reason }));
-  const next = async (n = messages.length + 1) => {
-    for (let i = 0; i < 200 && messages.length < n; i++) await sleep(5);
-    return messages[n - 1];
-  };
-  return { ws, messages, closed, next };
-}
 const waker = () => connect("/wake", TOKEN);
 const runnerSocket = () => connect("/runner/ws", { Authorization: "Bearer test-runner-token" });
 // Gives the answer a moment to arrive when none is expected.
@@ -171,6 +154,11 @@ describe("the waker's socket", () => {
     const w = await waker();
     await w.next();
     expect(await status()).toMatchObject({ connected: true, wanted: true });
+    // A Pi that went quiet without closing its socket is not connected: three pings of silence is absence.
+    await inLibrary((_l, ctx) => {
+      for (const ws of ctx.getWebSockets("waker")) ws.serializeAttachment({ at: Date.now() - 100_000 });
+    });
+    expect(await status()).toMatchObject({ connected: false, wanted: true });
     w.ws.close();
   });
 });
