@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Library } from "../src/worker/library";
 import type { PhotosResponse, Status } from "../src/shared/types";
 import {
-  alarmAt, call, cursorReset, deleted, fakeDropbox, file, fire, folder, libraryRows, libraryStub, link, page, raw, rateLimited,
+  alarmAt, call, cursorReset, deleted, fakeDropbox, file, fileInfo, fire, folder, libraryRows, libraryStub, link, page, raw, rateLimited,
   reset, revokedDropbox, serverError, settle, signIn,
 } from "./helpers";
 
@@ -493,6 +493,19 @@ describe("indexes and settings", () => {
     fakeDropbox(page([noHash("r2")], "c3"));
     await sync();
     expect(await row("n")).toMatchObject({ rev: "r2", face_state: "pending", caption: null });
+  });
+
+  it("reads a file again when, with no content hash, its rev changed while its metadata was being read", async () => {
+    const fake = fakeDropbox(page([{ ...file("n", "/Pics/n.jpg"), content_hash: undefined, rev: "r1" }], "c1"));
+    let first = true;
+    fake.on.metadata = async () => {
+      if (first) await libraryRows("UPDATE photos SET rev = 'r2'");
+      first = false;
+      return fileInfo();
+    };
+    await sync();
+    expect(fake.all.filter((c) => c.route === "get_metadata")).toHaveLength(2);
+    expect(await row("n")).toMatchObject({ rev: "r2", meta_state: "done" });
   });
 
   it("keeps the indexes status() reads, and not the one nothing reads", async () => {

@@ -60,6 +60,19 @@ describe("SimilarityReplace", () => {
     expect(await libraryRows("SELECT COUNT(*) AS n FROM person_similarity")).toEqual([{ n: 0 }]);
   });
 
+  it("clears the other generations once, when a generation starts, not at every chunk of it", async () => {
+    const a = await group(), b = await group();
+    const g = ++generation;
+    await replace([pair(a.id, b.id, 0.4)], false, 800);
+    await replace([pair(a.id, b.id, 0.5)], false, g);
+    expect(await libraryRows("SELECT DISTINCT generation FROM person_similarity")).toEqual([{ generation: g }]);
+    await libraryRows("INSERT INTO person_similarity (generation, person_a, person_b, score, faces_a, faces_b) VALUES (801, ?, ?, 0.1, '[]', '[]')", a.id, b.id);
+    await replace([], false, g);
+    expect(await libraryRows("SELECT DISTINCT generation FROM person_similarity ORDER BY 1")).toEqual([{ generation: g }, { generation: 801 }]);
+    await replace([], true, g);
+    expect(await libraryRows("SELECT DISTINCT generation FROM person_similarity")).toEqual([{ generation: g }]);
+  });
+
   it("refuses bad arguments and more pairs than a call may carry", async () => {
     const a = await group();
     await err("SimilarityReplace", { pairs: [] }, "invalid");

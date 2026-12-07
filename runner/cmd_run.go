@@ -56,13 +56,16 @@ func (d *detector) Unload() {
 }
 
 // checkClaimFlags refuses what the Worker's Claim refuses (1 to 100 items, a lease of 60 to 3600 s),
-// which the runner would otherwise retry forever.
-func checkClaimFlags(batch, lease int) error {
+// which the runner would otherwise retry forever, and fewer than one worker, which it cannot run with.
+func checkClaimFlags(batch, lease, workers int) error {
 	if batch < 1 || batch > 100 {
 		return fmt.Errorf("-batch %d: the Worker claims 1 to 100 items at once", batch)
 	}
 	if lease < 60 || lease > 3600 {
 		return fmt.Errorf("-lease %d: the Worker leases for 60 to 3600 seconds", lease)
+	}
+	if workers < 1 {
+		return fmt.Errorf("-workers %d: at least one item must be in flight", workers)
 	}
 	return nil
 }
@@ -93,7 +96,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
-	if err := checkClaimFlags(*batch, *lease); err != nil {
+	if err := checkClaimFlags(*batch, *lease, *workers); err != nil {
 		return err
 	}
 	if *windowDays < 0 || *dupSim < 0 || *dupSim > 1 || *clusterK < 1 || *clusterMinSim <= 0 || *clusterMinSim >= 1 {

@@ -5,11 +5,9 @@ import { api, errorMessage } from "./api";
 import { trashPhotos } from "./trash";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
-import { forgetPeople } from "./people";
+import { forgetPeople, thumbUrl } from "./people";
 import { browseUrl, DATE_LABELS, noFilters, PHOTOS } from "./filters";
 import { go, navigate } from "./router";
-
-const thumbUrl = (p: PhotoRow, size: "sm" | "lg") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
 
 const SOURCES: Record<string, { label: string; low: boolean }> = {
   media_info: { label: "from the photo's own data", low: false },

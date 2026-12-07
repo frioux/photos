@@ -16,6 +16,8 @@ export function MergeReview({ user }: { user: User }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // The last page failed to load: the queue goes on from the same cursor when it is tried again.
+  const [failed, setFailed] = useState(false);
   const [merged, setMerged] = useState(0);
   const [skipped, setSkipped] = useState(0);
   const [viewing, setViewing] = useState<FaceRef | null>(null);
@@ -30,9 +32,10 @@ export function MergeReview({ user }: { user: User }) {
       setQueue((q) => [...q, ...r.suggestions.filter((s) => !q.some((x) => x.a.id === s.a.id && x.b.id === s.b.id))]);
       setCursor(r.nextCursor);
       setMore(r.nextCursor !== null);
+      setFailed(false);
     } catch (e) {
       setError(errorMessage(e));
-      setMore(false);
+      setFailed(true);
     } finally {
       loadingPage.current = false;
       setLoading(false);
@@ -96,8 +99,13 @@ export function MergeReview({ user }: { user: User }) {
       <div class="scroll pad stack review">
         {!edit && <p class="muted">Only editors can review merges.</p>}
         {error && <p class="error">{error}</p>}
-        {edit && !pair && (loading || more) && <p class="muted">Loading...</p>}
-        {edit && !pair && !loading && !more && !error && (
+        {edit && failed && !loading && (
+          <button class="btn" onClick={() => (setError(""), void load())}>
+            Retry
+          </button>
+        )}
+        {edit && !pair && !failed && (loading || more) && <p class="muted">Loading...</p>}
+        {edit && !pair && !loading && !more && !error && !failed && (
           <p class="muted">
             {merged || skipped ? "That is all of them for now." : "Nothing to review. Suggestions appear as the runner compares people."}
             {skipped > 0 && ` ${skipped} skipped.`}

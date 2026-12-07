@@ -97,8 +97,9 @@ export const FACE_SCHEMA = `
   -- The best face of a person, for their cover.
   CREATE INDEX IF NOT EXISTS faces_cover ON faces (person_id, det_score DESC) WHERE gone = 0;
   CREATE INDEX IF NOT EXISTS faces_photo ON faces (photo_id) WHERE gone = 0;
-  -- The runner's embedding sync reads in (rev, id) order.
+  -- The faces with no person yet, found by the assignment pass.
   CREATE INDEX IF NOT EXISTS faces_unassigned ON faces (gone, person_id, assigned_by) WHERE gone = 0 AND person_id IS NULL AND assigned_by IS NULL;
+  -- The runner's embedding sync reads in (rev, id) order.
   CREATE INDEX IF NOT EXISTS faces_rev ON faces (rev, id);
   CREATE INDEX IF NOT EXISTS faces_gone ON faces (gone_at) WHERE gone = 1;
   CREATE INDEX IF NOT EXISTS face_rejections_person ON face_rejections (person_id);

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import type { TrashedPhoto, TrashListResponse, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { thumbUrl } from "./people";
 import { allTrashedIds, restorePhotos } from "./trash";
 import { relativeTime } from "./format";
 import { go } from "./router";
@@ -114,7 +115,7 @@ export function Bin({ user }: { user: User }) {
               {photos.map((p) => (
                 <li key={p.id} class="item bin">
                   {p.thumbState === "done" ? (
-                    <img class="binthumb" src={`/thumb/${p.dropboxId}/${p.thumbVersion}/sm`} alt="" loading="lazy" draggable={false} />
+                    <img class="binthumb" src={thumbUrl(p, "sm")} alt="" loading="lazy" draggable={false} />
                   ) : (
                     <span class="binthumb ph">{p.kind === "video" ? "video" : ""}</span>
                   )}

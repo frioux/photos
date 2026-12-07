@@ -148,7 +148,11 @@ export async function passkeyVerify(request: Request, env: Env): Promise<Respons
   const cred = await verifiedCredential(env, response, stored.challenge);
   try {
     await dir.addCredential(user.id, cred, stored.label);
-  } catch {
+  } catch (e) {
+    if (!/UNIQUE|constraint/i.test(e instanceof Error ? e.message : String(e))) {
+      console.error(e);
+      throw fail(500, "could not save the passkey");
+    }
     throw fail(400, "this passkey is already registered");
   }
   return json({ passkeys: await dir.listPasskeys(user.id) });

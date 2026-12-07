@@ -61,6 +61,7 @@ type fakeWorker struct {
 	refuseMeta           bool          // Finish answers invalid when it carries exif_original
 	rpcHTTP              int           // calls that came by POST /runner/rpc
 	rpcWS                int
+	failMethods          map[string]bool     // calls of these methods answer an error
 	failPull             bool                // PullFaces answers an error
 	pulls                int                 // PullFaces calls so far
 	failPullNth          int                 // when not 0, the PullFaces call with this number (from 1) answers an error, once
@@ -524,6 +525,19 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 	f.calls = append(f.calls, fCall{method, a})
 	var res any
 	var errv map[string]any
+	switch {
+	case f.failMethods[method]:
+		errv = fail("invalid", "the Worker is unwell")
+	default:
+		res, errv = f.dispatch(method, a)
+	}
+	if errv != nil {
+		return errv
+	}
+	return map[string]any{"result": res}
+}
+
+func (f *fakeWorker) dispatch(method string, a map[string]any) (res any, errv map[string]any) {
 	switch method {
 	case "Claim":
 		res = f.claim(a)
@@ -592,10 +606,7 @@ func (f *fakeWorker) call(method string, a map[string]any) map[string]any {
 	default:
 		errv = fail("invalid", "unknown method "+method)
 	}
-	if errv != nil {
-		return errv
-	}
-	return map[string]any{"result": res}
+	return res, errv
 }
 
 func (f *fakeWorker) queued(p *fPhoto, kind string) bool {

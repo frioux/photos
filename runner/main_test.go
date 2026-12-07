@@ -26,11 +26,11 @@ func TestParseAllowsFlagsAnywhere(t *testing.T) {
 
 func TestClaimFlagsMatchTheWorkersBounds(t *testing.T) {
 	for _, c := range []struct {
-		batch, lease int
-		ok           bool
-	}{{8, 900, true}, {1, 60, true}, {100, 3600, true}, {0, 900, false}, {101, 900, false}, {8, 59, false}, {8, 3601, false}} {
-		if err := checkClaimFlags(c.batch, c.lease); (err == nil) != c.ok {
-			t.Errorf("batch %d lease %d: %v", c.batch, c.lease, err)
+		batch, lease, workers int
+		ok                    bool
+	}{{8, 900, 3, true}, {1, 60, 1, true}, {100, 3600, 3, true}, {0, 900, 3, false}, {101, 900, 3, false}, {8, 59, 3, false}, {8, 3601, 3, false}, {8, 900, 0, false}, {8, 900, -1, false}} {
+		if err := checkClaimFlags(c.batch, c.lease, c.workers); (err == nil) != c.ok {
+			t.Errorf("batch %d lease %d workers %d: %v", c.batch, c.lease, c.workers, err)
 		}
 	}
 	if err := cmdRun(context.Background(), []string{"-lease", "30"}); err == nil || !strings.Contains(err.Error(), "-lease 30") {

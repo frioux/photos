@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image/jpeg"
 	"net"
 	"net/http"
@@ -298,5 +299,16 @@ func TestCancelKillsChild(t *testing.T) {
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("slow to cancel")
+	}
+}
+
+// A child that outlives its deadline is reported as timed out, which Poster does not retry.
+func TestARunPastItsDeadlineIsTimedOut(t *testing.T) {
+	err := run(context.Background(), 100*time.Millisecond, "", nil, "sleep", "30")
+	if !errors.Is(err, errTimedOut) {
+		t.Fatalf("%v", err)
+	}
+	if err := run(context.Background(), time.Second, "", nil, "false"); errors.Is(err, errTimedOut) {
+		t.Fatalf("a plain failure is not a timeout: %v", err)
 	}
 }

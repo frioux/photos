@@ -230,6 +230,11 @@ export function StatusScreen({ user }: { user: User }) {
       </header>
       <div class="scroll pad stack">
         {error && <p class="error">{error}</p>}
+        {!status && error && (
+          <button class="btn" onClick={() => void load()}>
+            Retry
+          </button>
+        )}
         {!status && !error && <p class="muted">Loading...</p>}
         {status && (
           <>

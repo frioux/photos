@@ -768,3 +768,59 @@ func TestAFailedIdlePassIsRetriedWithoutAWake(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Faces proposed to people but not stored because Assign failed are owed to clustering, as faces no one proposed for are.
+func TestFacesOfAFailedAssignAreOwedToClustering(t *testing.T) {
+	fw := newFake(t)
+	for i := 0; i < 6; i++ {
+		fw.addFace(100, 1, "user", vec(0, i))
+	}
+	fw.addFace(101, 0, "", vec(0, 7)) // looks like person 1
+	g := newRig(t, fw, &fakeDet{}, Config{Kinds: []string{"faces"}, ClusterAfter: 1000})
+	g.r.mir, _ = mirror.Open(filepath.Join(g.r.cfg.DataDir, "m.bin"), g.r.det.Model())
+	ctx := context.Background()
+	if err := g.r.syncMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fw.mutate(func() { fw.failMethods = map[string]bool{"Assign": true} })
+	g.r.pending = []int64{7}
+	if err := g.r.afterBatch(ctx, ctx); err == nil {
+		t.Fatal("the failed Assign was not reported")
+	}
+	if g.r.newSinceCluster != 1 || g.r.newSinceSim != 1 {
+		t.Fatalf("owed to clustering %d and comparing %d, want 1 and 1", g.r.newSinceCluster, g.r.newSinceSim)
+	}
+	if len(fw.callsOf("Assign")) == 0 {
+		t.Fatal("nothing was proposed")
+	}
+}
+
+// A clustering or similarity pass that fails is still owed.
+func TestAFailedPassIsStillOwed(t *testing.T) {
+	var vecs [][]float32
+	for i := 0; i < 6; i++ {
+		vecs = append(vecs, vec(0, i))
+	}
+	g := sweepRig(t, 20, vecs)
+	ctx := context.Background()
+	if err := g.r.syncMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.r.newSinceCluster, g.r.newSinceSim = 3, 4
+	last := time.Now().Add(-time.Hour)
+	g.r.lastSimilarity = last
+	g.fw.mutate(func() { g.fw.failMethods = map[string]bool{"Clusters": true} })
+	if err := g.r.clusterUnassigned(ctx); err == nil {
+		t.Fatal("the failed Clusters was not reported")
+	}
+	if g.r.newSinceCluster != 3 || !g.r.clusterMore {
+		t.Fatalf("clustering: owed %d, more %v", g.r.newSinceCluster, g.r.clusterMore)
+	}
+	g.fw.mutate(func() { g.fw.failMethods = map[string]bool{"SimilarityReplace": true} })
+	if err := g.r.similarityPass(ctx, "test"); err == nil {
+		t.Fatal("the failed SimilarityReplace was not reported")
+	}
+	if g.r.newSinceSim != 4 || !g.r.lastSimilarity.Equal(last) {
+		t.Fatalf("comparing: owed %d, last %v", g.r.newSinceSim, g.r.lastSimilarity)
+	}
+}

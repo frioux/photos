@@ -8,7 +8,7 @@ import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
 import { choosePicture } from "./merge";
-import { faceUrl, forgetPeople, loadPeople } from "./people";
+import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList, SelectedPeople } from "./PeoplePicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { clock } from "./format";
@@ -78,13 +78,13 @@ function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
       aria-pressed={choosing ? on : undefined} onMouseEnter={enter} onMouseLeave={off}
     >
       {pic ? (
-        <img src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/sm`} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
+        <img src={thumbUrl(photo, "sm")} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
       ) : (
         <span class="ph">{video ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
       )}
       {previewing && (
         <video
-          src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/preview`} muted loop playsInline autoplay preload="auto" disablePictureInPicture
+          src={thumbUrl(photo, "preview")} muted loop playsInline autoplay preload="auto" disablePictureInPicture
           ref={(v) => {
             if (v) {
               v.muted = true;
@@ -137,7 +137,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
-  const back = kept && kept.key === key && kept.bin === restoredCount() && Date.now() - kept.at < KEEP_MS ? kept : null;
+  const back = kept && kept.key === shownKey && kept.bin === restoredCount() && Date.now() - kept.at < KEEP_MS ? kept : null;
   const [data, setData] = useState<Loaded>(
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
@@ -151,8 +151,8 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   // The key whose pages are shown, and the offset still to scroll to once the grid has its height.
   const shown = useRef<string | null>(back ? shownKey : null);
   const restore = useRef<number | null>(back ? back.top : null);
-  const latest = useRef({ key, data, top: view.top });
-  latest.current = { key, data, top: view.top };
+  const latest = useRef({ key: shownKey, data, top: view.top });
+  latest.current = { key: shownKey, data, top: view.top };
   const box = useRef<HTMLDivElement>(null);
   const head = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
@@ -164,12 +164,24 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   // keeps its neighbours, and only when who the faces are decides what is listed.
   const corrected = useRef(false);
 
-  const fetchPage = async (cursor: string | null, replace: boolean) => {
+  // `cover` (a reload after a correction) keeps the list on screen until the new one is in, and loads pages until it
+  // is as long as the one it replaces, so that the grid keeps its height and the scroll position.
+  const fetchPage = async (cursor: string | null, replace: boolean, cover = 0) => {
     const mine = replace ? ++generation.current : generation.current;
-    setData((d) => ({ ...(replace ? { faceMode: faces, for: shownKey, photos: [], faces: [], next: null } : d), loading: true, error: "" }));
+    setData((d) => ({ ...(replace && !cover ? { faceMode: faces, for: shownKey, photos: [], faces: [], next: null } : d), loading: true, error: "" }));
     try {
-      const url = `/api/${faces ? "faces" : "photos"}?${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-      const r = faces ? await api<FacesResponse>("GET", url) : { ...(await api<PhotosResponse>("GET", url)), faces: [] };
+      const get = async (c: string | null) => {
+        const url = `/api/${faces ? "faces" : "photos"}?${query}${cover ? `&limit=${Math.min(cover, 500)}` : ""}${c ? `&cursor=${encodeURIComponent(c)}` : ""}`;
+        return faces ? await api<FacesResponse>("GET", url) : { ...(await api<PhotosResponse>("GET", url)), faces: [] };
+      };
+      let r = await get(cursor);
+      const got: { photos: PhotoRow[]; faces: PersonFace[] } = { photos: r.photos, faces: r.faces };
+      while (cover && r.nextCursor && (faces ? got.faces : got.photos).length < cover) {
+        if (mine !== generation.current) return;
+        r = await get(r.nextCursor);
+        got.photos = [...got.photos, ...r.photos];
+        got.faces = [...got.faces, ...r.faces];
+      }
       if (mine !== generation.current) return;
       setData((d) => {
         const old: { photos: PhotoRow[]; faces: PersonFace[] } = replace ? { photos: [], faces: [] } : d;
@@ -177,13 +189,19 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
         const seen = new Set<number>(old.photos.map((p) => p.id));
         const fseen = new Set<number>(old.faces.map((f) => f.id));
         return {
-          faceMode: faces, for: shownKey, photos: [...old.photos, ...r.photos.filter((p) => !seen.has(p.id))],
-          faces: [...old.faces, ...r.faces.filter((f) => !fseen.has(f.id))], next: r.nextCursor, loading: false, error: "",
+          faceMode: faces, for: shownKey, photos: [...old.photos, ...got.photos.filter((p) => !seen.has(p.id) && seen.add(p.id))],
+          faces: [...old.faces, ...got.faces.filter((f) => !fseen.has(f.id) && fseen.add(f.id))], next: r.nextCursor, loading: false, error: "",
         };
       });
     } catch (e) {
-      if (mine === generation.current) setData((d) => ({ ...d, loading: false, error: errorMessage(e) }));
+      // A reload that failed leaves nothing listed: what was shown is out of date, and Retry loads it all again.
+      if (mine === generation.current) setData((d) => ({ ...d, ...(cover ? { photos: [], faces: [], next: null } : {}), loading: false, error: errorMessage(e) }));
     }
+  };
+  // Loads the list again where it is: what is shown stays until the new list is in.
+  const reload = () => {
+    const l = latest.current.data;
+    void fetchPage(null, true, faces ? l.faces.length : l.photos.length);
   };
 
   useEffect(() => {
@@ -213,7 +231,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     corrected.current = false;
     if (!faces && person === undefined && filters.people.length === 0) return;
     onChanged?.();
-    void fetchPage(null, true);
+    reload();
   }, [openId]);
 
   // On leaving, keep what is loaded (not a page still in flight).
@@ -299,7 +317,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     setSelecting(false);
     setPicking(false);
     onChanged?.();
-    void fetchPage(null, true);
+    reload();
   };
   const setAsPicture = async () => {
     setActionError("");
@@ -312,7 +330,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     setSelected(new Set());
     setSelecting(false);
     onChanged?.();
-    void fetchPage(null, true);
+    reload();
   };
   // Photos put in the bin leave the list at once, without loading it again. The bin offers the one Undo.
   const dropPhotos = (gone: number[]) => {

@@ -71,7 +71,11 @@ export class Merging {
     });
     return this.db.tx(() => {
       if (generation === this.live()) throw new RpcError("conflict", `generation ${generation} is already the live one: use a new number`);
-      this.db.rows("DELETE FROM person_similarity WHERE generation != ? AND generation != ?", this.live(), generation);
+      // Only when a new generation starts: the later chunks of the same one would scan every stored pair for nothing.
+      if (this.db.getState("similarity_staging") !== String(generation)) {
+        this.db.rows("DELETE FROM person_similarity WHERE generation != ? AND generation != ?", this.live(), generation);
+        this.db.setState("similarity_staging", generation);
+      }
       const people = new Set(this.db.rows(`SELECT id FROM people WHERE id ${IN_LIST}`, json(raw.flatMap((p) => [p.a, p.b]))).map((r) => r.id as number));
       const owner = new Map(
         this.db.rows(`SELECT id, person_id FROM faces WHERE gone = 0 AND id ${IN_LIST}`, json(raw.flatMap((p) => [...p.facesA, ...p.facesB]))).map((r) => [r.id as number, r.person_id as number | null]),
@@ -251,8 +255,10 @@ export class Merging {
     const applied: { from: number; into: number; faces: number }[] = [];
     const refused: { index: number; reason: Refusal }[] = [];
     this.db.tx(() => {
+      // One cache for the batch: a person's photo count may be a little behind after an earlier merge of the batch.
+      const together = this.togetherCheck();
       proposals.forEach((p, index) => {
-        const d = enabled ? this.decide(p.a, p.b, this.togetherCheck()) : "disabled";
+        const d = enabled ? this.decide(p.a, p.b, together) : "disabled";
         if (typeof d === "string") return void refused.push({ index, reason: d });
         const faces = this.faceCount(d.from);
         this.faces.merge(d.into, [d.from], now, { score: p.score });

@@ -58,11 +58,17 @@ func peopleOf(assigned []cluster.Assigned) (people []cluster.DatedPerson, anchor
 
 // similarityPass compares every pair of people, proposes the automatic merges that are
 // sure enough, and replaces the Worker's list of similar people with what is left.
-func (r *Runner) similarityPass(ctx context.Context, why string) error {
+func (r *Runner) similarityPass(ctx context.Context, why string) (err error) {
 	if r.mir == nil {
 		return nil
 	}
 	t0 := time.Now()
+	owed, last := r.newSinceSim, r.lastSimilarity
+	defer func() {
+		if err != nil { // the pass owed is still owed
+			r.newSinceSim, r.lastSimilarity = max(r.newSinceSim, owed), last
+		}
+	}()
 	r.newSinceSim = 0
 	r.lastSimilarity = t0
 	if err := r.syncMirror(ctx); err != nil {
@@ -195,7 +201,7 @@ func (r *Runner) mergeCandidates(ctx context.Context, pairs []cluster.PairScore,
 		}
 	}
 	if len(near) == 0 {
-		return nil, nil // not nil to MergeScores, which would then search for pairs itself
+		return nil, nil // MergeScores given nil Pairs would search for pairs itself; this return is what stops it
 	}
 	t0 := time.Now()
 	opts := r.cfg.Similarity

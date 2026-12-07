@@ -2,6 +2,7 @@ import type { PeopleResponse, PersonSummary } from "../shared/types";
 import { api } from "./api";
 
 export const faceUrl = (id: number) => `/face/${id}`;
+export const thumbUrl = (p: { dropboxId: string; thumbVersion: string }, size: "sm" | "lg" | "preview") => `/thumb/${p.dropboxId}/${p.thumbVersion}/${size}`;
 export const personLabel = (p: { name: string | null }) => p.name ?? "Unnamed";
 
 // Everyone, hidden included (a chip in the URL may be a hidden person) and people seen only in excluded photos, so every

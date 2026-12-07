@@ -201,8 +201,9 @@ func Poster(ctx context.Context, src string, info Info, maxW, maxH int) ([]byte,
 	data, err := encode(ctx, posterTimeout, src, "poster.jpg", maxPosterBytes, func(out string) []string {
 		return []string{"-ss", secs(at), "-i", src, "-an", "-frames:v", "1", "-vf", vf, "-q:v", "3", "-fs", strconv.Itoa(maxPosterBytes), out}
 	})
-	if err != nil && at > 0 {
-		// A seek past the last decodable frame gives no output; try the start.
+	if err != nil && at > 0 && !errors.Is(err, errTimedOut) {
+		// A seek past the last decodable frame gives no output; try the start. A deadline is not that: a
+		// second attempt would take as long again.
 		data, err = encode(ctx, posterTimeout, src, "poster.jpg", maxPosterBytes, func(out string) []string {
 			return []string{"-i", src, "-an", "-frames:v", "1", "-vf", vf, "-q:v", "3", "-fs", strconv.Itoa(maxPosterBytes), out}
 		})
@@ -297,19 +298,22 @@ func run(ctx context.Context, timeout time.Duration, src string, stdout *cappedB
 	msg := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), src, "<src>")
 	switch {
 	case ctx.Err() != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded):
-		err = errors.New("timed out")
+		err = errTimedOut
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	case errors.Is(err, errCapped):
 		err = errors.New("output over the size cap")
 	}
 	if msg != "" {
-		return fmt.Errorf("%s: %v: %s", name, err, msg)
+		return fmt.Errorf("%s: %w: %s", name, err, msg)
 	}
-	return fmt.Errorf("%s: %v", name, err)
+	return fmt.Errorf("%s: %w", name, err)
 }
 
-var errCapped = errors.New("capped")
+var (
+	errCapped   = errors.New("capped")
+	errTimedOut = errors.New("timed out")
+)
 
 // cappedBuffer holds at most limit bytes. Past that it keeps the first limit
 // bytes and drops the rest when truncate is set (stderr), else it fails the write.

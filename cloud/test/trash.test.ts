@@ -315,6 +315,51 @@ describe("the Dropbox delete", () => {
     expect(await state(d.id)).toMatchObject({ trashed_at: null, deleted_at: null });
     expect(await listed(d.ed.cookie)).toEqual(["a.jpg"]);
   });
+
+  it("does not tombstone a photo restored while the delete was in flight, and leaves a note", async () => {
+    const fake = fakeDropbox();
+    const lib = await runInDurableObject(libraryStub(), (l: Library) => l);
+    const { id, ed } = await deleted();
+    fake.on.metadata = () => fileAs("a");
+    fake.on.delete = async () => {
+      await lib.restore([id]);
+      return deleteOk();
+    };
+    await fire();
+    expect(fake.all.map((c) => c.route)).toEqual(["get_metadata", "delete_v2"]);
+    expect(await state(id)).toMatchObject({ trashed_at: null, deleted_at: null, trash_error: "was being deleted from Dropbox when it was restored" });
+    expect(await listed(ed.cookie)).toEqual(["a.jpg"]);
+  });
+
+  it("keeps trying the other photos when one always fails, and backs off only the one that failed", async () => {
+    const fake = fakeDropbox();
+    fake.on.metadata = (path) => fileAs(path === "/p/a.jpg" ? "a" : "b");
+    fake.on.delete = (s) => (s.path === "/p/a.jpg" ? new Response("boom", { status: 500 }) : deleteOk());
+    const a = await seed("a");
+    const b = await seed("b");
+    const ed = await signIn("Ed", "editor");
+    await trash(ed.cookie, [a, b]);
+    await trashedAgo(a, 3 * HOUR);
+    await trashedAgo(b, 2 * HOUR);
+    await fire();
+    expect(await state(a)).toMatchObject({ deleted_at: null, trash_tries: 1 });
+    expect((await state(a)).trash_after).toBeGreaterThan(Date.now() + 30_000);
+    expect((await state(b)).deleted_at).not.toBeNull();
+    // Another pass leaves the one that waits alone.
+    const calls = fake.all.length;
+    await fire();
+    expect(fake.all.length).toBe(calls);
+    // Once its wait is over, it is tried again after the photos that have not failed.
+    const c = await seed("c");
+    await trash(ed.cookie, [c]);
+    await trashedAgo(c, 90 * 60_000);
+    await libraryRows("UPDATE photos SET trash_after = 0");
+    fake.on.metadata = (path) => fileAs(path.slice(3, -4));
+    await fire();
+    expect(fake.all.slice(calls).map((x) => x.route)).toEqual(["get_metadata", "delete_v2", "get_metadata", "delete_v2"]);
+    expect((await state(c)).deleted_at).not.toBeNull();
+    expect(await state(a)).toMatchObject({ deleted_at: null, trash_tries: 2 });
+  });
 });
 
 describe("write permission", () => {

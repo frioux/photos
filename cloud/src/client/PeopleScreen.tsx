@@ -259,6 +259,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
   const [changing, setChanging] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [renaming, setRenaming] = useState<string | null>(null);
+  // A merge or a verdict on a look-alike is on its way: a second tap would merge a person who is already gone.
+  const [busy, setBusy] = useState(false);
   // `version` loads the person and the look-alikes again; `listed` the faces.
   const [version, setVersion] = useState(0);
   const [listed, setListed] = useState(0);
@@ -291,6 +293,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
     else (setVersion((v) => v + 1), setListed((v) => v + 1));
   };
   const merge = async (target: PersonSummary) => {
+    if (busy) return;
+    setBusy(true);
     clearNotice();
     try {
       const r = await api<MergeResult>("POST", `/api/people/${target.id}/merge`, { from: id });
@@ -299,12 +303,15 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       offerUndo(`Merged ${personLabel(person ?? { name: null })} into ${personLabel(target)}.`, r.entries);
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
 
   // The strip: merge with a look-alike, or say they are different people. A merge may leave this person behind.
   const resolve = async (other: PersonSummary, what: "merge" | "different") => {
-    if (!person) return;
+    if (!person || busy) return;
+    setBusy(true);
     setError("");
     clearNotice();
     try {
@@ -320,6 +327,8 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
       offer();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -400,10 +409,10 @@ export function PersonScreen({ user, id }: { user: User; id: number }) {
                 </div>
                 <p class="muted center-text">{percent(s.score)} alike</p>
                 <div class="row">
-                  <button class="btn primary grow" onClick={() => void resolve(s.person, "merge")}>
+                  <button class="btn primary grow" disabled={busy} onClick={() => void resolve(s.person, "merge")}>
                     Merge
                   </button>
-                  <button class="btn grow" onClick={() => void resolve(s.person, "different")}>
+                  <button class="btn grow" disabled={busy} onClick={() => void resolve(s.person, "different")}>
                     Different people
                   </button>
                 </div>

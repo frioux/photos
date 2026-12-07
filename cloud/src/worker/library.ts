@@ -830,8 +830,8 @@ export class Library extends DurableObject<Env> {
   private async thumbOutcome(r: Row, state: WorkState, error: string | null): Promise<void> {
     if (state !== "done") await this.env.BUCKET.delete(thumbKeys(r.dropbox_id as string));
     this.sql.exec(
-      "UPDATE photos SET thumb_state = ?, error = ? WHERE id = ? AND content_hash IS ? AND thumb_state = 'pending'",
-      state, error, r.id as number, (r.content_hash as string | null) ?? null,
+      "UPDATE photos SET thumb_state = ?, error = ? WHERE id = ? AND content_hash IS ? AND rev IS ? AND thumb_state = 'pending'",
+      state, error, r.id as number, (r.content_hash as string | null) ?? null, (r.rev as string | null) ?? null,
     );
     // A thumbnail makes faces claimable, and a file Dropbox cannot convert is the runner's to render.
     if (state === "done" || state === "unsupported") this.runnerWork = true;
@@ -841,7 +841,7 @@ export class Library extends DurableObject<Env> {
   private async metaStep(dropbox: Dropbox): Promise<boolean> {
     const now = Date.now();
     const queue = this.rows(
-      "SELECT id, dropbox_id, path_lower, server_modified, content_hash, client_modified, meta_tries, kind FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
+      "SELECT id, dropbox_id, path_lower, rev, server_modified, content_hash, client_modified, meta_tries, kind FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL AND meta_after <= ? ORDER BY meta_after, id LIMIT ?",
       now, META_UNIT,
     );
     if (!queue.length) return false;
@@ -883,7 +883,10 @@ export class Library extends DurableObject<Env> {
   }
 
   private metaFailed(r: Row, error: string): void {
-    this.sql.exec("UPDATE photos SET meta_state = 'failed', meta_error = ? WHERE id = ? AND content_hash IS ?", error, r.id as number, (r.content_hash as string | null) ?? null);
+    this.sql.exec(
+      "UPDATE photos SET meta_state = 'failed', meta_error = ? WHERE id = ? AND content_hash IS ? AND rev IS ?",
+      error, r.id as number, (r.content_hash as string | null) ?? null, (r.rev as string | null) ?? null,
+    );
   }
 
   // Dropbox is still working out the media info, and will be asked again.
@@ -931,6 +934,9 @@ export class Library extends DurableObject<Env> {
     // What the runner already reported (EXIF) stays unless this read has it; a missing value keeps what is there.
     const id = r.id as number;
     const hash = (r.content_hash as string | null) ?? null;
+    // The file as it was read: a content change, a new rev or a rename during the call leaves the row pending.
+    const rev = (r.rev as string | null) ?? null;
+    const path = r.path_lower as string;
     this.sql.exec(
       `UPDATE photos SET meta_state = 'done', meta_error = NULL, client_modified = COALESCE(?, client_modified),
          date_media_info = ?, date_filename = ?, date_exif_original = COALESCE(?, date_exif_original),
@@ -939,14 +945,14 @@ export class Library extends DurableObject<Env> {
          lat = COALESCE(?, lat), lon = COALESCE(?, lon),
          width = CASE WHEN kind = 'video' AND video_state = 'done' THEN width ELSE COALESCE(?, width) END,
          height = CASE WHEN kind = 'video' AND video_state = 'done' THEN height ELSE COALESCE(?, height) END
-       WHERE id = ? AND content_hash IS ?`,
+       WHERE id = ? AND content_hash IS ? AND rev IS ? AND path_lower = ?`,
       md.client_modified ?? null, fromInfo, dateFromName(r.path_lower as string), exif?.original ?? null, exif?.digitized ?? null, exif?.modified ?? null,
       exif?.offset ?? null, exif?.gps ?? null, place ? lat : null, place ? lon : null,
-      positive(media?.dimensions?.width), positive(media?.dimensions?.height), id, hash,
+      positive(media?.dimensions?.width), positive(media?.dimensions?.height), id, hash, rev, path,
     );
     const { at, source } = derived(this.dateOrder());
-    this.faces.touchPhotos(`id = ? AND content_hash IS ? AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`, id, hash);
-    this.sql.exec(`UPDATE photos SET ${deriveDate(this.dateOrder())} WHERE id = ? AND content_hash IS ?`, id, hash);
+    this.faces.touchPhotos(`id = ? AND content_hash IS ? AND rev IS ? AND path_lower = ? AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`, id, hash, rev, path);
+    this.sql.exec(`UPDATE photos SET ${deriveDate(this.dateOrder())} WHERE id = ? AND content_hash IS ? AND rev IS ? AND path_lower = ?`, id, hash, rev, path);
   }
 
   // ---- the text index of rows that were there before it ----
@@ -1011,7 +1017,7 @@ export class Library extends DurableObject<Env> {
   private async deleteOne(dropbox: Dropbox): Promise<boolean> {
     const now = Date.now();
     const next = this.rows(
-      "SELECT id, trashed_at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL AND trashed_at <= ? AND trash_after <= ? ORDER BY trashed_at, id LIMIT 1",
+      "SELECT id, trashed_at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL AND trashed_at <= ? AND trash_after <= ? ORDER BY CASE WHEN trash_tries > 0 THEN 1 ELSE 0 END, trash_tries, trashed_at, id LIMIT 1",
       new Date(now - TRASH_GRACE).toISOString(), now,
     )[0];
     if (!next) return false;
@@ -1030,8 +1036,7 @@ export class Library extends DurableObject<Env> {
       const cur = this.deletable(id, trashedAt); // a restore, or the sync, may have come while Dropbox answered
       if (!cur) return true;
       if (md === null) {
-        this.sql.exec("UPDATE photos SET deleted_at = ?, trash_error = NULL WHERE id = ? AND deleted_at IS NULL", new Date().toISOString(), id);
-        this.setState("trash_error", null);
+        this.tombstone(id, trashedAt);
         return true;
       }
       if (md[".tag"] !== "file" || md.id !== cur.dropbox_id || md.rev !== cur.rev) {
@@ -1040,10 +1045,7 @@ export class Library extends DurableObject<Env> {
       }
       const rev = cur.rev as string;
       const outcome = await dropbox.deleteFile(path, rev, () => this.deletable(id, trashedAt)?.rev === rev);
-      if (outcome === "deleted" || outcome === "not_found") {
-        this.sql.exec("UPDATE photos SET deleted_at = ?, trash_error = NULL WHERE id = ? AND deleted_at IS NULL", new Date().toISOString(), id);
-        this.setState("trash_error", null);
-      }
+      if (outcome === "deleted" || outcome === "not_found") this.tombstone(id, trashedAt);
       return true;
     } catch (e) {
       if (e instanceof DeleteRefused) {
@@ -1053,15 +1055,31 @@ export class Library extends DurableObject<Env> {
       const message = e instanceof Error ? e.message : String(e);
       if (e instanceof LinkRevoked) throw e;
       this.setState("trash_error", e instanceof RateLimited ? null : message.slice(0, 300));
-      // Nothing of this is about the one file: every waiting delete waits, and the stage ends for now.
       const tries = (r.trash_tries as number) + 1;
       const wait = e instanceof RateLimited ? e.seconds * 1000 : Math.min(DELETE_BACKOFF * 2 ** (tries - 1), DELETE_BACKOFF_MAX);
-      this.sql.exec("UPDATE photos SET trash_after = MAX(trash_after, ?) WHERE trashed_at IS NOT NULL AND deleted_at IS NULL", Date.now() + wait);
+      const global = e instanceof RateLimited || e instanceof WriteScopeMissing;
+      // A rate limit or a missing write scope is about every delete: all of them wait, and the stage ends for now. Any
+      // other failure is about this file: it waits alone and the next photo is tried.
+      this.sql.exec(
+        `UPDATE photos SET trash_after = MAX(trash_after, ?) WHERE trashed_at IS NOT NULL AND deleted_at IS NULL${global ? "" : " AND id = ?"}`,
+        ...(global ? [Date.now() + wait] : [Date.now() + wait, id]),
+      );
       this.sql.exec("UPDATE photos SET trash_tries = ?, trash_error = ? WHERE id = ?", tries, message.slice(0, 300), id);
       if (e instanceof RateLimited) throw e;
       if (!(e instanceof WriteScopeMissing)) console.error(e);
-      return false;
+      return !global;
     }
+  }
+
+  // The photo is gone from Dropbox. A restore that landed while the call was in flight leaves nothing to write: a row
+  // that is back in the index must not also be marked deleted, so it keeps a note and the next sync reconciles it.
+  private tombstone(id: number, trashedAt: string): void {
+    const done = this.rows(
+      "UPDATE photos SET deleted_at = ?, trash_error = NULL WHERE id = ? AND trashed_at = ? AND deleted_at IS NULL RETURNING id",
+      new Date().toISOString(), id, trashedAt,
+    );
+    if (done.length) this.setState("trash_error", null);
+    else this.sql.exec("UPDATE photos SET trash_error = ? WHERE id = ? AND deleted_at IS NULL", "was being deleted from Dropbox when it was restored", id);
   }
 
   // When the next delete is due: the earliest photo past its grace and not waiting, else the end of the earliest wait.

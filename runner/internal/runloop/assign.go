@@ -84,10 +84,10 @@ func (r *Runner) afterBatch(soft, hard context.Context) error {
 		r.newSinceCluster += len(ids) // the next idle pass, after the game, clusters and places them
 		return nil
 	}
+	r.newSinceSim += len(ids)
 	if err := r.assignNew(hard, ids); err != nil {
 		return err
 	}
-	r.newSinceSim += len(ids)
 	// Suggestions should appear while a long backfill runs, not only once the queue drains. A pass
 	// compares every unassigned face with every other, so it comes less often as the library grows.
 	last := r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter
@@ -165,7 +165,11 @@ func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
 	if len(props) == 0 {
 		return nil
 	}
-	return r.sendAssignments(ctx, props)
+	if err := r.sendAssignments(ctx, props); err != nil {
+		r.newSinceCluster += len(props) // proposed but not stored (or not all): clustering places what is still unassigned
+		return err
+	}
+	return nil
 }
 
 // constraints are the same-photo and same-time rules the loop was configured with.
@@ -320,7 +324,13 @@ var maxClusterFaces = 40000
 // the last face of the previous window (an id and not an index, since faces that cluster leave the set).
 // New faces start the sweep again from the oldest. clusterMore says windows are left; once the last has
 // run nothing more is done until new faces arrive. The sweep runs only while the queue is drained.
-func (r *Runner) clusterUnassigned(ctx context.Context) error {
+func (r *Runner) clusterUnassigned(ctx context.Context) (err error) {
+	owed, more := r.newSinceCluster, r.clusterMore
+	defer func() {
+		if err != nil { // the pass owed is still owed
+			r.newSinceCluster, r.clusterMore = max(r.newSinceCluster, owed), r.clusterMore || more
+		}
+	}()
 	un := r.mir.Unassigned()
 	if r.newSinceCluster > 0 {
 		r.clusterCursor = 0
