@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -30,6 +31,7 @@ commands:
   render <file>                write the lg (2048 px) and sm (640 px) JPEGs
   run [flags]                  claim work from the Worker ($PHOTOS_CLOUD, $PHOTOS_RUNNER_TOKEN) and do it
   models [download|verify]     list, download or verify model sets
+  version                      print the id of the source this binary was built from
 
 common flags: -data-dir (or $PHOTOS_RUNNER_DATA), -ort-lib (or $ORT_LIB)
 `
@@ -60,6 +62,8 @@ func main() {
 		err = cmdRender(ctx, args)
 	case "models":
 		err = cmdModels(ctx, args)
+	case "version":
+		fmt.Println("source", cmp.Or(sourceID, "unknown"))
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usage)
 	default:
@@ -71,6 +75,11 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+// sourceID is the id of the source this binary was built from (the SHA-256 of the tarball the Worker serves at
+// /runner/source), set by the build: go build -ldflags "-X main.sourceID=<id>". Empty is a dev build, which never
+// updates itself.
+var sourceID string
 
 // common is the flags every command takes.
 type common struct {

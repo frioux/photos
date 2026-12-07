@@ -44,7 +44,25 @@ libheif install is needed.
 
 ### Linux (CUDA; run on an RTX 3070, driver 620.70)
 
-`service/deploy-linux.sh [user@host]` does all of this from the Mac, with no root and nothing outside
+**Trust.** With `-self-update` (the Linux unit has it) the runner downloads source from the Worker's HTTPS origin,
+builds it on the machine and runs it. Whoever can deploy the Worker can therefore run code on that machine, as the user
+the runner runs as. Nobody else can: the runner dials out only, `GET /runner/source` and the Worker's origin are the whole
+channel, and the tarball is checked against the id the Worker named, not against any key. The Mac's launchd runner does
+not update itself.
+
+**Updates are automatic.** Deploying the Worker (`npm run deploy` in `../cloud`) is the only step: the Worker carries the
+runner's source, wakes the machine through the Pi when its runner is on another source id, and the runner builds and
+installs the new code itself and exits so that systemd starts it (`internal/selfupdate`; the wire is in
+`../cloud/RUNNER.md`, "Updating itself"). It unpacks to `~/photos-runner/src.new`, runs the unpacked `service/linux-setup.sh`
+and `go build` there with the environment `deploy-linux.sh` uses, smoke-tests `runner.new models`, swaps `src` and `runner`
+in, and reinstalls the unit if it changed. A failure leaves the old binary and source, is logged, and goes to the status
+screen ("update failed: ..."); it is not tried again for that deploy. `~/.config/photos/env` is never touched. Only files git
+tracks are in the source, so commit new files before deploying. `runner version` prints the source id a binary was built from
+(`unknown` for a plain `go build`, which never updates).
+
+`service/deploy-linux.sh [user@host]` is the bootstrap and the manual path (the first install, a machine whose runner cannot
+build, or a deploy without the Worker). It stamps the binary with the same id (`node ../cloud/scripts/runner-source.mjs --id`; with
+no node the binary has none and does not update itself) and does all of this from the Mac, with no root and nothing outside
 `~/photos-runner` on the box: `service/linux-setup.sh` (run there over ssh) installs Go 1.26.5, the
 ONNX Runtime GPU build and the CUDA/cuDNN runtime; the source is rsynced to `~/photos-runner/src` and built
 there with cgo (a Mac cross-build would need a glibc cross-compiler); the unit and, if the box has none,
@@ -314,6 +332,7 @@ the token is never logged or printed). Flags:
 | `-cluster-k 30`, `-cluster-minsim 0.5` | neighbours per face and the weakest link when clustering unassigned faces |
 | `-merge-threshold 0.62` | similarity score at which two people are proposed for an automatic merge (above 1: never) |
 | `-yield-to-games` | like podpipes: while a Steam game runs, claim nothing, give back what is held, and unload the face model (Linux; on macOS it logs that it does nothing) |
+| `-self-update` | when the Worker's source id is not this binary's, build and install it, then exit for systemd to restart (the Linux unit has it; off by default; see Linux above) |
 | `-keep-awake` | on: hold a systemd sleep inhibitor while working and for a minute after; `-keep-awake=false` to leave the machine's sleep alone |
 | `-reindex-faces` | call `RequeueFaces` for this model once, at start; never automatic |
 | `-max-original-mb 256` | largest original downloaded for `render` |
@@ -461,8 +480,9 @@ service/install.sh restart    # after rebuilding the binary
 service/install.sh remove
 ```
 
-Linux, a systemd user unit (`service/photos-runner.service`): `service/deploy-linux.sh` installs it and
-leaves it stopped and disabled. On the machine: `systemctl --user enable --now photos-runner`, logs with
+Linux, a systemd user unit (`service/photos-runner.service`, which runs `runner run -self-update $PHOTOS_RUNNER_FLAGS`, so the
+env file's flags keep working): `service/deploy-linux.sh` installs it and leaves it stopped and disabled; after that the
+runner reinstalls the unit file itself when an update changes it. On the machine: `systemctl --user enable --now photos-runner`, logs with
 `journalctl --user -u photos-runner -f`, and `sudo loginctl enable-linger "$USER"` to run without a login.
 Stopping sends SIGTERM to the runner itself (`exec`), which finishes what is in flight within `-grace`;
 `TimeoutStopSec=90` is above that. Models download on first use into `~/photos-runner/data`.

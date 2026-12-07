@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -84,6 +85,7 @@ type Client struct {
 	http        *http.Client
 	log         *slog.Logger
 	wake        chan struct{}
+	source      atomic.Value // string: the source id the Worker last said it carries
 
 	mu   sync.Mutex
 	sock *socket
@@ -109,6 +111,19 @@ func New(base, token string, opt Options, log *slog.Logger) (*Client, error) {
 // Wake is signalled when the Worker pushes {"wake":true} and on every (re)connect
 // of the socket: the cue to Claim.
 func (c *Client) Wake() <-chan struct{} { return c.wake }
+
+// Source is the runner source id the Worker last named (in a Claim or Report answer, or pushed over the socket), or "".
+func (c *Client) Source() string {
+	s, _ := c.source.Load().(string)
+	return s
+}
+
+// SetSource records the id a Claim or Report answer named; an empty one (an older Worker) changes nothing.
+func (c *Client) SetSource(id string) {
+	if id != "" {
+		c.source.Store(id)
+	}
+}
 
 func (c *Client) notify() {
 	select {
@@ -290,6 +305,19 @@ func (c *Client) put(ctx context.Context, path, contentType string, body []byte)
 		return statusError(status, data)
 	}
 	return nil
+}
+
+// GetSource downloads the runner's source tarball (GET /runner/source), at most limit bytes. The caller sets the
+// deadline and checks the SHA-256 against the id.
+func (c *Client) GetSource(ctx context.Context, limit int64) ([]byte, error) {
+	data, status, err := c.do(ctx, http.MethodGet, "/runner/source", "", nil, limit)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, statusError(status, data)
+	}
+	return data, nil
 }
 
 // ---- the socket ----
@@ -488,8 +516,9 @@ func (c *Client) serveOnce(ctx context.Context) error {
 		}
 		var m struct {
 			reply
-			ID   *int64 `json:"id"`
-			Wake bool   `json:"wake"`
+			ID     *int64 `json:"id"`
+			Wake   bool   `json:"wake"`
+			Source string `json:"source"`
 		}
 		if err := json.Unmarshal(data, &m); err != nil {
 			continue
@@ -504,6 +533,9 @@ func (c *Client) serveOnce(ctx context.Context) error {
 			}
 		case m.Wake:
 			c.notify()
+		case m.Source != "":
+			c.SetSource(m.Source)
+			c.notify() // the loop looks at what is wanted when it wakes
 		}
 	}
 }

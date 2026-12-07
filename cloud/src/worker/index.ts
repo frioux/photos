@@ -6,7 +6,7 @@ import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library, type PhotoFilter } from "./library";
-import { faceCrop, runnerAuthorized, runnerFacePut, runnerPreviewPut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
+import { faceCrop, runnerAuthorized, runnerFacePut, runnerPreviewPut, runnerRpc, runnerSocket, runnerSourceGet, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
 import { dropboxWebhook } from "./webhook";
 
 export { Directory, Library };
@@ -373,6 +373,7 @@ route("PATCH", "/api/faces/(\\d+)", async (request, env, [id]) => {
 route("POST", "/runner/rpc", runnerRpc);
 route("GET", "/runner/ws", runnerSocket);
 route("GET", "/runner/wait", runnerWait);
+route("GET", "/runner/source", runnerSourceGet);
 // The Pi that wakes the runner's machine: its own bearer token, no session.
 route("GET", "/wake", wakeRoute);
 route("GET", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbGet);

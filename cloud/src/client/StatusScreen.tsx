@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { CaptionStatus, QueueDepth, Rate, Status, User, WorkState } from "../shared/types";
+import type { CaptionStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -89,6 +89,13 @@ function DateSources({ dates, order, owner, onChanged }: { dates: Record<string,
       {error && <p class="error">{error}</p>}
     </section>
   );
+}
+
+// How the runner's code stands against the Worker's (the caller has checked the runner knows its own).
+function runnerCode(r: RunnerStatus): string {
+  if (r.source === r.wantedSource) return "up to date";
+  if (r.updateFailed?.source === r.wantedSource) return `update failed: ${r.updateFailed.error}`;
+  return r.selfUpdate ? "update pending" : "out of date, updated by hand";
 }
 
 function Queue({ title, q }: { title: string; q: QueueDepth }) {
@@ -321,6 +328,12 @@ export function StatusScreen({ user }: { user: User }) {
                     {status.waker.connected ? (status.waker.wanted ? `connected, waking the machine: ${status.waker.reason}` : "connected, no wake wanted") : "not connected"}
                   </b>
                 </li>
+                {status.runner.source !== null && (
+                  <li>
+                    <span>Code</span>
+                    <b class={status.runner.source === status.runner.wantedSource ? "muted" : ""}>{runnerCode(status.runner)}</b>
+                  </li>
+                )}
                 {status.runner.report && status.runner.report.kinds.length > 0 && (
                   <li>
                     <span>Does</span>

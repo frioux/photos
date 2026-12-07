@@ -21,6 +21,7 @@ import (
 	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/mirror"
+	"github.com/frioux/photos/runner/internal/selfupdate"
 )
 
 // Detector finds and embeds the faces of an upright image. One call at a time
@@ -70,6 +71,12 @@ type Config struct {
 	ReportEvery  time.Duration // fewest seconds between Reports that only differ in what is going on (default 30 s)
 	// Inhibit makes the command that holds a sleep inhibitor for as long as it runs (see SystemdInhibit);
 	// nil holds none. The machine is kept awake while the runner works and AwakeLinger after.
+	// Source is the id of the source this binary was built from, "" when unknown (a dev build). Update, when not nil,
+	// installs the source with the id it is given when the Worker wants another (see internal/selfupdate): the loop
+	// then claims nothing more, lets what is in flight finish, calls it, and returns so that the process is
+	// restarted. An update that fails is reported once, and that id is not tried again by this process.
+	Source      string
+	Update      func(ctx context.Context, id string) error
 	Inhibit     func() *exec.Cmd
 	AwakeLinger time.Duration // default 1 minute
 	AwakeRetry  time.Duration // before the inhibitor is started again if it ended or would not start (default 5 s)
@@ -141,8 +148,9 @@ type Runner struct {
 	drained           bool             // the last Claim of work found nothing waiting for anything
 	pendingReassign   bool             // faces of two models were held: place everything again once the old ones are gone
 	rep               reporter
-	phase             atomic.Value // string
-	working           sync.Map     // kind -> *atomic.Int64
+	failedUpdate      *updateFailure // the source this process could not install, and why
+	phase             atomic.Value   // string
+	working           sync.Map       // kind -> *atomic.Int64
 
 	hintMu     sync.Mutex
 	reassignOK bool // the Worker's reassign_ready of the latest Claim or Report
@@ -238,6 +246,9 @@ func (r *Runner) Run(soft, hard context.Context) error {
 		}
 	}
 	r.lastSave = time.Now()
+	if r.cfg.Update != nil {
+		r.sendReport(hard) // the Worker answers with the source it wants, which the loop looks at before claiming
+	}
 	return r.loop(soft, hard)
 }
 
@@ -247,6 +258,9 @@ func (r *Runner) loop(soft, hard context.Context) error {
 	for soft.Err() == nil {
 		if r.cfg.StopAfter > 0 && r.claimed >= r.cfg.StopAfter {
 			r.log.Info("stopping: the item limit was reached", "items", r.claimed)
+			return nil
+		}
+		if r.updated(soft) {
 			return nil
 		}
 		if r.pauseForGame(soft) {
@@ -303,6 +317,7 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		backoff = time.Second
 		r.awake.set(true)
 		r.setHints(res.ReassignReady, res.AutoMerge)
+		r.cloud.SetSource(res.Source)
 		if len(res.Items) > 0 {
 			r.drained = false
 			r.hintMu.Lock()
@@ -343,6 +358,45 @@ type claimResult struct {
 	NextAt        *int64 `json:"next_at"`
 	ReassignReady bool   `json:"reassign_ready"`
 	AutoMerge     bool   `json:"auto_merge"`
+	Source        string `json:"source"`
+}
+
+// updateFailure is an update that did not work, as a Report says it.
+type updateFailure struct{ Source, Error string }
+
+// updated is the update step at the top of each round, when nothing is in flight: if the Worker wants other code than
+// this binary's, it installs it and says true (the loop ends and the process is restarted by its supervisor). A
+// failure is recorded and reported, and the runner goes on with the code it has.
+func (r *Runner) updated(soft context.Context) bool {
+	if r.cfg.Update == nil {
+		return false
+	}
+	wanted, failed := r.cloud.Source(), ""
+	if r.failedUpdate != nil {
+		failed = r.failedUpdate.Source
+	}
+	if !selfupdate.Wanted(r.cfg.Source, wanted, failed) {
+		return false
+	}
+	r.log.Info("the Worker has other runner code: updating", "have", r.cfg.Source[:min(12, len(r.cfg.Source))], "wanted", wanted[:min(12, len(wanted))])
+	r.awake.set(true)
+	r.setPhase(soft, "updating")
+	err := r.cfg.Update(soft, wanted)
+	if err == nil {
+		r.log.Info("updated: exiting so that the new runner starts")
+		return true
+	}
+	if soft.Err() != nil {
+		return false
+	}
+	msg := err.Error()
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	r.failedUpdate = &updateFailure{wanted, msg}
+	r.log.Error("the update failed; going on with the old runner", "err", err)
+	r.setPhase(soft, "idle")
+	return false
 }
 
 func (r *Runner) setHints(ready, autoMerge bool) {

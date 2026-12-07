@@ -87,3 +87,36 @@ func TestCallErrors(t *testing.T) {
 		t.Error("a bad URL was accepted")
 	}
 }
+
+func TestGetSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/runner/source" || r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(401)
+			return
+		}
+		w.Write(make([]byte, 100))
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, "tok", Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := c.GetSource(t.Context(), 1000); err != nil || len(data) != 100 {
+		t.Errorf("%d bytes, %v", len(data), err)
+	}
+	if _, err := c.GetSource(t.Context(), 50); err == nil {
+		t.Error("an answer over the cap was taken")
+	}
+	bad, _ := New(srv.URL, "wrong", Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if _, err := bad.GetSource(t.Context(), 1000); !IsCode(err, "unauthorized") {
+		t.Errorf("err = %v", err)
+	}
+	if c.Source() != "" {
+		t.Error("a source from nowhere")
+	}
+	c.SetSource("abc")
+	c.SetSource("")
+	if c.Source() != "abc" {
+		t.Errorf("source = %q", c.Source())
+	}
+}

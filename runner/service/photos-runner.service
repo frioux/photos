@@ -18,7 +18,9 @@ Environment=LD_LIBRARY_PATH=%h/photos-runner/ort:%h/photos-runner/cuda
 Environment=PHOTOS_RUNNER_DATA=%h/photos-runner/data
 EnvironmentFile=%h/.config/photos/env
 WorkingDirectory=%h/photos-runner
-ExecStart=/bin/sh -c 'exec %h/photos-runner/runner run $PHOTOS_RUNNER_FLAGS'
+# -self-update: the runner builds and installs the Worker's runner source itself (cloud/RUNNER.md); the flags of the
+# env file follow, so they keep working.
+ExecStart=/bin/sh -c 'exec %h/photos-runner/runner run -self-update $PHOTOS_RUNNER_FLAGS'
 # Items in flight get 60 s (-grace) after SIGTERM to finish.
 TimeoutStopSec=90
 Restart=always

@@ -14,10 +14,15 @@ type reportState struct {
 	Models  map[string]string
 	Working map[string]int
 	Status  string
+	// Source is the id this binary was built from ("" when unknown), SelfUpdate whether it updates itself, and
+	// UpdateFailed the update this process could not do.
+	Source       string
+	SelfUpdate   bool
+	UpdateFailed *updateFailure
 }
 
 // reporter decides when a Report is worth a billed request: only when something changed, and a
-// change of what is going on (as opposed to kinds or models) not more often than every gap.
+// change of what is going on (as opposed to kinds, models or a failed update) not more often than every gap.
 type reporter struct {
 	mu      sync.Mutex
 	last    *reportState
@@ -63,11 +68,17 @@ func (p *reporter) next(st reportState, now time.Time, gap time.Duration) (map[s
 		p.pending = false
 		return nil, false
 	}
-	if p.last != nil && slices.Equal(p.last.Kinds, st.Kinds) && reflect.DeepEqual(p.last.Models, st.Models) && now.Sub(p.lastAt) < gap {
+	if p.last != nil && slices.Equal(p.last.Kinds, st.Kinds) && reflect.DeepEqual(p.last.Models, st.Models) && reflect.DeepEqual(p.last.UpdateFailed, st.UpdateFailed) && now.Sub(p.lastAt) < gap {
 		p.pending = true
 		return nil, false
 	}
 	args := map[string]any{"kinds": st.Kinds, "models": st.Models, "working": st.Working, "rate": p.rates(now), "status": st.Status}
+	if st.Source != "" {
+		args["source"], args["self_update"] = st.Source, st.SelfUpdate
+	}
+	if st.UpdateFailed != nil {
+		args["update_failed"] = map[string]string{"source": st.UpdateFailed.Source, "error": st.UpdateFailed.Error}
+	}
 	return args, true
 }
 
@@ -105,6 +116,7 @@ func (r *Runner) reportState() reportState {
 		return true
 	})
 	st.Status = r.phase.Load().(string)
+	st.Source, st.SelfUpdate, st.UpdateFailed = r.cfg.Source, r.cfg.Update != nil, r.failedUpdate
 	return st
 }
 
@@ -120,14 +132,16 @@ func (r *Runner) sendReport(ctx context.Context) {
 		return
 	}
 	var res struct {
-		ReassignReady bool `json:"reassign_ready"`
-		AutoMerge     bool `json:"auto_merge"`
+		ReassignReady bool   `json:"reassign_ready"`
+		AutoMerge     bool   `json:"auto_merge"`
+		Source        string `json:"source"`
 	}
 	err := r.cloud.Call(ctx, "Report", args, &res)
 	if err != nil {
 		r.log.Warn("report", "err", err)
 	} else {
 		r.setHints(res.ReassignReady, res.AutoMerge)
+		r.cloud.SetSource(res.Source)
 	}
 	r.rep.sent(st, now, err == nil)
 }

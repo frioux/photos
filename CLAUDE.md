@@ -35,6 +35,13 @@ and Cloudflare container.
     thumbnails), a three-second muted hover clip (`thumbs/{id}/preview.mp4`, served with Range), the length and the
     recording time, reading the Dropbox temporary link directly. A runner without ffmpeg does not claim `video`.
   - Gemma 4 thinks by default: caption requests need `"chat_template_kwargs":{"enable_thinking":false}`.
+- The Linux runner updates itself: `npm run deploy` is the only step. A build step in `cloud/` packs the tracked
+  runner source (less tests and testdata) into a deterministic tarball bundled in the Worker, its SHA-256 the source id;
+  the runner (`-self-update`, in the Linux unit) reports the id it was built from, and when the Worker is on another one
+  the `Library` has the Pi wake the machine, which downloads `GET /runner/source`, verifies it, builds and smoke-tests it
+  beside the old install, swaps it in and exits for systemd to restart. A failure keeps the old code and shows on the
+  status screen; one failure per id stops the waking. This means whoever can deploy the Worker can run code on that
+  machine (`runner/README.md`). `service/deploy-linux.sh` is the bootstrap and stamps the same id.
 - A Raspberry Pi on the LAN wakes the runner's machine (`service/pi/`, podpipes' script unchanged): it holds a WebSocket
   to the Worker's `GET /wake` (own `WAKE_TOKEN`), and the `Library` pushes `{"wake":true,"reason"}` when the runner is
   absent and has work it could claim; the Pi sends Wake-on-LAN.

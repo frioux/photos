@@ -1,5 +1,7 @@
 import type { RpcResponse } from "../shared/types";
 import { fail, library, readBytes, readText, type Env } from "./http";
+import runnerSource from "./runner-source.bin";
+import { SOURCE_ID } from "./runner-source-id";
 
 // A rendered thumbnail and a face crop are JPEGs; these are the most the Worker takes in one PUT.
 const MAX_LG = 8 * 1024 * 1024;
@@ -63,6 +65,14 @@ export async function runnerSocket(request: Request, env: Env): Promise<Response
 // GET /runner/wait: for a runner whose socket will not open. Held up to 25 s; {wake: true} when there is work.
 export async function runnerWait(_request: Request, env: Env): Promise<Response> {
   return Response.json(await library(env).waitForWork());
+}
+
+// GET /runner/source: the runner's source as a .tar.gz, made at build time (scripts/runner-source.mjs); X-Source-Id is
+// its SHA-256, the id a self-updating runner is built from. It is bundled into the Worker, never a public asset.
+export async function runnerSourceGet(): Promise<Response> {
+  return new Response(runnerSource.slice(0), {
+    headers: { "Content-Type": "application/gzip", "Content-Length": String(runnerSource.byteLength), "X-Source-Id": SOURCE_ID, "Cache-Control": "no-store" },
+  });
 }
 
 const thumbKey = (dropboxId: string, size: string) => `thumbs/${dropboxId}/${size}.jpg`;

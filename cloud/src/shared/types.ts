@@ -83,6 +83,12 @@ export interface RunnerStatus {
   online: boolean;
   seenAt: number | null;
   report: RunnerReport | null;
+  // The runner source (RUNNER.md, "Updating itself") the last runner to report was built from, or null when it does
+  // not know; the one this Worker carries; whether that runner updates itself; and its last failed update.
+  source: string | null;
+  wantedSource: string;
+  selfUpdate: boolean;
+  updateFailed: { source: string; error: string; at: number } | null;
 }
 
 // The Pi on the runner's LAN that wakes its machine: whether it holds a socket to the Worker, and whether a wake is

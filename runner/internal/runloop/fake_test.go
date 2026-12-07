@@ -72,6 +72,7 @@ type fakeWorker struct {
 	reassignAfter                                             int64
 	requeued                                                  int
 	report                                                    map[string]any
+	source                                                    string         // the runner source this Worker says it carries
 	conflictStore                                             map[int64]bool // photo ids whose next StoreFaces answers conflict
 	failStatus                                                map[int64]int  // photo ids whose download answers this status
 }
@@ -318,6 +319,17 @@ func (f *fakeWorker) wake() {
 	f.mu.Unlock()
 	for _, c := range conns {
 		c.Write(context.Background(), websocket.MessageText, []byte(`{"wake":true}`))
+	}
+}
+
+// pushSource sends {"source": id} to the runner's socket and remembers it as the wanted one.
+func (f *fakeWorker) pushSource(id string) {
+	f.mu.Lock()
+	f.source = id
+	conns := append([]*websocket.Conn(nil), f.conns...)
+	f.mu.Unlock()
+	for _, c := range conns {
+		c.Write(context.Background(), websocket.MessageText, []byte(`{"source":"`+id+`"}`))
 	}
 }
 
@@ -688,12 +700,16 @@ func (f *fakeWorker) claim(a map[string]any) map[string]any {
 		}
 	}
 	h := f.hints()
-	return map[string]any{"items": items, "next_at": next, "reassign_ready": h["reassign_ready"], "auto_merge": h["auto_merge"]}
+	return map[string]any{"items": items, "next_at": next, "reassign_ready": h["reassign_ready"], "auto_merge": h["auto_merge"], "source": h["source"]}
 }
 
 func (f *fakeWorker) hints() map[string]any {
 	ready := f.reassignSeq > f.reassignDone && f.reassignAfter <= f.now()
-	return map[string]any{"reassign_ready": ready, "auto_merge": !f.noMerge}
+	h := map[string]any{"reassign_ready": ready, "auto_merge": !f.noMerge}
+	if f.source != "" {
+		h["source"] = f.source
+	}
+	return h
 }
 
 // releaseOrExtend is Release and Extend: stale claims are listed, the rest applied.

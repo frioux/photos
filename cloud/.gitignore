@@ -3,3 +3,5 @@ dist
 .wrangler
 .DS_Store
 .dev.vars
+src/worker/runner-source.bin
+src/worker/runner-source-id.ts

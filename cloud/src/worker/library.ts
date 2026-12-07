@@ -9,6 +9,7 @@ import {
 } from "./dropbox";
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { BUILD_ID, checkBuild } from "./build";
+import { SOURCE_ID } from "./runner-source-id";
 import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
@@ -82,6 +83,10 @@ const LIVE = 45_000;
 // While work waits for a runner that is not there, and a waker is connected, the want is looked at (and pushed again)
 // this often: a wake packet can be lost, and a suspended machine leaves its socket open.
 const WAKE_RECHECK = 60_000;
+// A source id is the hex SHA-256 of the runner's source tarball; an update error is cut to this many characters.
+const SOURCE_ID_FORMAT = /^[0-9a-f]{64}$/;
+const UPDATE_ERROR_MAX = 300;
+const sourceId = (v: unknown): string => (typeof v === "string" && SOURCE_ID_FORMAT.test(v) ? v : invalidArg("source"));
 const PEOPLE_UNNAMED = 300;
 const invalidArg = (name: string): never => {
   throw invalid(`${name}: wrong type`);
@@ -1354,8 +1359,9 @@ export class Library extends DurableObject<Env> {
 
   // What the runner is told with the answers it already asks for: whether a `reassign` claim would succeed now, and
   // whether automatic merging is on.
-  private hints(): { reassign_ready: boolean; auto_merge: boolean } {
-    return { reassign_ready: this.work.reassignReady(), auto_merge: this.merging.enabled() };
+  // `source` is the runner source this Worker carries (GET /runner/source), the one a self-updating runner is built from.
+  private hints(): { reassign_ready: boolean; auto_merge: boolean; source: string } {
+    return { reassign_ready: this.work.reassignReady(), auto_merge: this.merging.enabled(), source: SOURCE_ID };
   }
 
   // One runner call, from /runner/rpc or the socket: `{result}` or `{error: {code, message}}`.
@@ -1376,7 +1382,7 @@ export class Library extends DurableObject<Env> {
     }
   }
 
-  private report(a: Args): { reassign_ready: boolean; auto_merge: boolean } {
+  private report(a: Args): { reassign_ready: boolean; auto_merge: boolean; source: string } {
     const kinds = list(a.kinds, "kinds", 10).map((k) => str(k, "kinds[]", 20));
     const numbers = (v: unknown, name: string) => Object.fromEntries(Object.entries(obj(v ?? {}, name)).slice(0, 10).map(([k, n]) => [k, typeof n === "number" && Number.isFinite(n) ? n : 0]));
     const models = Object.fromEntries(Object.entries(obj(a.models ?? {}, "models")).slice(0, 10).map(([k, m]) => [k, str(m, `models.${k}`, 100)]));
@@ -1384,10 +1390,17 @@ export class Library extends DurableObject<Env> {
       kinds, models, working: numbers(a.working, "working"), rate: numbers(a.rate, "rate"),
       status: a.status === undefined ? "" : typeof a.status === "string" ? a.status.slice(0, 200) : invalidArg("status"),
     };
+    // The source it was built from (unknown, never 0 or "", for a build that has none) and whether it updates itself.
+    const source = a.source === undefined || a.source === null ? null : sourceId(a.source);
+    const failed = a.update_failed === undefined || a.update_failed === null ? null : obj(a.update_failed, "update_failed");
+    const failure = failed && { source: sourceId(failed.source), error: str(failed.error, "update_failed.error", 100_000).slice(0, UPDATE_ERROR_MAX), at: Date.now() };
     this.sql.exec(
       "INSERT INTO runner_report (id, report, reported_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET report = excluded.report, reported_at = excluded.reported_at",
       JSON.stringify(report), Date.now(),
     );
+    this.setState("runner_source", source);
+    this.setState("runner_self_update", source !== null && a.self_update === true ? 1 : null);
+    if (failure) this.setState("runner_update_failed", JSON.stringify(failure));
     return this.hints();
   }
 
@@ -1480,7 +1493,36 @@ export class Library extends DurableObject<Env> {
       online: this.online(reportedAt),
       seenAt: seen || null,
       report: r ? (JSON.parse(r.report as string) as RunnerReport) : null,
+      source: this.getState("runner_source"),
+      wantedSource: SOURCE_ID,
+      selfUpdate: this.getState("runner_self_update") !== null,
+      updateFailed: this.updateFailure(),
     };
+  }
+
+  private updateFailure(): { source: string; error: string; at: number } | null {
+    const f = this.getState("runner_update_failed");
+    return f === null ? null : JSON.parse(f);
+  }
+
+  // Whether the runner that last reported builds itself from the Worker's source (RUNNER.md, "Updating itself") and
+  // is on another one, that has not failed there already: a new deploy has a new id and so tries again. A runner that
+  // never reported an id is not out of date.
+  private outOfDate(): boolean {
+    const own = this.getState("runner_source");
+    return own !== null && own !== SOURCE_ID && this.getState("runner_self_update") !== null && this.updateFailure()?.source !== SOURCE_ID;
+  }
+
+  // Tells a connected runner out of date which source is wanted now (a Claim or Report also carries it).
+  private pushSource(): void {
+    if (!this.outOfDate()) return;
+    for (const ws of this.ctx.getWebSockets("runner")) {
+      try {
+        ws.send(JSON.stringify({ source: SOURCE_ID }));
+      } catch {
+        // Closing.
+      }
+    }
   }
 
   // Tells the runner's socket there may be work. Pings never wake the object; this is the only way work reaches the runner
@@ -1498,7 +1540,8 @@ export class Library extends DurableObject<Env> {
     const reported = this.rows("SELECT reported_at FROM runner_report")[0];
     if (this.online(reported ? (reported.reported_at as number) : 0)) return { wake: false, reason: "the runner is online" };
     const work = this.work.readyWork();
-    return work ? { wake: true, reason: work } : { wake: false, reason: "nothing for the runner to do" };
+    if (work) return { wake: true, reason: work };
+    return this.outOfDate() ? { wake: true, reason: "the runner is out of date" } : { wake: false, reason: "nothing for the runner to do" };
   }
 
   // The Pi's sockets that are really there (heard from within LIVE; its own pings are every 15 s).
@@ -1525,7 +1568,7 @@ export class Library extends DurableObject<Env> {
   // Null when no Pi is connected or nothing is waiting, so an idle library has no alarm of this kind.
   private wakeCheckAt(): number | null {
     if (this.wakers().length === 0) return null;
-    return this.work.readyWork() ? Date.now() + WAKE_RECHECK : this.work.nextDueAt();
+    return this.work.readyWork() || this.outOfDate() ? Date.now() + WAKE_RECHECK : this.work.nextDueAt();
   }
 
   // Outside the alarm: makes sure an alarm is armed for the look, never later than one that is.
@@ -1688,8 +1731,11 @@ export class Library extends DurableObject<Env> {
 
   // The Worker says which build it is. A newer one than this object runs resets the object (see build.ts); the
   // alarm, which is in storage, is retried by the new instance.
+  // An object that is not replaced is already new: it arms the look at the wake and tells a runner out of date.
   checkBuild(caller: string): void {
     checkBuild(caller, (reason) => this.ctx.abort(reason));
+    this.pushSource();
+    this.scheduleWakeCheck();
   }
 
   // ---- reading ----

@@ -45,6 +45,17 @@ instance. In-flight requests of the old instance fail once. To confirm the switc
 read `build` in `/api/status` (signed in): it is the `Library` object's build time in ms and must be newer than the
 previous deploy's (`date -r $((build/1000))` to read it). It usually switches within seconds of that first page load.
 
+The deploy also carries the Linux runner's source, and with it the runner's update. `scripts/runner-source.mjs` (run by
+the `pre` scripts of `build`, `deploy`, `dev`, `test` and `typecheck`; `npm run runner-source` by hand) packs what
+`git ls-files runner` lists, less tests and testdata, into `src/worker/runner-source.bin` (gitignored, about 150 KiB) and
+prints its SHA-256, the source id. The Worker bundles it as a data module (never under `dist/client`) and serves it to the
+runner at `GET /runner/source`. After `npm run deploy` the Library wakes the sleeping Linux machine through the Pi when
+its runner is on another id, and the runner rebuilds itself there: nothing else to do, no ssh. **Commit (or `git add`) new
+runner files first**: only tracked files are packed (the script warns about the others). It says "the runner is out of
+date" on the status screen until the new runner reports in, and "update failed: ..." (the build's last lines) if the
+machine could not build; fix the source and deploy again. See `RUNNER.md`, "Updating itself". `runner/service/deploy-linux.sh`
+stays as the bootstrap and manual path.
+
 ## Dropbox app console
 
 Create an app at https://www.dropbox.com/developers/apps:

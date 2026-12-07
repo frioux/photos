@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"image"
@@ -17,6 +18,7 @@ import (
 	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/runloop"
+	"github.com/frioux/photos/runner/internal/selfupdate"
 	"github.com/frioux/photos/runner/internal/video"
 )
 
@@ -91,6 +93,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	keepAwake := fs.Bool("keep-awake", true, "hold a systemd sleep inhibitor (systemd-inhibit) while working and a minute after; does nothing where there is none")
 	reindex := fs.Bool("reindex-faces", false, "ask the Worker to redo the faces made by any other model (RequeueFaces), once, at start")
 	maxMB := fs.Int("max-original-mb", 256, "largest original to download, in MiB")
+	selfUpdate := fs.Bool("self-update", false, "when the Worker carries other runner code than this binary's, build and install it, then exit so that the supervisor (systemd) starts it (Linux; only for a binary stamped with a source id)")
 	grace := fs.Duration("grace", time.Minute, "after SIGINT or SIGTERM, how long items in flight may finish")
 	verbose := fs.Bool("v", false, "debug logging")
 	if _, err := parse(fs, args); err != nil {
@@ -131,6 +134,21 @@ func cmdRun(ctx context.Context, args []string) error {
 			log.Info("no systemd-inhibit on the PATH: the machine is not kept from sleeping while the runner works")
 		}
 	}
+	cfg.Source = sourceID
+	if *selfUpdate {
+		exe, err := os.Executable()
+		if err == nil {
+			exe, err = filepath.EvalSymlinks(exe)
+		}
+		if err != nil {
+			return fmt.Errorf("-self-update: %w", err)
+		}
+		if sourceID == "" {
+			log.Warn("-self-update: this binary has no source id (it was not built by deploy-linux.sh or by an update), so it never updates")
+		}
+		u := &selfupdate.Updater{Root: filepath.Dir(exe), UnitDir: filepath.Join(configDir(), "systemd", "user"), Fetch: client.GetSource, Log: log}
+		cfg.Update = u.Update
+	}
 	var det runloop.Detector
 	for _, k := range cfg.Kinds {
 		if k == "faces" || k == "reassign" {
@@ -168,7 +186,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		case <-hard.Done():
 		}
 	}()
-	log.Info("running", "cloud", base, "kinds", cfg.Kinds, "data", c.dataDir, "window_days", *windowDays, "dup_sim", *dupSim, "cluster_k", *clusterK, "cluster_minsim", *clusterMinSim, "merge_threshold", *mergeAt)
+	log.Info("running", "source", cmp.Or(sourceID, "unknown"), "self_update", *selfUpdate, "cloud", base, "kinds", cfg.Kinds, "data", c.dataDir, "window_days", *windowDays, "dup_sim", *dupSim, "cluster_k", *clusterK, "cluster_minsim", *clusterMinSim, "merge_threshold", *mergeAt)
 	return r.Run(ctx, hard)
 }
 
@@ -185,18 +203,19 @@ func kindsWithTools(kinds []string, available func() error, log *slog.Logger) []
 	return kinds
 }
 
+// configDir is $XDG_CONFIG_HOME, or ~/.config.
+func configDir() string {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return dir
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config")
+}
+
 // loadEnvFile fills in the environment from ~/.config/photos/env (KEY=value lines) for variables
 // that are not set already. The service's run.sh sources the same file.
 func loadEnvFile() {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return
-		}
-		dir = filepath.Join(home, ".config")
-	}
-	f, err := os.Open(filepath.Join(dir, "photos", "env"))
+	f, err := os.Open(filepath.Join(configDir(), "photos", "env"))
 	if err != nil {
 		return
 	}

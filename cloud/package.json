@@ -3,10 +3,16 @@
   "version": "1.0.0",
   "description": "",
   "scripts": {
+    "runner-source": "node scripts/runner-source.mjs",
+    "predev": "npm run runner-source",
     "dev": "vite dev",
+    "prebuild": "npm run runner-source",
     "build": "vite build",
+    "predeploy": "npm run runner-source",
     "deploy": "vite build && wrangler deploy",
+    "pretypecheck": "npm run runner-source",
     "typecheck": "tsc -p .",
+    "pretest": "npm run runner-source",
     "test": "vitest run"
   },
   "license": "ISC",

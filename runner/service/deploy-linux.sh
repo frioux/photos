@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the runner on the Linux GPU machine and installs it as a systemd user unit, from the Mac.
-# Idempotent; run it again after any source change.
+# Idempotent. This is the bootstrap and the manual path: once the unit runs with -self-update, deploying the
+# Worker (npm run deploy in cloud/) is enough, and the machine builds and installs the same thing itself
+# (internal/selfupdate). The binary is stamped with the same source id (cloud/scripts/runner-source.mjs --id).
 #
 #   service/deploy-linux.sh [user@host]     (default $PHOTOS_LINUX_HOST or frew@nobara-pc)
 #
@@ -16,6 +18,9 @@ set -eu
 host=${1:-${PHOTOS_LINUX_HOST:-frew@nobara-pc}}
 dir=$(cd "$(dirname "$0")/.." && pwd)
 ssh="ssh -o BatchMode=yes"
+# The id of the source the Worker carries; without node it is empty, and the binary never updates itself.
+id=$(node "$dir/../cloud/scripts/runner-source.mjs" --id || true)
+[ -n "$id" ] || echo "no source id (node missing?): the binary will not update itself" >&2
 
 $ssh "$host" 'sh -s' < "$dir/service/linux-setup.sh"
 
@@ -23,11 +28,12 @@ rsync -a --delete -e "$ssh" \
 	--exclude /runner --exclude /data --exclude /models --exclude /out --exclude '*.onnx' --exclude '*.gguf' \
 	"$dir/" "$host:photos-runner/src/"
 
-$ssh "$host" 'set -eu
+$ssh "$host" "id='$id'"'
+set -eu
 root=$HOME/photos-runner
 export PATH="$root/go/bin:$PATH" GOPATH="$root/gopath" GOCACHE="$root/gocache" GOTOOLCHAIN=local CGO_ENABLED=1
 cd "$root/src"
-go build -o "$root/runner.new" .
+go build -ldflags "-X main.sourceID=$id" -o "$root/runner.new" .
 mv "$root/runner.new" "$root/runner"
 "$root/runner" models >/dev/null
 echo "built $root/runner ($(du -h "$root/runner" | cut -f1))"'

@@ -52,7 +52,8 @@ of any other shape is answered `{"error": {"code": "invalid", ...}}`, with the `
 - Send the text `ping` every 15 seconds. The Worker answers `pong` without waking the object, so an idle socket costs
   nothing. The runner is shown **online** while its socket has had a ping (or its opening) within 45 seconds. Every other
   frame you send is a billed request at 1/20 of a call, so do not chatter.
-- The Worker sends only `{"wake":true}`, when work you could do may have appeared (a render finished and so made faces
+- The Worker sends `{"source":"<id>"}` to a connected runner that updates itself and is on another source (see "Updating
+  itself"), and otherwise only `{"wake":true}`, when work you could do may have appeared (a render finished and so made faces
   claimable, a thumbnail Dropbox could not make, a user's correction, a retry from the status screen, `RequeueFaces`).
   Answer it with `Claim`. Wakes are cheap and may be spurious. They are not repeated for work already there.
 - A new runner socket closes the old one (close code 1000, reason `replaced`): a machine back from suspension leaves a
@@ -82,12 +83,14 @@ A later kind (`embed`, image embeddings) will be one more entry of the same shap
 Args: `kinds` (array of `render`, `video`, `faces`, `reassign`; a runner without ffmpeg leaves `video` out; required, in the order you want them filled), `limit` (1 to 100,
 default 1: the total across kinds), `lease_s` (60 to 3600, default 600).
 
-Result: `{"items": [...], "next_at": 1767225600000 | null, "reassign_ready": false, "auto_merge": true}`.
+Result: `{"items": [...], "next_at": 1767225600000 | null, "reassign_ready": false, "auto_merge": true, "source": "<id>"}`.
 
 `reassign_ready` is true when a `reassign` claim would be answered with the pass right now (a correction is waiting, its
 quiet period is over, and nobody holds it): the cheap way to learn it without claiming. `auto_merge` is the owner's switch
 for automatic merging (see `ProposeMerges`); when false, do not propose. Both come on every `Claim` (whatever its `kinds`)
 and on every `Report`, so no call of their own is needed; `next_at` still says when time alone will make a pass ready.
+`source` is the id of the runner source this Worker carries (see "Updating itself"); a runner that does not update itself
+ignores it.
 
 While the Dropbox link is stopped (revoked, until the owner links again) nothing can be read from Dropbox, so `Claim` answers
 `{"items": [], "next_at": null}` whatever the kinds; claiming resumes, with a wake, once the link is restored.
@@ -239,6 +242,7 @@ it with `permanent`), `unavailable` (Dropbox is rate limiting; wait).
 
 | Route | |
 | --- | --- |
+| `GET /runner/source` | The runner's source as a `.tar.gz` (see "Updating itself"); `X-Source-Id` is its SHA-256. |
 | `GET /runner/thumb/<dropbox_id>/<sm\|lg>` | The stored thumbnail, `image/jpeg`; 404 if none. `<dropbox_id>` is the id as it came in the claim, `id:...`. |
 | `PUT /runner/thumb/<dropbox_id>/<sm\|lg>?version=<version>` | Stores a rendered thumbnail. Body is the JPEG. Only while the photo is claimed for `render` (or the video for `video`) and `version` is its current one (else 409). `lg` at most 8 MiB, `sm` 2 MiB (413). |
 | `PUT /runner/preview/<dropbox_id>?version=<version>` | Stores the hover clip of a video claimed for `video`: an MP4 (`ftyp` box first), at most 4 MiB (413), `thumbs/<id>/preview.mp4`. Else 409 (not waiting, or other content) or 400. Users get it at `GET /thumb/<id>/<version>/preview`, with Range. |
@@ -409,7 +413,8 @@ Anything refused stays refused until something changes; do not repeat it.
 Args (all fields optional except `kinds`):
 
 ```json
-{"kinds": ["render", "faces"], "models": {"faces": "buffalo_l@1"}, "working": {"faces": 4}, "rate": {"faces": 38.5}, "status": "busy"}
+{"kinds": ["render", "faces"], "models": {"faces": "buffalo_l@1"}, "working": {"faces": 4}, "rate": {"faces": 38.5}, "status": "busy",
+ "source": "<id>", "self_update": true, "update_failed": {"source": "<id>", "error": "go build: exit status 1: ..."}}
 ```
 
 `kinds` the kinds this runner does, `models` the model name+version per kind, `working` how many items of each kind it
@@ -417,7 +422,43 @@ holds now, `rate` items per minute, `status` a short line for people (at most 20
 them with whether the runner is online (a live socket; without one, a `Report` in the last 30 seconds). Send a `Report`
 **only when something changed**, and every few minutes while idle is plenty: each one is a billed request.
 
-Result: `{"reassign_ready": false, "auto_merge": true}`, as on `Claim`.
+`source`, `self_update` and `update_failed` are described under "Updating itself". A `source` that is not 64 lower-case hex
+characters is `invalid`.
+
+Result: `{"reassign_ready": false, "auto_merge": true, "source": "<id>"}`, as on `Claim`.
+
+## Updating itself
+
+A runner on the Linux machine replaces itself with the code the Worker was deployed with, so `npm run deploy` is the only
+step. The runner only dials out and holds no secret for it: the code comes over the same bearer-authenticated origin.
+
+- **The source id.** `cloud/scripts/runner-source.mjs` (run by `npm run build`, `deploy`, `dev`, `test` and `typecheck`)
+  packs the files `git ls-files runner` lists, less `*_test.go` and anything under `testdata/`, into a deterministic
+  `.tar.gz` (names relative to `runner/`, sorted, fixed time, owner and mode `0644`/`0755`). Its SHA-256 in hex is the
+  **source id**. The tarball is bundled into the Worker as a data module (`src/worker/runner-source.bin`, not in git and
+  not a public asset); the id is `runner-source-id.ts`. Files git does not track yet are not in it.
+- **`GET /runner/source`** answers the tarball (`application/gzip`, about 150 KiB) with the id in `X-Source-Id`. Bearer
+  token only, like every `/runner/*` route. The runner checks the SHA-256 of what it got against the id it was told.
+- **Telling the runner.** Every `Claim` and `Report` result carries `source`, the id the Worker carries. When a Worker
+  with this code starts (the first request after a deploy) and a connected runner has reported another id and says it
+  updates itself, the Library also pushes `{"source":"<id>"}` on its socket.
+- **Telling the Worker.** `Report` carries `source`, the id the binary was built from (omit it when unknown: a dev build),
+  `self_update` (true when it updates itself; it counts only with a `source`), and, after a failed update,
+  `update_failed: {"source": id, "error": text}` (the error is cut to 300 characters). The Library keeps the last
+  reported `source` and `self_update` (a report without them clears them, unknown being NULL) and the last failure with its
+  time, and `/api/status` shows them in `runner` (`source`, `wantedSource`, `selfUpdate`, `updateFailed`).
+- **Waking.** `wakeWanted` also says yes, with the reason "the runner is out of date", when the runner is not there, the
+  last runner to report updates itself, its `source` is not the Worker's, and the Worker's id has not failed on it. One
+  failure per id stops the waking; the next deploy has a new id and tries again. A runner that never reported an id is
+  never out of date. While a Pi is connected the look-again alarm (a minute) runs for this reason too, and a Worker that has
+  just started arms it.
+- **The runner** (`-self-update`, see `runner/README.md`) updates before it claims anything at start-up, and when a
+  push or an answer names another id than its own (and not one that failed in this process): it claims no more, lets what is
+  in flight finish, downloads the tarball (at most 32 MB), verifies the hash, unpacks it to `src.new` (plain files only),
+  runs the unpacked `service/linux-setup.sh`, builds with `-ldflags "-X main.sourceID=<id>"`, smoke-tests with
+  `runner models`, swaps `src.new` and `runner.new` in, installs the unit file if it changed, and exits so that systemd
+  starts the new binary. On any failure the old binary and source stay, the leftovers are removed, the failure is reported
+  once and that id is not tried again until the process restarts.
 
 A deploy restarts the `Library` object on the new code (it aborts when a Worker with a newer build calls it, see the README),
 which drops the runner's WebSocket; the runner reconnects on its own.

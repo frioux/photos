@@ -1,4 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
+import { SOURCE_ID } from "../src/worker/runner-source-id";
 import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
 import type { Library } from "../src/worker/library";
@@ -605,7 +606,7 @@ describe("the reassign pass", () => {
 describe("the report and the runner's status", () => {
   it("is offline until it reports, then online for a while, and shows what it says", async () => {
     const { cookie } = await signIn("Vi", "viewer");
-    expect((await status(cookie)).runner).toEqual({ online: false, seenAt: null, report: null });
+    expect((await status(cookie)).runner).toEqual({ online: false, seenAt: null, report: null, source: null, wantedSource: SOURCE_ID, selfUpdate: false, updateFailed: null });
     const report = { kinds: ["render", "faces"], models: { faces: "buffalo_l@1" }, working: { faces: 4 }, rate: { faces: 2.5 }, status: "busy" };
     await ok("Report", report);
     const s = await status(cookie);
