@@ -224,3 +224,16 @@ func TestFiltersAndCrops(t *testing.T) {
 		t.Fatalf("%d %v", len(fcs), err)
 	}
 }
+
+func TestSimilarityOfIdenticalKeypointsIsFinite(t *testing.T) {
+	var lm [5][2]float32
+	for i := range lm {
+		lm[i] = [2]float32{40, 60}
+	}
+	a, b, tx, ty := similarity(lm)
+	for _, v := range []float64{a, b, tx, ty} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Fatalf("%v %v %v %v", a, b, tx, ty)
+		}
+	}
+}

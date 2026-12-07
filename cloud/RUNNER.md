@@ -11,6 +11,7 @@ The runner only dials out. Two transports carry the same calls:
 | --- | --- |
 | `POST /runner/rpc` | One call per request. |
 | `GET /runner/ws` | A WebSocket for the same calls, which also lets the Worker push `{"wake":true}`. Use this one; keep the HTTP form for tools and tests. |
+| `GET /runner/wait` | The fallback while the socket is down: a long poll, held up to 25 s, that answers `200 {"wake": true}` at once when work you could claim is pending, else `{"wake": false}` when the 25 s pass. On `true`, `Claim`; on either, poll again, but never sooner than a second after a quick answer. A held wait counts as the runner being online. Give the request a deadline past 25 s (40 s). An older Worker answers 404: back off, up to a minute. |
 
 Bytes (thumbnails, crops) never travel in a call: they go over plain HTTP routes below.
 
@@ -126,8 +127,9 @@ claim again, it would match the next one). Result: `{"released": 2, "stale": []}
 corrections made since you claimed it have set.
 
 `Extend` moves the lease of items you are still working on to `lease_s` seconds from now (60 to 3600, default 600), never
-earlier than it was. Result: `{"extended": [{"index": 0, "lease_until": 1767225600000}], "stale": []}`. A `reassign` is not
-extended while corrections made since the claim hold its place (its `lease_until` is then the quiet period's end).
+earlier than it was. Result: `{"extended": [{"index": 0, "lease_until": 1767225600000}], "stale": []}`. A `reassign`'s lease is
+its own, apart from the quiet period of corrections: it is extended whether or not corrections were made since the claim,
+and a correction during the pass does not hand the pass to another claimer. The pass is claimable once both have ended.
 
 ### `Fail`
 

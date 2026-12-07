@@ -53,9 +53,11 @@ func Available() error {
 			return fmt.Errorf("%s not found on PATH: %s", n, installHint)
 		}
 	}
-	out, err := exec.Command("ffmpeg", "-hide_banner", "-encoders").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-encoders").Output()
 	if err != nil {
-		return fmt.Errorf("ffmpeg -encoders: %w", err)
+		return fmt.Errorf("ffmpeg -encoders (30 s limit): %w", err)
 	}
 	if !bytes.Contains(out, []byte("libx264")) {
 		return fmt.Errorf("ffmpeg has no libx264 encoder: %s", installHint)

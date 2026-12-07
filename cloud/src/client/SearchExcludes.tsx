@@ -24,6 +24,7 @@ function FolderPicker({ taken, onExclude }: { taken: string[]; onExclude: (path:
     if (!p) {
       p = api<FoldersResponse>("GET", `/api/folders?prefix=${encodeURIComponent(settled)}&excluded=1`);
       p.catch(() => cache.current.delete(settled));
+      if (cache.current.size >= 50) cache.current.clear();
       cache.current.set(settled, p);
     }
     p.then((res) => live && (setListing({ parent: settled, res }), setError(""))).catch((e) => live && setError(errorMessage(e)));

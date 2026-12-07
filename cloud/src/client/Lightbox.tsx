@@ -149,7 +149,10 @@ function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: 
   const [choosing, setChoosing] = useState(false);
   const similar = useSimilar(edit && choosing ? face.personId : null);
   const [error, setError] = useState("");
+  const changing = useRef(false);
   const change = async (body: Record<string, unknown>) => {
+    if (changing.current) return;
+    changing.current = true;
     setError("");
     try {
       await api<FaceCorrectionResult>("PATCH", `/api/faces/${face.id}`, body);
@@ -158,6 +161,8 @@ function FacePanel({ face, edit, onChanged, onClose }: { face: PhotoFace; edit: 
       onChanged();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      changing.current = false;
     }
   };
   return (
@@ -276,6 +281,16 @@ export function Lightbox(props: {
         if (!inPlayer) onMove(next.id);
       }
       else if (e.key === "Escape") onClose();
+      else if (e.key === "Tab" && dialog.current) {
+        // Tab cycles within the dialog; the page behind is not reachable.
+        const items = [...dialog.current.querySelectorAll<HTMLElement>("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex='-1'])")].filter((el) => el.getClientRects().length);
+        const first = items[0];
+        const last = items[items.length - 1];
+        const at = document.activeElement;
+        if (!first) e.preventDefault();
+        else if (!dialog.current.contains(at) || at === dialog.current || (e.shiftKey && at === first)) (e.preventDefault(), (e.shiftKey ? last : first).focus());
+        else if (!e.shiftKey && at === last) (e.preventDefault(), first.focus());
+      }
       else if (edit && ["d", "Delete", "Backspace"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat) {
         // Not while typing, or on a control that the key means something to.
         const target = e.target instanceof HTMLElement ? e.target : null;

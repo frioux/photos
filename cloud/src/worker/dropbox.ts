@@ -206,12 +206,22 @@ export class Dropbox {
 
   constructor(private app: App, private refreshToken: string) {}
 
+  // Lanes that find the token stale together share one refresh.
+  private refreshing: Promise<void> | null = null;
+
   private async accessToken(): Promise<string> {
     if (!this.access || this.access.expiresAt < Date.now() + 60_000) {
-      const t = await tokenRequest(this.app, { grant_type: "refresh_token", refresh_token: this.refreshToken });
-      this.access = { token: String(t.access_token), expiresAt: Date.now() + Number(t.expires_in) * 1000 };
+      this.refreshing ??= (async () => {
+        try {
+          const t = await tokenRequest(this.app, { grant_type: "refresh_token", refresh_token: this.refreshToken });
+          this.access = { token: String(t.access_token), expiresAt: Date.now() + Number(t.expires_in) * 1000 };
+        } finally {
+          this.refreshing = null;
+        }
+      })();
+      await this.refreshing;
     }
-    return this.access.token;
+    return this.access!.token;
   }
 
   private async rpc<T = Page>(route: string, args: object, host = API, max = MAX_RESPONSE): Promise<T> {

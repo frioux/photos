@@ -1,7 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Library } from "../src/worker/library";
-import type { Entry } from "../src/worker/dropbox";
+import { Dropbox, type Entry } from "../src/worker/dropbox";
 import { heicHead } from "./heic-fixture";
 import type { FoldersResponse, PhotoDetail, PhotosResponse, Status } from "../src/shared/types";
 import {
@@ -1064,5 +1064,64 @@ describe("thumbnail lanes", () => {
     expect(meta.perMinute).toBeGreaterThan(0);
     expect(meta.dropboxMs).not.toBeNull();
     expect(meta.r2Ms).toBeNull();
+  });
+});
+
+describe("a Dropbox token that cannot be opened", () => {
+  it("shows in the status as the error, instead of staying linked with nothing wrong", async () => {
+    await libraryRows("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('refresh_token', 'not-sealed-with-this-key')");
+    await sync();
+    expect((await status()).lastError).toBeTruthy();
+  });
+});
+
+describe("a crawl cut between a page and the flag", () => {
+  it("keeps the next page wanted once the page is committed", async () => {
+    const wanted = await runInDurableObject(libraryStub(), (l: Library, state) => {
+      state.storage.sql.exec("DELETE FROM sync_state WHERE key = 'want_sync'");
+      (l as unknown as { applyPage(p: unknown, gen: number | null): void }).applyPage({ entries: [], cursor: "c1", has_more: true }, 1);
+      return state.storage.sql.exec("SELECT value FROM sync_state WHERE key = 'want_sync'").toArray();
+    });
+    expect(wanted).toEqual([{ value: "1" }]);
+  });
+});
+
+describe("a metadata wait for content that has changed", () => {
+  it("does not spend the new content's tries", async () => {
+    await crawl([file("a", "/a.jpg")]);
+    await libraryRows("UPDATE photos SET meta_state = 'pending', meta_tries = 0, meta_after = 0, rev = 'new', content_hash = 'new'");
+    await runInDurableObject(libraryStub(), (l: Library) => {
+      const stale = { id: 1, meta_tries: 3, content_hash: "old", rev: "old" };
+      const pending = { ".tag": "file", media_info: { ".tag": "pending" } };
+      (l as unknown as { metaOutcome(r: unknown, md: unknown, exif: null): void }).metaOutcome(stale, pending, null);
+    });
+    expect(await row("a")).toMatchObject({ meta_tries: 0, meta_after: 0 });
+  });
+});
+
+describe("the Dropbox client", () => {
+  it("asks for one access token when several calls find it stale together", async () => {
+    const fake = fakeDropbox();
+    fake.on.metadata = () => fileInfo();
+    const dropbox = new Dropbox({ key: "k", secret: "s" }, "the-refresh-token");
+    await Promise.all(Array.from({ length: 6 }, (_, i) => dropbox.metadata(`id:${i}`)));
+    expect(fake.tokens).toHaveLength(1);
+    expect(fake.all).toHaveLength(6);
+  });
+});
+
+describe("a metadata call that keeps failing", () => {
+  it("blames the photos at the head of the queue after the sixth failure, so the rest go on", async () => {
+    await crawl(["a", "b", "c", "d", "e", "f"].map((n) => file(n, `/${n}.jpg`)), (f) => {
+      f.on.metadata = () => new Response("down", { status: 503 });
+    });
+    for (let i = 0; i < 6; i++) {
+      if ((await libraryRows("SELECT COUNT(*) AS n FROM photos WHERE meta_state = 'failed'"))[0].n) break;
+      await libraryRows("UPDATE photos SET meta_after = 0");
+      await fire();
+    }
+    expect(await libraryRows("SELECT dropbox_id FROM photos WHERE meta_state = 'failed' ORDER BY id")).toEqual(["a", "b", "c"].map((n) => ({ dropbox_id: `id:${n}` })));
+    expect((await row("a")).meta_error).toContain("503");
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM photos WHERE meta_state = 'pending'")).toEqual([{ n: 3 }]); // the rest wait their turn
   });
 });

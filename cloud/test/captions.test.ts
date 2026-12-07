@@ -160,11 +160,22 @@ describe("sending a batch", () => {
   it("holds at most MAX_OPEN_BATCHES batches in flight", async () => {
     await enable();
     const fake = fakeAnthropic();
-    await photos(BATCH_MAX * (MAX_OPEN_BATCHES + 1));
+    // Seeded in one pass (rows in one call, thumbnails together): 1100 round trips each would sit near the 5 s default.
+    const n = BATCH_MAX * (MAX_OPEN_BATCHES + 1);
+    await runInDurableObject(libraryStub(), (_l, state) => {
+      for (let i = 1; i <= n; i++) {
+        state.storage.sql.exec(
+          `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, taken_at, taken_source, kind, thumb_state, meta_state, date_media_info)
+           VALUES (?, ?, ?, 'r', ?, 10, '2020-01-02T03:04:05Z', '2020-01-02T03:04:05Z', 'media_info', 'photo', 'done', 'done', '2020-01-02T03:04:05Z')`,
+          `id:p${i}`, `/trips/p${i}.jpg`, `/Trips/p${i}.jpg`, `h-p${i}`,
+        );
+      }
+    });
+    await Promise.all(Array.from({ length: n }, (_, i) => workerEnv.BUCKET.put(`thumbs/id:p${i + 1}/sm.jpg`, `sm-bytes-of-p${i + 1}`, { customMetadata: { version: `h-p${i + 1}` } })));
     for (let i = 0; i < MAX_OPEN_BATCHES + 3; i++) await tick();
     expect(fake.created()).toHaveLength(MAX_OPEN_BATCHES);
     expect((await caps()).batches).toBe(MAX_OPEN_BATCHES);
-  });
+  }, 20_000);
 
   it("puts a photo whose thumbnail is not in storage through the retry waits instead of sending it", async () => {
     await enable();

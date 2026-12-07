@@ -555,6 +555,51 @@ describe("the reassign pass", () => {
     await ok("Finish", { kind: "reassign", attempt: 1 });
     expect((await ok("Claim", { kinds: ["reassign"] })).items).toEqual([]);
   });
+
+  it("keeps the lease apart from the quiet period of corrections made during the pass", async () => {
+    const id = await seed("a");
+    const [f] = await findFaces(id, [face(0)]);
+    const { cookie } = await signIn("Ed", "editor");
+    const quietOver = () => libraryRows("UPDATE sync_state SET value = '0' WHERE key = 'reassign_after'");
+    const claimed = async () => (await ok("Claim", { kinds: ["reassign"] })).items;
+    await call("PATCH", `/api/faces/${f}`, { newPerson: "Mum" }, cookie);
+    await quietOver();
+    expect(await claimed()).toHaveLength(1);
+    // A correction during the pass: its quiet period ends, the lease does not, so no second claimer.
+    await call("PATCH", `/api/faces/${f}`, { reject: true }, cookie);
+    await quietOver();
+    expect(await claimed()).toEqual([]);
+    expect((await status(cookie)).queues.reassign).toMatchObject({ ready: 0, leased: 1 });
+    // Extend works with corrections pending, and moves the lease.
+    const e = await ok("Extend", { items: [{ kind: "reassign", attempt: 1 }], lease_s: 3600 });
+    expect(e.stale).toEqual([]);
+    expect(e.extended[0].lease_until).toBeGreaterThan(Date.now() + 3_000_000);
+    // Finish keeps the pending correction wanted, claimable once its quiet period ends.
+    await call("PATCH", `/api/faces/${f}`, { newPerson: "Dad" }, cookie);
+    await ok("Finish", { kind: "reassign", attempt: 1 });
+    expect(await claimed()).toEqual([]);
+    expect((await ok("Claim", { kinds: ["faces"] })).reassign_ready).toBe(false);
+    await quietOver();
+    expect((await ok("Claim", { kinds: ["faces"] })).reassign_ready).toBe(true);
+    expect(await claimed()).toHaveLength(1);
+  });
+
+  it("can be claimed again once the lease runs out, also for a lease an older build kept in reassign_after", async () => {
+    const id = await seed("a");
+    const [f] = await findFaces(id, [face(0)]);
+    const { cookie } = await signIn("Ed", "editor");
+    await call("PATCH", `/api/faces/${f}`, { newPerson: "Mum" }, cookie);
+    await libraryRows("UPDATE sync_state SET value = '0' WHERE key = 'reassign_after'");
+    expect((await ok("Claim", { kinds: ["reassign"], lease_s: 60 })).items).toHaveLength(1);
+    await libraryRows("UPDATE sync_state SET value = '1' WHERE key = 'reassign_lease'");
+    expect((await ok("Claim", { kinds: ["reassign"] })).items[0].attempt).toBe(2);
+    // An old build's held pass: the lease sat in reassign_after and ran out like a quiet period.
+    await libraryRows("UPDATE sync_state SET value = '0' WHERE key = 'reassign_lease'");
+    await libraryRows("UPDATE sync_state SET value = ? WHERE key = 'reassign_after'", String(Date.now() + 60_000));
+    expect((await ok("Claim", { kinds: ["reassign"] })).items).toEqual([]);
+    await libraryRows("UPDATE sync_state SET value = '1' WHERE key = 'reassign_after'");
+    expect((await ok("Claim", { kinds: ["reassign"] })).items[0].attempt).toBe(3);
+  });
 });
 
 describe("the report and the runner's status", () => {

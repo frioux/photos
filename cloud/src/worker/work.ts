@@ -147,10 +147,10 @@ export class Work {
 
   private claimReassign(t: number, lease: number): unknown | null {
     const seq = Number(this.db.getState("reassign_seq")) || 0;
-    if (seq <= (Number(this.db.getState("reassign_done")) || 0) || (Number(this.db.getState("reassign_after")) || 0) > t) return null;
+    if (seq <= (Number(this.db.getState("reassign_done")) || 0) || Math.max((Number(this.db.getState("reassign_after")) || 0), (Number(this.db.getState("reassign_lease")) || 0)) > t) return null;
     const tries = (Number(this.db.getState("reassign_tries")) || 0) + 1;
     this.db.setState("reassign_tries", tries);
-    this.db.setState("reassign_after", t + lease);
+    this.db.setState("reassign_lease", t + lease);
     this.db.setState("reassign_claimed", seq);
     this.db.setState("reassign_error", null);
     return { kind: "reassign", attempt: tries, lease_until: t + lease };
@@ -159,14 +159,16 @@ export class Work {
   private reassignAt(t: number): number | null {
     const seq = Number(this.db.getState("reassign_seq")) || 0;
     if (seq <= (Number(this.db.getState("reassign_done")) || 0)) return null;
-    const after = Number(this.db.getState("reassign_after")) || 0;
+    const after = Math.max(Number(this.db.getState("reassign_after")) || 0, Number(this.db.getState("reassign_lease")) || 0);
     return after > t ? after : null;
   }
 
-  // True when a `claim` of `reassign` would get the pass now: wanted, its quiet period over, nobody holding it.
+  // True when a `claim` of `reassign` would get the pass now: wanted, its quiet period over, nobody holding it. The
+  // quiet period (and a failed try's wait) is `reassign_after`, the holder's lease `reassign_lease`; a lease an older
+  // build kept in `reassign_after` just runs out as a quiet period would.
   reassignReady(): boolean {
     const seq = Number(this.db.getState("reassign_seq")) || 0;
-    return seq > (Number(this.db.getState("reassign_done")) || 0) && (Number(this.db.getState("reassign_after")) || 0) <= this.now();
+    return seq > (Number(this.db.getState("reassign_done")) || 0) && Math.max((Number(this.db.getState("reassign_after")) || 0), (Number(this.db.getState("reassign_lease")) || 0)) <= this.now();
   }
 
   // ---- giving back and extending ----
@@ -212,6 +214,7 @@ export class Work {
     const stale = this.eachClaim(a, (kind, c) => {
       if (kind === "reassign") {
         this.db.setState("reassign_tries", Math.max((Number(this.db.getState("reassign_tries")) || 0) - 1, 0));
+        this.db.setState("reassign_lease", 0);
         // Corrections made since the claim have set their own quiet period: leave it.
         if ((Number(this.db.getState("reassign_seq")) || 0) <= (Number(this.db.getState("reassign_claimed")) || 0)) this.db.setState("reassign_after", 0);
       } else {
@@ -230,10 +233,9 @@ export class Work {
     const extended: { index: number; lease_until: number }[] = [];
     const stale = this.eachClaim(a, (kind, c, index) => {
       if (kind === "reassign") {
-        // Corrections since the claim have put their quiet period in its place; that is not a lease to extend.
-        const quiet = (Number(this.db.getState("reassign_seq")) || 0) > (Number(this.db.getState("reassign_claimed")) || 0);
-        if (!quiet) this.db.setState("reassign_after", Math.max(Number(this.db.getState("reassign_after")) || 0, until));
-        extended.push({ index, lease_until: Number(this.db.getState("reassign_after")) || 0 });
+        const held = Math.max((Number(this.db.getState("reassign_lease")) || 0), until);
+        this.db.setState("reassign_lease", held);
+        extended.push({ index, lease_until: held });
       } else {
         const k = KINDS[kind as keyof typeof KINDS];
         const r = this.db.rows(`UPDATE photos SET ${k.after} = MAX(${k.after}, ?) WHERE id = ? RETURNING ${k.after} AS after`, until, c.photo_id as number)[0];
@@ -379,6 +381,7 @@ export class Work {
     this.db.setState("reassign_done", this.db.getState("reassign_claimed"));
     this.db.setState("reassign_tries", null);
     this.db.setState("reassign_error", null);
+    this.db.setState("reassign_lease", 0);
     // Corrections made during the pass keep their quiet period.
     if ((Number(this.db.getState("reassign_seq")) || 0) <= (Number(this.db.getState("reassign_done")) || 0)) this.db.setState("reassign_after", 0);
     return {};
@@ -403,6 +406,7 @@ export class Work {
       const tries = Number(this.db.getState("reassign_tries"));
       const at = t + Math.min(waitAfter(tries), REASSIGN_WAIT_MAX);
       this.db.setState("reassign_after", at);
+      this.db.setState("reassign_lease", 0);
       this.db.setState("reassign_error", error);
       return { state: "pending", retry_at: at };
     }
@@ -472,12 +476,12 @@ export class Work {
     const seq = Number(this.db.getState("reassign_seq")) || 0;
     const wanted = seq > (Number(this.db.getState("reassign_done")) || 0);
     const after = Number(this.db.getState("reassign_after")) || 0;
-    const error = this.db.getState("reassign_error");
+    const held = (Number(this.db.getState("reassign_lease")) || 0) > t;
     return {
       render: one("render", failed.render),
       video: one("video", failed.video),
       faces: one("faces", failed.faces),
-      reassign: { ready: wanted && after <= t ? 1 : 0, leased: wanted && after > t && !error ? 1 : 0, waiting: wanted && after > t && error ? 1 : 0, failed: 0 },
+      reassign: { ready: wanted && !held && after <= t ? 1 : 0, leased: wanted && held ? 1 : 0, waiting: wanted && !held && after > t ? 1 : 0, failed: 0 },
     };
   }
 }

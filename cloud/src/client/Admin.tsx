@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { ROLES, type InviteSummary, type Role, type User, type UserSummary } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { date } from "./format";
+import { useAction } from "./hooks";
 
 function InviteLink({ url, onDone }: { url: string; onDone: () => void }) {
   const [note, setNote] = useState("");
@@ -71,6 +72,8 @@ export function Admin({ me }: { me: User }) {
   const invite = (body: object) =>
     act(async () => setLink((await api<{ url: string }>("POST", "/api/invites", body)).url));
 
+  const create = useAction(() => invite({ role }));
+
   return (
     <section class="card stack">
       <h2>People</h2>
@@ -109,7 +112,7 @@ export function Admin({ me }: { me: User }) {
               </option>
             ))}
           </select>
-          <button class="btn primary" onClick={() => void invite({ role })}>
+          <button class="btn primary" disabled={create.busy} onClick={() => void create.run()}>
             Create link
           </button>
         </div>

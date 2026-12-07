@@ -253,7 +253,11 @@ func similarity(src [5][2]float32) (a, b, tx, ty float64) {
 		num2 += px*qy - py*qx
 		den += px*px + py*py
 	}
-	a, b = num1/den, num2/den
+	if den < 1e-9 { // all five keypoints on one pixel: no scale or rotation to find
+		a, b = 1, 0
+	} else {
+		a, b = num1/den, num2/den
+	}
 	tx = dx - (a*sx - b*sy)
 	ty = dy - (b*sx + a*sy)
 	return

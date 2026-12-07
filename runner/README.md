@@ -114,7 +114,7 @@ go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
-go run . run [-kinds render,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
+go run . run [-kinds render,video,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
 ```
 
 All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-json file` writes both).
@@ -302,7 +302,7 @@ the token is never logged or printed). Flags:
 
 | Flag | |
 | --- | --- |
-| `-kinds render,faces,reassign` | what to do. `faces` and `reassign` need a face model; `render` alone loads none |
+| `-kinds render,video,faces,reassign` | what to do (the default). `faces` and `reassign` need a face model; `render` alone loads none; `video` needs ffmpeg and ffprobe with libx264 and is left out with a warning when they are missing |
 | `-faces buffalo_l` | the face model set; its name and version (`buffalo_l@insightface-buffalo_l/det_10g+w600k_r50`) is what the Worker records and what the cache is keyed by |
 | `-batch 8`, `-lease 900` | items per `Claim`, and their lease in seconds: the batch must fit in the lease |
 | `-workers 3` | items in flight. Decode and network overlap; detection and embedding are one at a time (one GPU/CoreML session) and decoding or rendering at most two at a time |
@@ -380,8 +380,8 @@ runner's own model are ever handed to assignment, clustering and similarity. The
 Each face also has its photo's date (`Taken`, the zero time when unknown, never 0) and where it came from (`Source`, the Worker's
 `taken_source`), from `taken_at` and `taken_source` of `PullFaces` (a stamp like `2019-07-04T12:34:56Z`; an offset, a fraction or no
 zone parse too, anything else is unknown). `DateTrusted` says whether two photos' dates can be compared: true for the dates that
-come from the picture (`media_info`, `exif_original`, `exif_digitized`, `gps`, `filename`), false for the file's modified times
-(`exif_modified`, `client_modified`, `modified`) and for no date. The cache is version `PFM3`, which adds the two fields; a cache of
+come from the picture (`media_info`, `exif_original`, `exif_digitized`, `exif_modified`, `gps`, `filename`), false for the file's modified times
+(`client_modified`, `modified`) and for no date. The cache is version `PFM3`, which adds the two fields; a cache of
 an older version is dropped and everything is pulled once. A Worker that sends no dates leaves them unknown.
 
 **Assignment and clustering** follow the sketch, in the three tiers above: for each new face the 5 nearest

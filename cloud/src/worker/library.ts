@@ -516,6 +516,8 @@ export class Library extends DurableObject<Env> {
       }
     } catch (e) {
       console.error(e);
+      // Building the client failed (a rotated TOKEN_KEY, a missing app key): the status must say so.
+      this.setState("last_error", (e instanceof Error ? e.message : String(e)).slice(0, 300));
       delay = 60_000;
     }
     // The text index of old rows, and the captions: neither needs Dropbox, and neither is held up by its limits.
@@ -578,7 +580,6 @@ export class Library extends DurableObject<Env> {
     }
     const page = cursor ? await dropbox.listContinue(cursor) : await dropbox.listFolder();
     this.ctx.storage.transactionSync(() => this.applyPage(page, gen));
-    if (page.has_more) this.setState("want_sync", 1);
   }
 
   // One page, atomically: its entries, the new cursor and, when it ends a full listing, the reconciliation.
@@ -589,7 +590,12 @@ export class Library extends DurableObject<Env> {
     this.setState("cursor", page.cursor);
     this.setState("failures", null);
     this.setState("last_error", null);
-    if (page.has_more) return;
+    // With the cursor, so a cut alarm cannot leave a crawl under way with nothing wanted. Never cleared here: a
+    // notification that landed while the page was in flight has set it too.
+    if (page.has_more) {
+      this.setState("want_sync", 1);
+      return;
+    }
     if (gen !== null) {
       // The listing started from scratch: whatever it did not see is gone from Dropbox.
       this.sql.exec("UPDATE photos SET deleted_at = ? WHERE deleted_at IS NULL AND seen_gen < ?", now, gen);
@@ -933,7 +939,10 @@ export class Library extends DurableObject<Env> {
     const tries = (r.meta_tries as number) + 1;
     if (this.infoPending(r, md)) {
       // Dropbox is still working out the media info: ask again later.
-      this.sql.exec("UPDATE photos SET meta_tries = ?, meta_after = ? WHERE id = ?", tries, Date.now() + META_WAIT * tries, r.id as number);
+      this.sql.exec(
+        "UPDATE photos SET meta_tries = ?, meta_after = ? WHERE id = ? AND content_hash IS ? AND rev IS ?",
+        tries, Date.now() + META_WAIT * tries, r.id as number, (r.content_hash as string | null) ?? null, (r.rev as string | null) ?? null,
+      );
       return;
     }
     const media = info?.[".tag"] === "metadata" ? info.metadata : undefined;
@@ -1037,11 +1046,11 @@ export class Library extends DurableObject<Env> {
     const trashedAt = next.trashed_at as string;
     const r = this.deletable(id, trashedAt);
     if (!r) return true;
-    const path = r.path_lower as string;
     try {
+      // By id, which survives a move: a 409 then means the file is gone, not that it was renamed.
       let md: FileMetadata | null = null;
       try {
-        md = await dropbox.metadata(path);
+        md = await dropbox.metadata(r.dropbox_id as string);
       } catch (e) {
         if (!(e instanceof ApiFailure && e.status === 409 && e.message.includes("not_found"))) throw e;
       }
@@ -1051,12 +1060,12 @@ export class Library extends DurableObject<Env> {
         this.tombstone(id, trashedAt);
         return true;
       }
-      if (md[".tag"] !== "file" || md.id !== cur.dropbox_id || md.rev !== cur.rev) {
+      if (md[".tag"] !== "file" || !md.path_lower || md.id !== cur.dropbox_id || md.rev !== cur.rev) {
         this.untrash(id, "the file changed in Dropbox, so it was kept");
         return true;
       }
       const rev = cur.rev as string;
-      const outcome = await dropbox.deleteFile(path, rev, () => this.deletable(id, trashedAt)?.rev === rev);
+      const outcome = await dropbox.deleteFile(md.path_lower, rev, () => this.deletable(id, trashedAt)?.rev === rev);
       if (outcome === "deleted" || outcome === "not_found") this.tombstone(id, trashedAt);
       return true;
     } catch (e) {
@@ -1316,7 +1325,7 @@ export class Library extends DurableObject<Env> {
       return { requeued: n };
     },
     OriginalLink: async (a) => {
-      const r = await this.originalLink(int(a.photo_id, "photo_id"));
+      const r = await this.originalLink(int(a.photo_id, "photo_id"), true);
       if ("error" in r) throw new RpcError(r.status === 404 ? "not_found" : "unavailable", r.error);
       return { url: r.link };
     },
@@ -1924,8 +1933,9 @@ export class Library extends DurableObject<Env> {
   // LINK_KEPT, so that does not call Dropbox each time. A photo's is made per click.
   private links = new Map<string, { link: string; until: number }>();
 
-  async originalLink(id: number): Promise<{ link: string } | { status: 404 | 503; error: string }> {
-    const r = this.rows(`SELECT dropbox_id, rev, kind FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
+  // The runner may also ask for a photo in the bin: work it claimed before the delete is still honoured, and an Undo must not find it failed.
+  async originalLink(id: number, forRunner = false): Promise<{ link: string } | { status: 404 | 503; error: string }> {
+    const r = this.rows(`SELECT dropbox_id, rev, kind FROM photos WHERE id = ? AND ${forRunner ? "deleted_at IS NULL" : SHOWN}`, id)[0];
     const dropbox = r ? await this.dropbox() : null;
     if (!r || !dropbox) return { status: 404, error: "photo not found" };
     const key = `${id}:${String(r.rev)}`;

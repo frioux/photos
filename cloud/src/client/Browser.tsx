@@ -171,7 +171,11 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
 
   // `cover` (a reload after a correction) keeps the list on screen until the new one is in, and loads pages until it
   // is as long as the one it replaces, so that the grid keeps its height and the scroll position.
+  const pageInFlight = useRef(false);
   const fetchPage = async (cursor: string | null, replace: boolean, cover = 0) => {
+    // Two asks for the next page in one render are one request; a reload replaces whatever is in flight.
+    if (!replace && pageInFlight.current) return;
+    pageInFlight.current = true;
     const mine = replace ? ++generation.current : generation.current;
     setData((d) => ({ ...(replace && !cover ? { faceMode: faces, for: shownKey, photos: [], faces: [], next: null } : d), loading: true, error: "" }));
     try {
@@ -201,6 +205,9 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     } catch (e) {
       // A reload that failed leaves nothing listed: what was shown is out of date, and Retry loads it all again.
       if (mine === generation.current) setData((d) => ({ ...d, ...(cover ? { photos: [], faces: [], next: null } : {}), loading: false, error: errorMessage(e) }));
+    } finally {
+      // A request overtaken by a reload leaves the flag to the reload.
+      if (mine === generation.current) pageInFlight.current = false;
     }
   };
   // Loads the list again where it is: what is shown stays until the new list is in.
@@ -315,7 +322,17 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   // Each body corrects the faces it names, in requests of at most CORRECTION_IDS (the server's limit). Afterwards the
   // people are asked for again and the list is loaded again. When a request fails, the faces of the ones before it are
   // corrected: the list is loaded again, and only the faces not yet corrected stay selected.
+  const acting = useRef(false);
   const act = async (bodies: Record<string, unknown>[]) => {
+    if (acting.current) return;
+    acting.current = true;
+    try {
+      await correct(bodies);
+    } finally {
+      acting.current = false;
+    }
+  };
+  const correct = async (bodies: Record<string, unknown>[]) => {
     setActionError("");
     const done = new Set<number>();
     let error = "";

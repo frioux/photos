@@ -6,7 +6,7 @@ import {
   alarmAt, call, deleteOk, fakeDropbox, file, fileAs, fire, J, libraryRows, libraryStub, link, missingScope, notFound, page, pathLookup, pathWrite,
   reset, settle, signIn,
 } from "./helpers";
-import { face, findFaces, ok, photoRow, seed } from "./runner-helpers";
+import { err, face, findFaces, ok, photoRow, seed } from "./runner-helpers";
 
 const HOUR = 60 * 60_000;
 
@@ -115,6 +115,21 @@ describe("hiding", () => {
   });
 });
 
+describe("the runner's original link", () => {
+  it("is still given for a photo in the bin, which the user-facing route refuses, so an Undo finds no failed photo", async () => {
+    const fake = fakeDropbox();
+    fake.on.link = () => new Response(JSON.stringify({ link: "https://dl.dropboxusercontent.com/temp/1", metadata: {} }));
+    const id = await seed("a");
+    const ed = await signIn("Ed", "editor");
+    await trash(ed.cookie, [id]);
+    expect(await ok("OriginalLink", { photo_id: id })).toEqual({ url: "https://dl.dropboxusercontent.com/temp/1" });
+    expect((await call("GET", `/api/photos/${id}/original`, undefined, ed.cookie)).status).toBe(404);
+    await libraryRows("UPDATE photos SET deleted_at = '2024-01-03T00:00:00Z' WHERE id = ?", id);
+    expect(await err("OriginalLink", { photo_id: id }, "not_found")).toBeDefined();
+    expect(fake.all.map((c) => c.route)).toEqual(["get_temporary_link"]);
+  });
+});
+
 describe("who may delete", () => {
   it("refuses viewers and the signed out, cross-site writes and bad ids", async () => {
     const id = await seed("a");
@@ -182,7 +197,7 @@ describe("the Dropbox delete", () => {
   it("deletes the photos one at a time, oldest first", async () => {
     const fake = fakeDropbox();
     const order: string[] = [];
-    fake.on.metadata = (path) => (order.push(`get ${path}`), fileAs(path.slice(1).replace(/^p\//, "").replace(".jpg", "")));
+    fake.on.metadata = (id) => (order.push(`get ${id}`), fileAs(id.slice(3)));
     fake.on.delete = (s) => (order.push(`del ${s.path}`), deleteOk());
     const a = await seed("a");
     const b = await seed("b");
@@ -191,7 +206,7 @@ describe("the Dropbox delete", () => {
     await trashedAgo(a, 3 * HOUR);
     await trashedAgo(b, 2 * HOUR);
     await fire();
-    expect(order).toEqual(["get /p/a.jpg", "del /p/a.jpg", "get /p/b.jpg", "del /p/b.jpg"]);
+    expect(order).toEqual(["get id:a", "del /p/a.jpg", "get id:b", "del /p/b.jpg"]);
   });
 
   it("puts the photo back, and deletes nothing, when the file changed", async () => {
@@ -208,6 +223,18 @@ describe("the Dropbox delete", () => {
       expect(await state(id)).toMatchObject({ trashed_at: null, trashed_by: null, deleted_at: null });
       expect((await state(id)).trash_error).toMatch(/changed/);
     }
+  });
+
+  it("finds the file by its id and deletes it where Dropbox says it is now, so a move during the hour does not undo the delete", async () => {
+    const fake = fakeDropbox();
+    const sent: unknown[] = [];
+    fake.on.metadata = () => fileAs("a", "r", "/moved/a.jpg");
+    fake.on.delete = (s) => (sent.push(s), deleteOk());
+    const { id } = await deleted();
+    await fire();
+    expect(fake.all[0]).toMatchObject({ route: "get_metadata", ids: ["id:a"] });
+    expect(sent).toEqual([{ path: "/moved/a.jpg", parent_rev: "r" }]);
+    expect((await state(id)).deleted_at).not.toBeNull();
   });
 
   it("treats a file that is not in Dropbox as already deleted, at either call", async () => {
@@ -266,7 +293,7 @@ describe("the Dropbox delete", () => {
     // Linking again lifts the wait.
     await runInDurableObject(libraryStub(), (_l: Library, s) => void s.storage.sql.exec("UPDATE photos SET trash_after = 0"));
     fake.on.delete = () => deleteOk();
-    fake.on.metadata = (path) => fileAs(path === "/p/a.jpg" ? "a" : "b");
+    fake.on.metadata = (id) => fileAs(id === "id:a" ? "a" : "b");
     await fire();
     expect((await state(id)).deleted_at).not.toBeNull();
     expect((await state(other)).deleted_at).not.toBeNull();
@@ -332,7 +359,7 @@ describe("the Dropbox delete", () => {
 
   it("keeps trying the other photos when one always fails, and backs off only the one that failed", async () => {
     const fake = fakeDropbox();
-    fake.on.metadata = (path) => fileAs(path === "/p/a.jpg" ? "a" : "b");
+    fake.on.metadata = (id) => fileAs(id === "id:a" ? "a" : "b");
     fake.on.delete = (s) => (s.path === "/p/a.jpg" ? new Response("boom", { status: 500 }) : deleteOk());
     const a = await seed("a");
     const b = await seed("b");
@@ -353,7 +380,7 @@ describe("the Dropbox delete", () => {
     await trash(ed.cookie, [c]);
     await trashedAgo(c, 90 * 60_000);
     await libraryRows("UPDATE photos SET trash_after = 0");
-    fake.on.metadata = (path) => fileAs(path.slice(3, -4));
+    fake.on.metadata = (id) => fileAs(id.slice(3));
     await fire();
     expect(fake.all.slice(calls).map((x) => x.route)).toEqual(["get_metadata", "delete_v2", "get_metadata", "delete_v2"]);
     expect((await state(c)).deleted_at).not.toBeNull();

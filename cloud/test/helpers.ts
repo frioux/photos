@@ -121,7 +121,7 @@ export const pathWrite = (tag: string): Response =>
 export const pathLookup = (tag: string): Response =>
   new Response(JSON.stringify({ error_summary: `path_lookup/${tag}/..`, error: { ".tag": "path_lookup", path_lookup: { ".tag": tag } } }), { status: 409 });
 // What get_metadata says of a file that is as the index has it (see `seed` in runner-helpers).
-export const fileAs = (id: string, rev = "r"): Response => new Response(JSON.stringify({ ".tag": "file", id: `id:${id}`, rev }));
+export const fileAs = (id: string, rev = "r", path = `/p/${id}.jpg`): Response => new Response(JSON.stringify({ ".tag": "file", id: `id:${id}`, rev, path_lower: path }));
 
 let fetches = 0;
 
