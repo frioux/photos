@@ -58,7 +58,9 @@ and `go build` there with the environment `deploy-linux.sh` uses, smoke-tests `r
 in, and reinstalls the unit if it changed. A failure leaves the old binary and source, is logged, and goes to the status
 screen ("update failed: ..."); it is not tried again for that deploy. `~/.config/photos/env` is never touched. Only files git
 tracks are in the source, so commit new files before deploying. `runner version` prints the source id a binary was built from
-(`unknown` for a plain `go build`, which never updates).
+(`unknown` for a plain `go build`, which never updates). An update waits while a Steam game runs, as claims do. The
+Worker wakes the machine for one only when the runner has told it its id, which it does whenever it is up: a machine
+that has slept since before the Worker first had this code is updated the next time it wakes for anything.
 
 `service/deploy-linux.sh [user@host]` is the bootstrap and the manual path (the first install, a machine whose runner cannot
 build, or a deploy without the Worker). It stamps the binary with the same id (`node ../cloud/scripts/runner-source.mjs --id`; with
@@ -66,7 +68,7 @@ no node the binary has none and does not update itself) and does all of this fro
 `~/photos-runner` on the box: `service/linux-setup.sh` (run there over ssh) installs Go 1.26.5, the
 ONNX Runtime GPU build and the CUDA/cuDNN runtime; the source is rsynced to `~/photos-runner/src` and built
 there with cgo (a Mac cross-build would need a glibc cross-compiler); the unit and, if the box has none,
-`~/.config/photos/env` are copied. Run it again after any change. It never enables or starts the unit
+`~/.config/photos/env` are copied. It never enables or starts the unit
 (a running one is restarted). Versions, pinned in `linux-setup.sh`:
 
 - `github.com/yalue/onnxruntime_go` v1.38.0 is built on the ONNX Runtime **1.31.0** C headers, so
