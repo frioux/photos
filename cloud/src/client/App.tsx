@@ -1,5 +1,6 @@
 import { useEffect } from "preact/hooks";
 import { Account } from "./Account";
+import { Bin } from "./Bin";
 import { Browser } from "./Browser";
 import { Login, Register } from "./AuthScreens";
 import { MergeReview } from "./MergeReview";
@@ -57,5 +58,6 @@ function Screen({ user, path, search }: { user: User; path: string; search: stri
   const person = /^\/people\/(\d+)$/.exec(path);
   if (person) return <PersonScreen key={person[1]} user={user} id={Number(person[1])} />;
   if (path === "/status") return <StatusScreen user={user} />;
+  if (path === "/trash") return <Bin user={user} />;
   return <Browser user={user} base="/" facesDefault={false} title="Photos" />;
 }

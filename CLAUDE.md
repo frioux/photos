@@ -1,7 +1,9 @@
 # photos
 
 A household photo index over one Dropbox account: search by people, date, folder and, later, text.
-Dropbox stays the only store of originals. Product design, data model, Dropbox details and build order
+Dropbox stays the only store of originals, and the app never writes to it except one call: a photo a user deleted
+(Recently deleted, undoable) is deleted from Dropbox an hour later (`files/delete_v2`, scope `files.content.write`,
+`Library.deleteStep`). Product design, data model, Dropbox details and build order
 are in `Dropbox photo index design sketch.md`; where that sketch and this file disagree, this file wins.
 
 ## Stack (decided, do not relitigate)

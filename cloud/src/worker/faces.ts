@@ -243,8 +243,12 @@ export function iou(a: Box, b: Box): number {
 
 const ids = (list: number[]) => JSON.stringify(list);
 const IN_LIST = "IN (SELECT value FROM json_each(?))";
-// Faces of photos that have not been removed from Dropbox.
-const LIVE_PHOTO = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = f.photo_id AND ph.deleted_at IS NULL)";
+// Faces of photos that have not been removed from Dropbox or put in the bin (their faces stay as they are meanwhile).
+export const LIVE_PHOTO = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = f.photo_id AND ph.deleted_at IS NULL AND ph.trashed_at IS NULL)";
+// The picture a person shows: their chosen or suggested cover while its photo is live, else their sharpest live face.
+const COVER = `COALESCE(
+  (SELECT f.id FROM faces f WHERE f.id = p.cover_face_id AND ${LIVE_PHOTO}),
+  CASE WHEN p.cover_face_id IS NULL THEN NULL ELSE (SELECT f.id FROM faces f WHERE f.person_id = p.id AND f.gone = 0 AND ${LIVE_PHOTO} ORDER BY f.det_score DESC LIMIT 1) END)`;
 
 export class FaceStore {
   constructor(private db: Db) {}
@@ -526,10 +530,10 @@ export class FaceStore {
   // The faces to offer as a person's picture and the current one: what the runner suggested that is still theirs, or,
   // before it has sent any, their sharpest faces.
   pictures(id: number): PersonPictures | null {
-    const p = this.db.rows("SELECT cover_face_id, representatives FROM people WHERE id = ?", id)[0];
+    const p = this.db.rows(`SELECT ${COVER} AS cover_face_id, representatives FROM people p WHERE p.id = ?`, id)[0];
     if (!p) return null;
     const refs = (list: number[]): FaceRef[] =>
-      list.length ? this.db.rows(`SELECT id, photo_id FROM faces WHERE id ${IN_LIST}`, JSON.stringify(list)).map((r) => ({ id: r.id as number, photoId: r.photo_id as number })) : [];
+      list.length ? this.db.rows(`SELECT f.id, f.photo_id FROM faces f WHERE f.id ${IN_LIST} AND ${LIVE_PHOTO}`, JSON.stringify(list)).map((r) => ({ id: r.id as number, photoId: r.photo_id as number })) : [];
     const order = (list: number[]) => {
       const by = new Map(refs(list).map((r) => [r.id, r]));
       return list.flatMap((f) => (by.has(f) ? [by.get(f)!] : []));
@@ -581,14 +585,14 @@ export class FaceStore {
     const hidden = includeHidden ? "" : " AND p.hidden = 0";
     const args = photos?.args ?? [];
     const has = photos ? " AND n > 0" : "";
-    const select = `SELECT * FROM (SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.count(photos)} AS n FROM people p WHERE`;
+    const select = `SELECT * FROM (SELECT p.id, p.name, p.hidden, ${COVER} AS cover_face_id, ${FaceStore.count(photos)} AS n FROM people p WHERE`;
     const named = this.db.rows(`${select} p.name IS NOT NULL${hidden}) WHERE 1${has} ORDER BY name COLLATE NOCASE, id`, ...args);
     const unnamed = this.db.rows(`${select} p.name IS NULL${hidden}) WHERE 1${has} ORDER BY n DESC, id LIMIT ?`, ...args, limit + 1);
     return { people: [...named, ...unnamed.slice(0, limit)].map((r) => this.summary(r)), truncated: unnamed.length > limit };
   }
 
   person(id: number): PersonSummary | null {
-    const r = this.db.rows(`SELECT p.id, p.name, p.hidden, p.cover_face_id, ${FaceStore.count(null)} AS n FROM people p WHERE p.id = ?`, id)[0];
+    const r = this.db.rows(`SELECT p.id, p.name, p.hidden, ${COVER} AS cover_face_id, ${FaceStore.count(null)} AS n FROM people p WHERE p.id = ?`, id)[0];
     return r ? this.summary(r) : null;
   }
 

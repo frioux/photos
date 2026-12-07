@@ -26,7 +26,9 @@ export async function mergePair(a: PersonSummary, b: PersonSummary): Promise<{ k
 
 // The one notice on screen: what just happened and the log entries that take it back. It belongs to the page it was made
 // on, and goes with the next action or when the user leaves that page.
-const notice = createStore<{ text: string; entries: number[]; path: string } | null>(null);
+// `restore` takes the action back in place of the log entries (a deletion has none), and `ttl` (ms) dismisses the notice by itself.
+interface Notice { text: string; entries: number[]; path: string; restore?: () => Promise<void>; ttl?: number }
+const notice = createStore<Notice | null>(null);
 // Counts the undos, so that a screen showing people loads them again.
 const undone = createStore(0);
 
@@ -36,6 +38,9 @@ export const clearNotice = () => {
 
 // Call it after any navigation the action causes: the notice stays on the page the user ends up on.
 export const offerUndo = (text: string, entries: number[]) => notice.set({ text, entries, path: location.pathname });
+
+// A notice whose Undo is `restore`, which goes by itself after `ttl` ms.
+export const offerRestore = (text: string, restore: () => Promise<void>, ttl: number) => notice.set({ text, entries: [], path: location.pathname, restore, ttl });
 
 export const useUndone = () => useStore(undone);
 
@@ -58,6 +63,12 @@ export function UndoNotice() {
     if (n && n.path !== path) notice.set(null);
     setError("");
   }, [n?.text, path]);
+  // A notice with a lifetime goes when it is up, unless an Undo is under way; a new notice starts its own.
+  useEffect(() => {
+    if (!n?.ttl || busy) return;
+    const timer = setTimeout(() => notice.set(null), n.ttl);
+    return () => clearTimeout(timer);
+  }, [n, busy]);
   if (!n || n.path !== path) return null;
   const undo = async () => {
     setBusy(true);
@@ -65,6 +76,11 @@ export function UndoNotice() {
     let person: PersonSummary | null = null;
     const left = [...n.entries];
     try {
+      if (n.restore) {
+        await n.restore();
+        notice.set(null);
+        return;
+      }
       while (left.length) {
         person = await undoChange(left[left.length - 1]);
         left.pop();
@@ -84,7 +100,7 @@ export function UndoNotice() {
         {n.text}
         {error && <span class="error block">{error}</span>}
       </div>
-      {n.entries.length > 0 && (
+      {(n.entries.length > 0 || n.restore) && (
         <button class="btn small primary" disabled={busy} onClick={() => void undo()}>
           {busy ? "Undoing..." : "Undo"}
         </button>

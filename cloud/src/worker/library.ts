@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  BulkRebuildResult, Change, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  BulkRebuildResult, Change, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
-  ApiFailure, authorizeUrl, CursorReset, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
-  ResponseTooLarge,
+  ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
+  ResponseTooLarge, WriteScopeMissing,
 } from "./dropbox";
 import type { Entry, FileMetadata, Page, ThumbResult } from "./dropbox";
 import { BUILD_ID, checkBuild } from "./build";
@@ -20,6 +20,17 @@ import { thumbVersion, Work, WORK_INDEXES } from "./work";
 
 // A deleted row is kept this long, so a move that arrives as delete-then-add finds its row again.
 const PURGE_AFTER = 7 * DAY;
+// A photo a user deleted stays in the index, hidden and restorable, this long before the file is deleted from Dropbox.
+export const TRASH_GRACE = 60 * 60_000;
+// Photos deleted from Dropbox per alarm, one after the other, and the most ids one trash, restore or list request takes.
+const DELETE_UNIT = 25;
+export const TRASH_IDS_MAX = 200;
+const TRASH_LIST_MAX = 500;
+// A failed delete waits this long (doubling, to the cap) before it is tried again.
+const DELETE_BACKOFF = 60_000;
+const DELETE_BACKOFF_MAX = 60 * 60_000;
+// What the scan of the photos of a user's own states reads: not removed from Dropbox, not in the bin.
+const SHOWN = "deleted_at IS NULL AND trashed_at IS NULL";
 const OAUTH_TTL = 10 * 60_000;
 const MAX_FAILURES = 5;
 const MAX_PREFIXES = 100;
@@ -124,7 +135,7 @@ export interface PhotoFilter {
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
-type Stage = "sync" | "trash" | "thumb" | "meta";
+type Stage = "sync" | "trash" | "delete" | "thumb" | "meta";
 
 const thumbKeys = (dropboxId: string) => [`thumbs/${dropboxId}/lg.jpg`, `thumbs/${dropboxId}/sm.jpg`];
 
@@ -246,6 +257,9 @@ export class Library extends DurableObject<Env> {
         // Every source of a date, kept apart (see capture.ts): taken_at and taken_source are derived from them.
         ["date_media_info", "TEXT"], ["date_exif_original", "TEXT"], ["date_exif_digitized", "TEXT"], ["date_exif_modified", "TEXT"],
         ["exif_offset", "TEXT"], ["date_gps", "TEXT"], ["date_filename", "TEXT"],
+        // A photo a user deleted: when and by whom (a user id). The Dropbox file is deleted TRASH_GRACE later, with its
+        // own tries, wait and last error (see deleteStep).
+        ["trashed_at", "TEXT"], ["trashed_by", "TEXT"], ["trash_tries", "INTEGER NOT NULL DEFAULT 0"], ["trash_after", "INTEGER NOT NULL DEFAULT 0"], ["trash_error", "TEXT"],
       ]) {
         if (!have.has(col)) this.sql.exec(`ALTER TABLE photos ADD COLUMN ${col} ${ddl}`);
       }
@@ -299,6 +313,8 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
         ${DATE_SOURCES.filter((n) => n !== "modified").map((n) => `CREATE INDEX IF NOT EXISTS photos_date_${n} ON photos (${DATE_COLUMN[n]} DESC, id DESC) WHERE deleted_at IS NULL AND ${DATE_COLUMN[n]} IS NOT NULL;`).join("\n")}
         ${WORK_INDEXES}
+        -- What the bin (newest first) and the Dropbox delete read: the photos waiting to be deleted from Dropbox.
+        CREATE INDEX IF NOT EXISTS photos_trashed ON photos (trashed_at DESC, id DESC) WHERE trashed_at IS NOT NULL AND deleted_at IS NULL;
         ${FACE_SCHEMA}
         ${CAPTION_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
@@ -362,8 +378,13 @@ export class Library extends DurableObject<Env> {
     const pending = JSON.parse(this.getState("oauth") ?? "null") as { state: string; verifier: string; expiresAt: number } | null;
     this.setState("oauth", null);
     if (!pending || pending.state !== state || pending.expiresAt < Date.now()) throw new Error("invalid or expired link attempt");
-    const { refreshToken, accountId } = await exchangeCode(app, code, pending.verifier, this.redirectUri);
+    const { refreshToken, accountId, scopes } = await exchangeCode(app, code, pending.verifier, this.redirectUri);
     this.setState("refresh_token", await encryptSecret(tokenKey, refreshToken));
+    // What the user allowed, so the status can say before anyone deletes that write permission is missing.
+    this.setState("scopes", scopes === null ? null : JSON.stringify(scopes));
+    // Deletes that were waiting for a permission (or any wait) start again with the new link.
+    this.sql.exec("UPDATE photos SET trash_tries = 0, trash_after = 0 WHERE trashed_at IS NOT NULL AND deleted_at IS NULL");
+    this.setState("trash_error", null);
     // A different Dropbox account means a different listing: start over, reconciling by id.
     if (accountId && this.getState("account_id") !== accountId) {
       this.setState("cursor", null);
@@ -429,7 +450,7 @@ export class Library extends DurableObject<Env> {
         lastError = this.getState("last_error") ?? lastError;
         delay = Math.max(delay, w.ms);
         // A failing clean-up only backs the alarm off: it must not hold up indexing, which does not need R2 deletes.
-        if (w.stop && stage !== "trash") halt = true;
+        if (w.stop && stage !== "trash" && !(stage === "delete" && !(e instanceof RateLimited || e instanceof LinkRevoked))) halt = true;
       };
       const once = async (stage: Stage, run: () => Promise<unknown>) => {
         try {
@@ -440,6 +461,7 @@ export class Library extends DurableObject<Env> {
       };
       if (dropbox && this.getState("want_sync")) await once("sync", () => this.syncStep(dropbox));
       if (!halt) await once("trash", () => this.trashStep());
+      if (dropbox && !halt && !this.getState("work_stopped")) await once("delete", () => this.deleteStep(dropbox));
       if (dropbox && !halt && !this.getState("work_stopped")) {
         // Thumbnails (THUMB_LANES lanes) and metadata (its own lanes inside a unit) hit different Dropbox hosts, so
         // they run side by side, each unit after unit until the budget is spent, nothing is left or something fails.
@@ -503,6 +525,12 @@ export class Library extends DurableObject<Env> {
   // When the alarm should next run: now while a sync, clean-up, thumbnail or metadata unit is waiting, later when
   // the only work is media info Dropbox asked to be re-requested; null when nothing is left.
   private nextWorkAt(): number | null {
+    const work = this.indexWorkAt();
+    const removal = this.deleteAt();
+    return work === null ? removal : removal === null ? work : Math.min(work, removal);
+  }
+
+  private indexWorkAt(): number | null {
     const now = Date.now();
     if (this.getState("fts_backfill") || this.getState("requeue_faces") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
     if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
@@ -568,6 +596,12 @@ export class Library extends DurableObject<Env> {
     const keep = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE NULL END`;
     const redo = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 'pending' END`;
     const zero = (col: string) => `${col} = CASE WHEN ${same} THEN photos.${col} ELSE 0 END`;
+    // A photo in the bin stays there while the same file is at the same path; a new rev or a move means the file was
+    // changed in Dropbox, and a file we deleted that is back is a new file: both return to the index.
+    const sameFile = "photos.deleted_at IS NULL AND photos.rev = excluded.rev AND photos.path_lower = excluded.path_lower";
+    const keepTrashed = `trashed_at = CASE WHEN ${sameFile} THEN photos.trashed_at END, trashed_by = CASE WHEN ${sameFile} THEN photos.trashed_by END,
+         trash_tries = CASE WHEN ${sameFile} THEN photos.trash_tries ELSE 0 END, trash_after = CASE WHEN ${sameFile} THEN photos.trash_after ELSE 0 END,
+         trash_error = CASE WHEN photos.rev = excluded.rev THEN photos.trash_error END,`;
     const video = VIDEO.has(ext);
     // New content clears the date (the faces are made again, but until then they say it is unknown).
     this.faces.touchPhotos("dropbox_id = ? AND taken_at IS NOT NULL AND COALESCE(content_hash, rev) IS NOT COALESCE(?, ?)", e.id, e.content_hash ?? null, e.rev);
@@ -581,6 +615,7 @@ export class Library extends DurableObject<Env> {
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
+         ${keepTrashed}
          client_modified = excluded.client_modified, kind = excluded.kind, deleted_at = NULL, seen_gen = excluded.seen_gen,
          date_filename = excluded.date_filename`,
       e.id, e.path_lower, e.path_display ?? e.path_lower, e.rev, e.content_hash ?? null, e.size, e.server_modified, e.client_modified ?? null,
@@ -639,7 +674,7 @@ export class Library extends DurableObject<Env> {
     // one file Dropbox always chokes on cannot hold up the rest; the others carry on.
     if (stage === "sync") {
       this.setState("want_sync", null);
-    } else if (stage === "trash") {
+    } else if (stage === "trash" || stage === "delete") {
       // The rows stay queued; indexing goes on and the clean-up is retried after the back-off.
       this.setState("work_failures", null);
       return { ms: backoff, stop: true };
@@ -929,6 +964,177 @@ export class Library extends DurableObject<Env> {
     return n;
   }
 
+  // ---- the Dropbox delete ----
+  // The photos a user deleted are deleted from Dropbox TRASH_GRACE after, one at a time. Until the call is sent a
+  // restore wins; the row is read again after every wait for Dropbox, and once more, with nothing between it and the
+  // request, by the client (see Dropbox.deleteFile).
+  private async deleteStep(dropbox: Dropbox): Promise<void> {
+    const deadline = Date.now() + this.workBudgetMs;
+    for (let n = 0; n < DELETE_UNIT && Date.now() < deadline; n++) if (!(await this.deleteOne(dropbox))) return;
+  }
+
+  // The row as it must still be to be deleted: in the bin since `trashedAt`, past the grace, not gone from Dropbox.
+  private deletable(id: number, trashedAt: string): Row | undefined {
+    return this.rows(
+      "SELECT id, dropbox_id, path_lower, rev, trashed_at, trash_tries FROM photos WHERE id = ? AND trashed_at = ? AND trashed_at <= ? AND deleted_at IS NULL",
+      id, trashedAt, new Date(Date.now() - TRASH_GRACE).toISOString(),
+    )[0];
+  }
+
+  // Back in the index, with the reason noted on the row.
+  private untrash(id: number, why: string): void {
+    this.sql.exec(
+      "UPDATE photos SET trashed_at = NULL, trashed_by = NULL, trash_tries = 0, trash_after = 0, trash_error = ? WHERE id = ? AND trashed_at IS NOT NULL",
+      why.slice(0, 300), id,
+    );
+  }
+
+  // Deletes the next due photo from Dropbox. False when there is nothing more to do now (none due, or a failure
+  // that waits for later).
+  private async deleteOne(dropbox: Dropbox): Promise<boolean> {
+    const now = Date.now();
+    const next = this.rows(
+      "SELECT id, trashed_at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL AND trashed_at <= ? AND trash_after <= ? ORDER BY trashed_at, id LIMIT 1",
+      new Date(now - TRASH_GRACE).toISOString(), now,
+    )[0];
+    if (!next) return false;
+    const id = next.id as number;
+    const trashedAt = next.trashed_at as string;
+    const r = this.deletable(id, trashedAt);
+    if (!r) return true;
+    const path = r.path_lower as string;
+    try {
+      let md: FileMetadata | null = null;
+      try {
+        md = await dropbox.metadata(path);
+      } catch (e) {
+        if (!(e instanceof ApiFailure && e.status === 409 && e.message.includes("not_found"))) throw e;
+      }
+      const cur = this.deletable(id, trashedAt); // a restore, or the sync, may have come while Dropbox answered
+      if (!cur) return true;
+      if (md === null) {
+        this.sql.exec("UPDATE photos SET deleted_at = ?, trash_error = NULL WHERE id = ? AND deleted_at IS NULL", new Date().toISOString(), id);
+        this.setState("trash_error", null);
+        return true;
+      }
+      if (md[".tag"] !== "file" || md.id !== cur.dropbox_id || md.rev !== cur.rev) {
+        this.untrash(id, "the file changed in Dropbox, so it was kept");
+        return true;
+      }
+      const rev = cur.rev as string;
+      const outcome = await dropbox.deleteFile(path, rev, () => this.deletable(id, trashedAt)?.rev === rev);
+      if (outcome === "deleted" || outcome === "not_found") {
+        this.sql.exec("UPDATE photos SET deleted_at = ?, trash_error = NULL WHERE id = ? AND deleted_at IS NULL", new Date().toISOString(), id);
+        this.setState("trash_error", null);
+      }
+      return true;
+    } catch (e) {
+      if (e instanceof DeleteRefused) {
+        this.untrash(id, e.message);
+        return true;
+      }
+      const message = e instanceof Error ? e.message : String(e);
+      if (e instanceof LinkRevoked) throw e;
+      this.setState("trash_error", e instanceof RateLimited ? null : message.slice(0, 300));
+      // Nothing of this is about the one file: every waiting delete waits, and the stage ends for now.
+      const tries = (r.trash_tries as number) + 1;
+      const wait = e instanceof RateLimited ? e.seconds * 1000 : Math.min(DELETE_BACKOFF * 2 ** (tries - 1), DELETE_BACKOFF_MAX);
+      this.sql.exec("UPDATE photos SET trash_after = MAX(trash_after, ?) WHERE trashed_at IS NOT NULL AND deleted_at IS NULL", Date.now() + wait);
+      this.sql.exec("UPDATE photos SET trash_tries = ?, trash_error = ? WHERE id = ?", tries, message.slice(0, 300), id);
+      if (e instanceof RateLimited) throw e;
+      if (!(e instanceof WriteScopeMissing)) console.error(e);
+      return false;
+    }
+  }
+
+  // When the next delete is due: the earliest photo past its grace and not waiting, else the end of the earliest wait.
+  private deleteAt(): number | null {
+    if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
+    const now = Date.now();
+    const ready = this.rows("SELECT trashed_at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL AND trash_after <= ? ORDER BY trashed_at LIMIT 1", now)[0];
+    const waiting = this.rows("SELECT MIN(trash_after) AS at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL AND trash_after > ?", now)[0].at as number | null;
+    const times = [...(ready ? [Date.parse(ready.trashed_at as string) + TRASH_GRACE] : []), ...(waiting === null ? [] : [waiting])];
+    return times.length ? Math.max(now, Math.min(...times)) : null;
+  }
+
+  // ---- the bin: what users deleted and can still bring back ----
+  private photoIds(value: unknown): string {
+    if (!Array.isArray(value) || !value.length || value.length > TRASH_IDS_MAX || value.some((i) => !Number.isInteger(i) || i < 1)) {
+      throw new Error(`invalid ids: 1 to ${TRASH_IDS_MAX} photo ids`);
+    }
+    return JSON.stringify([...new Set(value as number[])]);
+  }
+
+  // Hides photos from every list until the grace is over, then the alarm deletes them from Dropbox. Returns the ids
+  // that were put in the bin (a photo already there, or gone from Dropbox, is left alone), which is what Undo restores.
+  async trash(ids: unknown, userId: string): Promise<{ ids: number[] }> {
+    const list = this.photoIds(ids);
+    const done = this.rows(
+      `UPDATE photos SET trashed_at = ?, trashed_by = ?, trash_tries = 0, trash_after = 0, trash_error = NULL
+       WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL AND trashed_at IS NULL RETURNING id`,
+      new Date().toISOString(), userId, list,
+    ).map((r) => r.id as number);
+    if (done.length) await this.arm(0);
+    return { ids: done.sort((a, b) => a - b) };
+  }
+
+  // Brings photos back from the bin, with everything derived from them as it was. Returns the ids that came back.
+  async restore(ids: unknown): Promise<{ ids: number[] }> {
+    const list = this.photoIds(ids);
+    const done = this.rows(
+      `UPDATE photos SET trashed_at = NULL, trashed_by = NULL, trash_tries = 0, trash_after = 0, trash_error = NULL
+       WHERE id IN (SELECT value FROM json_each(?)) AND trashed_at IS NOT NULL AND deleted_at IS NULL RETURNING id`,
+      list,
+    ).map((r) => r.id as number);
+    if (done.length) {
+      this.nudgeRunner(); // what the runner skipped while they were in the bin is claimable again
+      await this.arm(0);
+    }
+    return { ids: done.sort((a, b) => a - b) };
+  }
+
+  // The photos waiting in the bin, newest first, in keyset pages (cursor "<trashed_at>~<id>").
+  trashList(cursor: string | null, limit: number): TrashListResponse {
+    if (!Number.isInteger(limit) || limit < 1 || limit > TRASH_LIST_MAX) throw new Error(`invalid limit: 1 to ${TRASH_LIST_MAX}`);
+    const args: SqlStorageValue[] = [];
+    let after = "";
+    if (cursor) {
+      const m = /^(.+)~(\d+)$/.exec(cursor);
+      if (!m) throw new Error("invalid cursor");
+      after = " AND (trashed_at < ? OR (trashed_at = ? AND id < ?))";
+      args.push(m[1], m[1], Number(m[2]));
+    }
+    const rows = this.rows(
+      `SELECT *, ${SORT_AT} AS sort_at FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL${after} ORDER BY trashed_at DESC, id DESC LIMIT ?`,
+      ...args, limit + 1,
+    );
+    const photos = rows.slice(0, limit).map((r): TrashedPhoto => ({
+      ...toPhoto(r), trashedAt: r.trashed_at as string, trashedBy: (r.trashed_by as string | null) ?? null, trashedByName: null,
+      deleteAt: Date.parse(r.trashed_at as string) + TRASH_GRACE, error: (r.trash_error as string | null) ?? null,
+    }));
+    const last = photos[photos.length - 1];
+    return {
+      photos, nextCursor: rows.length > limit && last ? `${last.trashedAt}~${last.id}` : null,
+      total: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError(),
+    };
+  }
+
+  private pendingTrash(): number {
+    return this.rows("SELECT COUNT(*) AS n FROM photos WHERE trashed_at IS NOT NULL AND deleted_at IS NULL")[0].n as number;
+  }
+
+  // Whether the link may delete, from the permissions Dropbox reported when it was made; null when it did not say.
+  private canDelete(): boolean | null {
+    const scopes = this.getState("scopes");
+    return scopes === null ? null : (JSON.parse(scopes) as string[]).includes("files.content.write");
+  }
+
+  // Why the last delete failed, while any photo is still waiting.
+  private trashError(): string | null {
+    const error = this.getState("trash_error");
+    return error && this.pendingTrash() > 0 ? error : null;
+  }
+
   // ---- R2 clean-up ----
   private async trashStep(): Promise<void> {
     const crops = this.rows("SELECT face_id FROM face_trash LIMIT ?", TRASH_UNIT).map((r) => r.face_id as number);
@@ -976,7 +1182,7 @@ export class Library extends DurableObject<Env> {
   searchExcludes(): SearchExcludesResponse {
     const prefixes = this.searchExcludePrefixes();
     const count = (where: string, args: SqlStorageValue[]) =>
-      this.rows(`SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND (${where})`, ...args)[0].n as number;
+      this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND (${where})`, ...args)[0].n as number;
     const range = `path_lower = ? OR (${FOLDER_RANGE})`;
     const args = (p: string): SqlStorageValue[] => [p, ...folderRange(p)];
     return {
@@ -1426,7 +1632,7 @@ export class Library extends DurableObject<Env> {
     let photos = 0;
     let renderFailed = 0;
     for (const r of this.rows(
-      "SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1, 2, 3, 4, 5",
+      `SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE ${SHOWN} GROUP BY 1, 2, 3, 4, 5`,
     )) {
       const n = r.n as number;
       photos += n;
@@ -1438,7 +1644,7 @@ export class Library extends DurableObject<Env> {
       }
     }
     const dates: Record<string, number> = {};
-    for (const r of this.rows("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL GROUP BY 1")) dates[(r.taken_source as string | null) ?? "unknown"] = r.n as number;
+    for (const r of this.rows(`SELECT taken_source, COUNT(*) AS n FROM photos WHERE ${SHOWN} GROUP BY 1`)) dates[(r.taken_source as string | null) ?? "unknown"] = r.n as number;
     const last = this.getState("last_sync_at");
     return {
       build: BUILD_ID,
@@ -1446,6 +1652,7 @@ export class Library extends DurableObject<Env> {
       crawling: this.getState("listing_gen") !== null,
       photos,
       deleted: this.rows("SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NOT NULL")[0].n as number,
+      trash: { pending: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError() },
       thumbs: counts.thumbs,
       meta: counts.meta,
       dates,
@@ -1461,7 +1668,7 @@ export class Library extends DurableObject<Env> {
       rates: { thumbs: this.rate("thumb"), meta: this.rate("meta") },
       failed: this.rows(
         `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, caption_state, error, meta_error, render_error, face_error, caption_error FROM photos
-         WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
+         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
          ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
@@ -1522,7 +1729,7 @@ export class Library extends DurableObject<Env> {
     const source = sort !== "modified" && Object.hasOwn(DATE_COLUMN, sort) ? DATE_COLUMN[sort] : null;
     if (sort !== "taken" && sort !== "added" && !source) throw new Error("invalid sort");
     const key = sort === "taken" ? SORT_AT : (source ?? "server_modified");
-    const where = ["photos.deleted_at IS NULL"];
+    const where = ["photos.deleted_at IS NULL", "photos.trashed_at IS NULL"];
     if (source) where.push(`${source} IS NOT NULL`);
     const args: SqlStorageValue[] = [];
     if (opts.in && !(TEXT_COLUMNS as readonly string[]).includes(opts.in)) throw new Error("invalid in");
@@ -1630,7 +1837,7 @@ export class Library extends DurableObject<Env> {
 
   // One photo with everything known about it.
   photo(id: number): PhotoDetail | null {
-    const r = this.rows(`SELECT *, ${SORT_AT} AS sort_at FROM photos WHERE id = ? AND deleted_at IS NULL`, id)[0];
+    const r = this.rows(`SELECT *, ${SORT_AT} AS sort_at FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
     if (!r) return null;
     return {
       ...toPhoto(r),
@@ -1649,7 +1856,7 @@ export class Library extends DurableObject<Env> {
 
   // A fresh Dropbox link for the original, for the worker to redirect to.
   async originalLink(id: number): Promise<{ link: string } | { status: 404 | 503; error: string }> {
-    const r = this.rows("SELECT dropbox_id FROM photos WHERE id = ? AND deleted_at IS NULL", id)[0];
+    const r = this.rows(`SELECT dropbox_id FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
     const dropbox = r ? await this.dropbox() : null;
     if (!r || !dropbox) return { status: 404, error: "photo not found" };
     try {
@@ -1676,7 +1883,7 @@ export class Library extends DurableObject<Env> {
     const out = outside(prefixes);
     const count = (lo: string, hi: string) =>
       this.rows(
-        ["SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND path_lower >= ? AND path_lower < ?", ...out.where].join(" AND "),
+        [`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND path_lower >= ? AND path_lower < ?`, ...out.where].join(" AND "),
         lo, hi, ...out.args,
       )[0].n as number;
     const folders: FolderEntry[] = [];

@@ -2,6 +2,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { trashPhotos } from "./trash";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople } from "./people";
@@ -169,6 +170,8 @@ export function Lightbox(props: {
   loadMore: () => void;
   // Told after a face correction, so that the grid behind can show who the faces are now.
   onChanged?: () => void;
+  // Told when photos were put in the bin from here, so that the grid behind leaves them out.
+  onRemoved?: (ids: number[]) => void;
   onMove: (id: number) => void;
   onSearch: (q: string) => void;
   // Where the grid tile of the photo that was tapped is, for the picture to grow out of.
@@ -177,7 +180,8 @@ export function Lightbox(props: {
   face?: number;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onChanged, onMove, onSearch, from, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onChanged, onRemoved, onMove, onSearch, from, onClose } = props;
+  const edit = user.role !== "viewer";
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
   const next = at >= 0 && at < photos.length - 1 ? photos[at + 1] : null;
@@ -212,15 +216,38 @@ export function Lightbox(props: {
     for (const p of [prev, next]) if (p && p.kind === "photo" && p.thumbState === "done") new Image().src = thumbUrl(p, "lg");
   }, [prev?.id, next?.id]);
 
+  // Puts this photo in the bin (the notice with Undo is the bin's), then shows the next one, else the previous one, else
+  // closes. The grid is told, not loaded again. One delete at a time.
+  const deleting = useRef(false);
+  const remove = async () => {
+    if (!edit || deleting.current) return;
+    deleting.current = true;
+    setError("");
+    const to = next ?? prev;
+    const { done, error: failed } = await trashPhotos([id]);
+    deleting.current = false;
+    if (failed) return setError(failed);
+    onRemoved?.(done);
+    if (to) onMove(to.id);
+    else onClose();
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "ArrowLeft" && prev) onMove(prev.id);
       else if (e.key === "ArrowRight" && next) onMove(next.id);
       else if (e.key === "Escape") onClose();
+      else if (edit && ["d", "Delete", "Backspace"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat) {
+        // Not while typing, or on a control that the key means something to.
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        if (target?.closest("input, textarea, select, [contenteditable]")) return;
+        e.preventDefault();
+        void remove();
+      }
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [prev?.id, next?.id, onMove, onClose]);
+  }, [prev?.id, next?.id, onMove, onClose, id, edit, onRemoved]);
 
   const row = at >= 0 ? photos[at] : detail;
   const showsImage = row && row.kind === "photo" && row.thumbState === "done";
@@ -278,6 +305,11 @@ export function Lightbox(props: {
         <button class="close" aria-label="Close" onClick={onClose}>
           &times;
         </button>
+        {edit && (
+          <button class="trash" aria-label="Delete photo" onClick={() => void remove()}>
+            Delete
+          </button>
+        )}
       </div>
       <div class={`info${pickedFace !== null ? " picking" : ""}`}>
         {error && <p class="error">{error}</p>}

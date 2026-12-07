@@ -50,8 +50,11 @@ previous deploy's (`date -r $((build/1000))` to read it). It usually switches wi
 Create an app at https://www.dropbox.com/developers/apps:
 
 1. Scoped access, **Full Dropbox** (not App folder), so the whole account is listed.
-2. Permissions tab: tick `files.metadata.read` and `files.content.read`, then Submit. (The authorize request names
-   no scopes, so Dropbox grants whatever is ticked here; do this before linking.)
+2. Permissions tab: tick `files.metadata.read`, `files.content.read` and `files.content.write`, then Submit. (The
+   authorize request names no scopes, so Dropbox grants whatever is ticked here; do this before linking.) The write
+   permission is for one thing only: deleting a photo a user deleted here, an hour after they did (the deleted file
+   stays in Dropbox's own deleted files). **An install linked before this must press Link Dropbox again** after
+   ticking it; until then deletes wait in Recently deleted and the status screen says Dropbox needs write permission.
 3. Settings tab, OAuth 2 redirect URIs: `https://photos.frew.co/api/dropbox/callback`, and for local dev
    `http://localhost:5173/api/dropbox/callback`.
 4. Settings tab, Webhooks, webhook URI: `https://photos.frew.co/webhook/dropbox`. Dropbox verifies it with a GET

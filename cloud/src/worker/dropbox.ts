@@ -7,6 +7,7 @@ const AUTHORIZE_URL = "https://www.dropbox.com/oauth2/authorize";
 const DEADLINE_MS = 20_000;
 const MAX_RESPONSE = 8 * 1024 * 1024;
 const PAGE_SIZE = 1000;
+const DELETE_MAX_RESPONSE = 256 * 1024;
 
 // The one seam for tests: they replace `fetch` to replay Dropbox's responses.
 export const http = { fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init) };
@@ -76,6 +77,17 @@ export class ApiFailure extends Error {
 export class ResponseTooLarge extends Error {
   constructor() {
     super("Dropbox response too large");
+  }
+}
+
+// Dropbox refused to delete this one file (changed since, no write permission on it, a name it will not touch): trying
+// again will not help.
+export class DeleteRefused extends Error {}
+
+// The app lacks the files.content.write permission (the owner linked Dropbox before it was asked for).
+export class WriteScopeMissing extends Error {
+  constructor() {
+    super("Dropbox needs write permission to delete: reconnect Dropbox from the Account page");
   }
 }
 
@@ -177,10 +189,15 @@ export async function exchangeCode(
   code: string,
   verifier: string,
   redirectUri: string,
-): Promise<{ refreshToken: string; accountId: string | null }> {
+): Promise<{ refreshToken: string; accountId: string | null; scopes: string[] | null }> {
   const t = await tokenRequest(app, { grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirectUri });
   if (typeof t.refresh_token !== "string") throw new Error("Dropbox returned no refresh token");
-  return { refreshToken: t.refresh_token, accountId: typeof t.account_id === "string" ? t.account_id : null };
+  return {
+    refreshToken: t.refresh_token,
+    accountId: typeof t.account_id === "string" ? t.account_id : null,
+    // The permissions the user granted (a space-separated list), when Dropbox says.
+    scopes: typeof t.scope === "string" ? t.scope.split(" ").filter(Boolean) : null,
+  };
 }
 
 // A thin client for the two listing calls. It refreshes its short-lived access token as needed.
@@ -284,6 +301,42 @@ export class Dropbox {
         continue;
       }
       throw new ApiFailure(res.status, `Dropbox files/download failed (${res.status}): ${text.slice(0, 300)}`);
+    }
+  }
+
+  // files/delete_v2: the ONLY call that changes anything in Dropbox. It deletes the file at `path` only while its
+  // latest rev is `parentRev`. `wanted` is asked once the access token is in hand, and the request is sent in the
+  // same tick: false means the caller no longer wants the delete (nothing is sent, "cancelled"). "not_found" says
+  // the file is already gone. Refusals about this file throw DeleteRefused; a missing permission WriteScopeMissing;
+  // anything else (401, 429, 5xx, network) is thrown as it is, for the caller to retry later.
+  async deleteFile(path: string, parentRev: string, wanted: () => boolean): Promise<"deleted" | "not_found" | "cancelled"> {
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.accessToken();
+      if (!wanted()) return "cancelled";
+      const { status, text } = await send(`${API}/2/files/delete_v2`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path, parent_rev: parentRev }),
+      }, DELETE_MAX_RESPONSE);
+      if (status === 200) return "deleted";
+      if (status === 401 && /missing_scope/.test(text)) throw new WriteScopeMissing();
+      if (status === 401 && attempt === 0) {
+        this.access = null; // expired early: refresh and try once more
+        continue;
+      }
+      if (status === 409) {
+        let error: { ".tag"?: string; path_lookup?: { ".tag"?: string }; path_write?: { ".tag"?: string } } = {};
+        try {
+          error = (JSON.parse(text) as { error?: typeof error }).error ?? {};
+        } catch {
+          // an answer that is not JSON is read as a refusal below
+        }
+        if (error[".tag"] === "path_lookup" && error.path_lookup?.[".tag"] === "not_found") return "not_found";
+        if (error[".tag"] === "too_many_write_operations") throw new RateLimited(60);
+        throw new DeleteRefused(`Dropbox refused to delete: ${text.slice(0, 200)}`);
+      }
+      if (status === 403 && /missing_scope|scope/.test(text)) throw new WriteScopeMissing();
+      throw new ApiFailure(status, `Dropbox files/delete_v2 failed (${status}): ${text.slice(0, 300)}`);
     }
   }
 

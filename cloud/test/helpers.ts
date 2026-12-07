@@ -112,6 +112,17 @@ export const fileInfo = (info?: unknown): Response => new Response(JSON.stringif
 export const pendingInfo = () => fileInfo({ ".tag": "pending" });
 export const notFound = (): Response => new Response(JSON.stringify({ error_summary: "path/not_found/", error: { ".tag": "path", path: { ".tag": "not_found" } } }), { status: 409 });
 
+// files/delete_v2 answers.
+export const deleteOk = (): Response => new Response(JSON.stringify({ metadata: { ".tag": "file" } }));
+export const missingScope = (): Response =>
+  new Response(JSON.stringify({ error_summary: "missing_scope/", error: { ".tag": "missing_scope", required_scope: "files.content.write" } }), { status: 401 });
+export const pathWrite = (tag: string): Response =>
+  new Response(JSON.stringify({ error_summary: `path_write/${tag}/..`, error: { ".tag": "path_write", path_write: { ".tag": tag } } }), { status: 409 });
+export const pathLookup = (tag: string): Response =>
+  new Response(JSON.stringify({ error_summary: `path_lookup/${tag}/..`, error: { ".tag": "path_lookup", path_lookup: { ".tag": tag } } }), { status: 409 });
+// What get_metadata says of a file that is as the index has it (see `seed` in runner-helpers).
+export const fileAs = (id: string, rev = "r"): Response => new Response(JSON.stringify({ ".tag": "file", id: `id:${id}`, rev }));
+
 let fetches = 0;
 
 // Replays scripted answers to the list calls, in order, and records them. Token requests are answered.
@@ -124,6 +135,8 @@ interface Handlers {
   link?: (id: string) => Response | Promise<Response>;
   // files/download, given the file id and the Range header: by default the file has no bytes (so no EXIF).
   download?: (id: string, range: string | null) => Response | Promise<Response>;
+  // files/delete_v2, given the arguments sent ({ path, parent_rev }).
+  delete?: (sent: { path: string; parent_rev?: string }) => Response | Promise<Response>;
 }
 
 export function fakeDropbox(...script: Reply[]) {
@@ -150,7 +163,7 @@ export function fakeDropbox(...script: Reply[]) {
     const call = { route, cursor: sent.cursor, ...(ids ? { ids } : {}) };
     all.push(call);
     if (route.startsWith("list_folder")) calls.push(call);
-    const handler = { get_thumbnail_batch: on.thumbs && (() => on.thumbs!(sent.entries)), get_metadata: on.metadata && (() => on.metadata!(sent.path)), get_temporary_link: on.link && (() => on.link!(sent.path)), download: on.download && (() => on.download!(sent.path, headers.get("Range"))) }[route];
+    const handler = { get_thumbnail_batch: on.thumbs && (() => on.thumbs!(sent.entries)), get_metadata: on.metadata && (() => on.metadata!(sent.path)), get_temporary_link: on.link && (() => on.link!(sent.path)), download: on.download && (() => on.download!(sent.path, headers.get("Range"))), delete_v2: on.delete && (() => on.delete!(sent)) }[route];
     if (handler) return handler();
     const next = script.shift();
     if (!next) throw new Error(`unexpected Dropbox call ${u.pathname}`);

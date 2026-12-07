@@ -1,5 +1,5 @@
 import type { Change, FaceRef, MergeSuggestion, PersonSummary, SimilarPerson } from "../shared/types";
-import type { FaceStore, Db } from "./faces";
+import { LIVE_PHOTO, type FaceStore, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, type Args } from "./rpc";
 
 type Row = Record<string, SqlStorageValue>;
@@ -127,8 +127,8 @@ export class Merging {
 
   // The best `limit` of the faces `ids` that are in the person now; without any, the person's cover.
   private shown(ids: string, person: PersonSummary, limit = SHOWN_FACES, cover = true): FaceRef[] {
-    let rows = this.db.rows(`SELECT id, photo_id FROM faces WHERE gone = 0 AND person_id = ? AND id ${IN_LIST} ORDER BY det_score DESC LIMIT ?`, person.id, ids, limit);
-    if (!rows.length && cover && person.coverFaceId !== null) rows = this.db.rows("SELECT id, photo_id FROM faces WHERE id = ?", person.coverFaceId);
+    let rows = this.db.rows(`SELECT f.id, f.photo_id FROM faces f WHERE f.gone = 0 AND f.person_id = ? AND f.id ${IN_LIST} AND ${LIVE_PHOTO} ORDER BY f.det_score DESC LIMIT ?`, person.id, ids, limit);
+    if (!rows.length && cover && person.coverFaceId !== null) rows = this.db.rows(`SELECT f.id, f.photo_id FROM faces f WHERE f.id = ? AND ${LIVE_PHOTO}`, person.coverFaceId);
     return rows.map((r) => ({ id: r.id as number, photoId: r.photo_id as number }));
   }
 
@@ -137,7 +137,7 @@ export class Merging {
   // person with fewer faces, by the faces_person index.
   private togetherCheck(): (a: number, b: number) => boolean {
     const photos = new Map<number, number>();
-    const live = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = x.photo_id AND ph.deleted_at IS NULL)";
+    const live = "EXISTS (SELECT 1 FROM photos ph WHERE ph.id = x.photo_id AND ph.deleted_at IS NULL AND ph.trashed_at IS NULL)";
     const count = (id: number) => {
       let n = photos.get(id);
       if (n === undefined) {
@@ -274,7 +274,7 @@ export class Merging {
         if (!person && !rebuild) return [];
         const moved = rebuild
           ? this.db
-              .rows(`SELECT id, photo_id FROM faces WHERE gone = 0 AND id ${IN_LIST} ORDER BY det_score DESC LIMIT ?`, r.face_ids as string, MOVED_SHOWN)
+              .rows(`SELECT f.id, f.photo_id FROM faces f WHERE f.gone = 0 AND f.id ${IN_LIST} AND ${LIVE_PHOTO} ORDER BY f.det_score DESC LIMIT ?`, r.face_ids as string, MOVED_SHOWN)
               .map((f) => ({ id: f.id as number, photoId: f.photo_id as number }))
           : this.shown(r.face_ids as string, person!, MOVED_SHOWN, false);
         return [{

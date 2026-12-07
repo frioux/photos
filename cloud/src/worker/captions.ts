@@ -93,7 +93,7 @@ const OUTPUT_SCHEMA = {
   additionalProperties: false,
 };
 
-const ELIGIBLE = "caption_state = 'pending' AND thumb_state = 'done' AND kind = 'photo' AND deleted_at IS NULL";
+const ELIGIBLE = "caption_state = 'pending' AND thumb_state = 'done' AND kind = 'photo' AND deleted_at IS NULL AND trashed_at IS NULL";
 const NOT_SENT = "id NOT IN (SELECT photo_id FROM caption_batch_photos)";
 
 type Row = Record<string, SqlStorageValue>;
@@ -464,7 +464,7 @@ export class Captions {
   status(): CaptionStatus {
     const t = this.now();
     const counts: Partial<Record<WorkState, number>> = {};
-    for (const r of this.db.rows("SELECT caption_state, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND kind = 'photo' GROUP BY 1")) counts[r.caption_state as WorkState] = r.n as number;
+    for (const r of this.db.rows("SELECT caption_state, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL AND kind = 'photo' GROUP BY 1")) counts[r.caption_state as WorkState] = r.n as number;
     const u = this.db.rows("SELECT COALESCE(SUM(messages), 0) AS m, COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o FROM caption_usage")[0];
     const [messages, input, output] = [u.m as number, u.i as number, u.o as number];
     const perDay = this.perDay();

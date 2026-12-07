@@ -21,7 +21,7 @@ In scope:
 
 Out of scope for v1:
 
-- Writing anything to Dropbox (the app requests read-only scopes).
+- Writing anything to Dropbox, except one deferred call: deleting a photo a user deleted here, an hour later (`files/delete_v2`, scope `files.content.write`).
 - Uploading, editing, albums, sharing outside the household, per-user libraries.
 - Video face detection (videos are indexed by date and path only).
 - Mobile app; the web UI should be usable in a phone browser.
@@ -63,11 +63,11 @@ Cloudflare is the primary deployment: one TypeScript Worker, D1, R2, Vectorize, 
 
 ## Dropbox integration
 
-The service uses five endpoints and never writes. Items marked "verify" are from memory or from secondary sources and should be checked against the current HTTP reference before coding.
+The service uses five endpoints and writes nothing except one deferred `files/delete_v2` (a photo a user deleted here, an hour later). Items marked "verify" are from memory or from secondary sources and should be checked against the current HTTP reference before coding.
 
 | Need | Endpoint | Notes |
 | --- | --- | --- |
-| Auth | OAuth 2 code flow with PKCE, offline access | A one-time owner-only setup route runs the flow and stores the refresh token in D1, encrypted with a key held as a Worker secret. Create the Dropbox app with Full Dropbox access, not App folder. Scopes: `files.metadata.read`, `files.content.read`. |
+| Auth | OAuth 2 code flow with PKCE, offline access | A one-time owner-only setup route runs the flow and stores the refresh token in D1, encrypted with a key held as a Worker secret. Create the Dropbox app with Full Dropbox access, not App folder. Scopes: `files.metadata.read`, `files.content.read`, and `files.content.write` for the deferred delete. |
 | Initial crawl | `files/list_folder` with `recursive: true`, then `list_folder/continue` | List from the account root (empty path), so every folder is covered. Persist the cursor after every page so a crash resumes mid-crawl. |
 | Change detection | Dropbox webhook, then `list_folder/continue` on the saved cursor | The webhook only says the account changed; the cursor call returns what changed. `files/list_folder/longpoll` replaces the webhook in the local fallback. |
 | Pixels | `files/get_thumbnail_batch` | Up to 25 per call; supports jpg, jpeg, png, tiff, tif, gif, webp, ppm, bmp; files over 20 MB are not converted ([SDK docs](https://docs.rs/dropbox-sdk/latest/dropbox_sdk/async_routes/files/fn.get_thumbnail_batch.html)). Request `w2048h1536` JPEG. |
@@ -390,7 +390,7 @@ Decisions for the owner:
 - [ ] Which paths, if any, to exclude from the account-wide index (screenshots, scans, app folders).
 - [ ] Monthly cost ceiling for Cloudflare hosting, above which the local fallback is preferred.
 - [ ] Which hostname the Worker is served on. Passkeys are bound to it, so changing it later means everyone registers again.
-- [ ] Whether face names should eventually be written back to the files as XMP. v1 is read-only, which keeps the Dropbox scopes minimal.
+- [ ] Whether face names should eventually be written back to the files as XMP. Apart from the deferred delete, v1 is read-only, which keeps the Dropbox scopes minimal.
 
 To verify against the Dropbox HTTP reference before coding:
 

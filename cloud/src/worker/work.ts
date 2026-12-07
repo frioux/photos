@@ -33,7 +33,10 @@ export const KINDS: Record<"render" | "faces", Kind> = {
   faces: { state: "face_state", tries: "face_tries", after: "face_after", error: "face_error", where: "thumb_state = 'done' AND kind = 'photo'" },
 };
 
-const queued = (k: Kind) => `${k.state} = 'pending' AND ${k.where} AND deleted_at IS NULL`;
+// What waits for the runner: the photos a user has put in the bin are not handed out. A result for one that was claimed
+// before it went there is still taken (see `wanted`), so the work is not lost.
+const wanted = (k: Kind) => `${k.state} = 'pending' AND ${k.where} AND deleted_at IS NULL`;
+const queued = (k: Kind) => `${wanted(k)} AND trashed_at IS NULL`;
 
 // What each queue scan reads, built from the same text as the queries so SQLite can use it.
 export const WORK_INDEXES = Object.entries(KINDS)
@@ -243,7 +246,7 @@ export class Work {
     const attempt = int(a.attempt, "attempt");
     const version = str(a.version, "version", 64);
     const r = this.db.rows(
-      `SELECT id, dropbox_id, content_hash, rev, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${queued(k)}`, id,
+      `SELECT id, dropbox_id, content_hash, rev, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${wanted(k)}`, id,
     )[0];
     if (!r) throw new RpcError("conflict", `photo ${id} is not waiting for ${kind} any more`);
     if (thumbVersion(r.content_hash, r.rev) !== version) throw new RpcError("conflict", `photo ${id} has new content since it was claimed`);
@@ -393,7 +396,7 @@ export class Work {
 
   // The version a render upload must carry, for a photo whose thumbnails the runner is making; null if none is wanted.
   renderTarget(dropboxId: string): string | null {
-    const r = this.db.rows(`SELECT content_hash, rev FROM photos WHERE dropbox_id = ? AND ${queued(KINDS.render)}`, dropboxId)[0];
+    const r = this.db.rows(`SELECT content_hash, rev FROM photos WHERE dropbox_id = ? AND ${wanted(KINDS.render)}`, dropboxId)[0];
     return r ? thumbVersion(r.content_hash, r.rev) : null;
   }
 

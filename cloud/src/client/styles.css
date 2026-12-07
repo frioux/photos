@@ -130,6 +130,11 @@ select.input { appearance: auto; }
 .lightbox .nav.left { left: calc(8px + var(--sal)); }
 .lightbox .nav.right { right: calc(8px + var(--sar)); }
 .lightbox .close { top: calc(8px + var(--sat)); right: calc(8px + var(--sar)); }
+/* Bottom corner of the picture, where a thumb rests, clear of the notice below it. */
+.lightbox .trash {
+  position: absolute; bottom: 8px; right: calc(8px + var(--sar)); min-height: 44px; padding: 0 16px; border: 0; border-radius: 22px;
+  background: rgba(0, 0, 0, 0.55); color: #ff8a80; font: inherit; font-weight: 600; cursor: pointer;
+}
 .lightbox .info {
   flex: none; display: flex; flex-direction: column; gap: 4px; padding: 10px calc(16px + var(--sar)) calc(10px + var(--sab)) calc(16px + var(--sal));
   background: #111; font-size: 14px; height: 30vh; overflow-y: auto;
@@ -220,6 +225,10 @@ select.input { appearance: auto; }
 .notice .grow { min-width: 0; overflow-wrap: anywhere; }
 .notice .btn { flex: none; }
 .rebuild { flex-basis: 100%; }
+.bin { gap: 12px; }
+.bin .binthumb { flex: none; width: 72px; height: 72px; border-radius: 8px; object-fit: cover; background: var(--card); display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; }
+.bin .grow { min-width: 0; }
+.bin .binpath { overflow-wrap: anywhere; font-size: 14px; }
 .picture .current { width: 96px; height: 96px; flex: none; border-radius: 12px; object-fit: cover; background: var(--card); }
 .picture .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 8px; max-width: 100%; }
 .picture .picks .facebtn:disabled { opacity: 0.5; }

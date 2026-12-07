@@ -241,6 +241,13 @@ export function StatusScreen({ user }: { user: User }) {
                 </p>
               </section>
             )}
+            {status.linked && (status.trash.canDelete === false || status.trash.error) && (
+              <section class="card">
+                <h2>Dropbox cannot delete</h2>
+                <p class="error">{status.trash.canDelete === false ? "Dropbox needs write permission; reconnect." : status.trash.error}</p>
+                <p class="muted">{user.role === "owner" ? "Link Dropbox again from the account screen." : "Ask the owner to link Dropbox again."}</p>
+              </section>
+            )}
             {status.crawling && (
               <section class="card">
                 <h2>Crawling Dropbox</h2>
@@ -257,6 +264,10 @@ export function StatusScreen({ user }: { user: User }) {
                 <li>
                   <span>Removed, awaiting purge</span>
                   <b>{count(status.deleted)}</b>
+                </li>
+                <li>
+                  <span>Deleted by users, waiting for Dropbox</span>
+                  <b>{count(status.trash.pending)}</b>
                 </li>
                 <li>
                   <span>Last sync</span>

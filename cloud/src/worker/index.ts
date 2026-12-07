@@ -143,6 +143,27 @@ route("PUT", "/api/captions/cap", async (request, env) => {
   return json({ perDay: await library(env).setCaptionCap(perDay) });
 });
 
+// The bin: editors and owners put photos in it (Dropbox deletes them an hour later), list it and bring them back.
+// Bodies: { ids: [photoIds] }, at most TRASH_IDS_MAX each; the answer says which ids changed.
+route("POST", "/api/photos/trash", async (request, env) => {
+  const user = await requireUser(request, env, "editor");
+  return json(await library(env).trash((await readJson(request)).ids, user.id));
+});
+
+route("POST", "/api/photos/restore", async (request, env) => {
+  await requireUser(request, env, "editor");
+  return json(await library(env).restore((await readJson(request)).ids));
+});
+
+route("GET", "/api/photos/trash", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const q = new URL(request.url).searchParams;
+  const { cursor, limit } = paging(q, 100);
+  const list = await library(env).trashList(cursor, limit);
+  const names = new Map((await directory(env).listUsers()).map((u) => [u.id, u.name]));
+  return json({ ...list, photos: list.photos.map((p) => ({ ...p, trashedByName: (p.trashedBy && names.get(p.trashedBy)) || null })) });
+});
+
 route("GET", "/api/photos/(\\d+)", async (request, env, [id]) => {
   await requireUser(request, env);
   const photo = await library(env).photo(Number(id));

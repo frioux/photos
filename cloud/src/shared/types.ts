@@ -129,9 +129,12 @@ export interface Status {
   linked: boolean;
   // A full listing of the account (first crawl, or a reset) is under way.
   crawling: boolean;
-  // Rows not marked deleted.
+  // Rows not marked deleted and not in the bin.
   photos: number;
   deleted: number;
+  // Photos a user deleted that are still to be deleted from Dropbox; whether the link has write permission (null:
+  // not known, the link is older than the record of it); and why the last delete failed, while any is waiting.
+  trash: { pending: number; canDelete: boolean | null; error: string | null };
   thumbs: Partial<Record<WorkState, number>>;
   meta: Partial<Record<WorkState, number>>;
   // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
@@ -181,6 +184,24 @@ export interface PhotoFace {
   personId: number | null;
   personName: string | null;
   assignedBy: "auto" | "user" | null;
+}
+
+// A photo in the bin: hidden from every list, restorable until `deleteAt` (ms since the epoch), when its file is deleted
+// from Dropbox. `trashedBy` is the user's id and `trashedByName` their name (null once the user is gone).
+export interface TrashedPhoto extends PhotoRow {
+  trashedAt: string;
+  trashedBy: string | null;
+  trashedByName: string | null;
+  deleteAt: number;
+  error: string | null;
+}
+
+export interface TrashListResponse {
+  photos: TrashedPhoto[];
+  nextCursor: string | null;
+  total: number;
+  canDelete: boolean | null;
+  error: string | null;
 }
 
 export interface PhotosResponse {

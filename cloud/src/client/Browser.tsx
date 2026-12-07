@@ -10,6 +10,7 @@ import { Lightbox } from "./Lightbox";
 import { choosePicture } from "./merge";
 import { faceUrl, forgetPeople, loadPeople } from "./people";
 import { PersonList, SelectedPeople } from "./PeoplePicker";
+import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { go, navigate, useLocation } from "./router";
 import { FIELDS, SearchBox } from "./SearchBox";
 
@@ -34,20 +35,28 @@ interface Loaded {
 // The pages and scroll offset of the last list shown, so People and back lands where you were. Dropped after
 // KEEP_MS (photos change under it) and when the screen, mode or filters differ.
 const KEEP_MS = 5 * 60_000;
-let kept: { key: string; data: Loaded; top: number; at: number } | null = null;
+// `bin` is the count of restores when it was kept: after a restore the photos it lacks are loaded again.
+let kept: { key: string; data: Loaded; top: number; at: number; bin: number } | null = null;
 
 const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
 
-function Tile({ photo, x, y, w, h, onOpen }: { photo: PhotoRow; x: number; y: number; w: number; h: number; onOpen: (from: DOMRect) => void }) {
+// While choosing photos a tap marks the tile instead of opening the photo.
+function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
+  photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; onOpen: (from: DOMRect) => void;
+}) {
   const pic = photo.kind === "photo" && photo.thumbState === "done";
   return (
-    <button class="tile" style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}>
+    <button
+      class={`tile${on ? " on" : ""}`} style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}
+      aria-pressed={choosing ? on : undefined}
+    >
       {pic ? (
         <img src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/sm`} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
       ) : (
         <span class="ph">{photo.kind === "video" ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
       )}
       {photo.kind === "video" && <span class="badge">&#9654; video</span>}
+      {on && <span class="badge tick">&#10003;</span>}
     </button>
   );
 }
@@ -89,7 +98,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
-  const back = kept && kept.key === key && Date.now() - kept.at < KEEP_MS ? kept : null;
+  const back = kept && kept.key === key && kept.bin === restoredCount() && Date.now() - kept.at < KEEP_MS ? kept : null;
   const [data, setData] = useState<Loaded>(
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
@@ -148,6 +157,18 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     box.current?.scrollTo(0, 0);
   }, [shownKey]);
 
+  // Photos were brought back from the bin: they belong in this list somewhere, so it is loaded again.
+  const restored = useRestored();
+  const seenRestored = useRef(restored);
+  useEffect(() => {
+    if (seenRestored.current === restored) return;
+    seenRestored.current = restored;
+    void fetchPage(null, true);
+  }, [restored]);
+
+  // Choosing is of faces or of photos, not both: switching what is listed ends it.
+  useEffect(() => setSelecting(false), [faces]);
+
   useEffect(() => {
     if (openId !== null || !corrected.current) return;
     corrected.current = false;
@@ -160,7 +181,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   useEffect(
     () => () => {
       const l = latest.current;
-      kept = l.data.photos.length ? { key: l.key, data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now() } : null;
+      kept = l.data.photos.length ? { key: l.key, data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() } : null;
     },
     [],
   );
@@ -214,7 +235,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     navigate(url(filters, photoId));
   };
   const setFilters = (f: Filters) => navigate(url(f), true);
-  const toggleFace = (id: number) =>
+  const toggle = (id: number) =>
     setSelected((s) => {
       const n = new Set(s);
       if (!n.delete(id)) n.add(id);
@@ -254,6 +275,19 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     onChanged?.();
     void fetchPage(null, true);
   };
+  // Photos put in the bin leave the list at once, without loading it again. The bin offers the one Undo.
+  const dropPhotos = (gone: number[]) => {
+    const out = new Set(gone);
+    setData((d) => ({ ...d, photos: d.photos.filter((p) => !out.has(p.id)), faces: d.faces.filter((f) => !out.has(f.photoId)) }));
+    setSelected((s) => new Set([...s].filter((i) => !out.has(i))));
+  };
+  const deleteSelected = async () => {
+    setActionError("");
+    const { done, error } = await trashPhotos([...selected]);
+    dropPhotos(done);
+    if (error) return setActionError(error);
+    setSelecting(false);
+  };
   const ids = [...selected];
   // Confirm the chosen faces for the pinned person; with none pinned, where they already are (a face nobody has is skipped).
   const confirm = () => {
@@ -284,14 +318,33 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
         <button class={`btn small${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
           Faces
         </button>
-        {faces && edit && !selecting && (
-          <button class="btn small" disabled={data.faces.length === 0} onClick={() => setSelecting(true)}>
+        {edit && !selecting && (
+          <button class="btn small" disabled={(faces ? data.faces : data.photos).length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
             Select
           </button>
         )}
+        {edit && (
+          <a class="btn small" href="/trash" onClick={go("/trash")}>
+            Recently deleted
+          </a>
+        )}
       </div>
       <SelectedPeople filters={filters} onChange={setFilters} />
-      {selecting && (
+      {selecting && !faces && (
+        <div class="selbar">
+          <div class="row wrap center-y">
+            <span class="muted grow">{selected.size} selected</span>
+            <button class="btn small danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
+              Delete
+            </button>
+            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()))}>
+              Cancel
+            </button>
+          </div>
+          {actionError && <p class="error">{actionError}</p>}
+        </div>
+      )}
+      {selecting && faces && (
         <div class="selbar">
           <div class="row wrap center-y">
             <span class="muted grow">{selected.size} selected</span>
@@ -351,13 +404,18 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
                 {it.tiles.map((t) => {
                   if (!data.faceMode) {
                     const p = data.photos[t.index];
-                    return <Tile key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} onOpen={(rect) => openPhoto(p.id, rect)} />;
+                    return (
+                      <Tile
+                        key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} choosing={selecting} on={selected.has(p.id)}
+                        onOpen={(rect) => (selecting ? toggle(p.id) : openPhoto(p.id, rect))}
+                      />
+                    );
                   }
                   const f = data.faces[t.index];
                   return (
                     <FaceTile
                       key={f.id} face={f} x={t.x} y={it.top} size={t.w} choosing={selecting} on={selected.has(f.id)}
-                      onTap={(rect) => (selecting ? toggleFace(f.id) : openPhoto(f.photoId, rect))}
+                      onTap={(rect) => (selecting ? toggle(f.id) : openPhoto(f.photoId, rect))}
                     />
                   );
                 })}
@@ -394,6 +452,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
           onChanged={() => (corrected.current = true)}
+          onRemoved={dropPhotos}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
           onSearch={(q) => (setOpen(false), navigate(url({ ...filters, q, in: "tags" })))}
