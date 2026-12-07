@@ -88,6 +88,9 @@ quiet period is over, and nobody holds it): the cheap way to learn it without cl
 for automatic merging (see `ProposeMerges`); when false, do not propose. Both come on every `Claim` (whatever its `kinds`)
 and on every `Report`, so no call of their own is needed; `next_at` still says when time alone will make a pass ready.
 
+While the Dropbox link is stopped (revoked, until the owner links again) nothing can be read from Dropbox, so `Claim` answers
+`{"items": [], "next_at": null}` whatever the kinds; claiming resumes, with a wake, once the link is restored.
+
 Each item is leased for `lease_s` seconds. Claim only what you can finish within the lease; a photo whose lease runs out
 without a result is handed out again, with the attempt number one higher. `next_at` is the time (ms since the epoch) at
 which, with nobody doing anything, something more becomes claimable (a lease runs out, a retry wait ends, the quiet

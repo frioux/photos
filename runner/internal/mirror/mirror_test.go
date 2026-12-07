@@ -3,6 +3,7 @@ package mirror
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -376,5 +377,89 @@ func TestOpenRemovesStaleTempFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Fatalf("unrelated file removed: %v", err)
+	}
+}
+
+func syncedAndSaved(t *testing.T, path string) *Mirror {
+	t.Helper()
+	m, _ := Open(path, "m@1")
+	pull := func(_ context.Context, since string, _ int, _ bool) (Page, error) {
+		if since == "" {
+			return Page{Faces: []Entry{entry(1, nil, nil, true)}, Next: "1:1"}, nil
+		}
+		return Page{Next: since}, nil
+	}
+	if err := m.Sync(context.Background(), pull); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestACacheOlderThanTheWorkersMarkersIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.bin")
+	syncedAndSaved(t, path)
+	if m, note := Open(path, "m@1"); m.Len() != 1 || note != "" {
+		t.Fatalf("a fresh cache: %d faces, %q", m.Len(), note)
+	}
+	t0 := time.Now()
+	defer func() { now = time.Now }()
+	now = func() time.Time { return t0.Add(maxCacheAge - time.Hour) }
+	if m, note := Open(path, "m@1"); m.Len() != 1 || note != "" {
+		t.Fatalf("a cache just inside the window: %d faces, %q", m.Len(), note)
+	}
+	now = func() time.Time { return t0.Add(maxCacheAge + time.Hour) }
+	if m, note := Open(path, "m@1"); m.Len() != 0 || m.Watermark() != "" || note == "" {
+		t.Fatalf("an old cache was used: %d faces, %q", m.Len(), note)
+	}
+}
+
+func TestAnIdleSyncKeepsTheCacheYoung(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.bin")
+	m := syncedAndSaved(t, path)
+	old := time.Now().Add(-5 * 24 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	idle := func(_ context.Context, since string, _ int, _ bool) (Page, error) { return Page{Next: since}, nil }
+	if err := m.Sync(context.Background(), idle); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(st.ModTime()) > time.Hour {
+		t.Fatalf("an idle sync left the cache %v old", time.Since(st.ModTime()))
+	}
+}
+
+func TestAPullThatDoesNotAdvanceIsAnError(t *testing.T) {
+	stuck := func(_ context.Context, since string, _ int, _ bool) (Page, error) {
+		return Page{Next: since, More: true}, nil
+	}
+	m, _ := Open(filepath.Join(t.TempDir(), "m.bin"), "m@1")
+	if err := m.Sync(context.Background(), stuck); !errors.Is(err, errNoProgress) {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := m.SyncPeople(context.Background(), func(_ context.Context, since string, _ int) (PeoplePage, error) {
+		return PeoplePage{Next: since, More: true}, nil
+	}); !errors.Is(err, errNoProgress) {
+		t.Fatalf("SyncPeople: %v", err)
+	}
+	if err := m.SyncDifferent(context.Background(), func(_ context.Context, since string, _ int) (DifferentPage, error) {
+		return DifferentPage{Next: since, More: true}, nil
+	}); !errors.Is(err, errNoProgress) {
+		t.Fatalf("SyncDifferent: %v", err)
+	}
+	// A page that moves on, however empty, is not stuck.
+	calls := 0
+	if err := m.SyncPeople(context.Background(), func(_ context.Context, since string, _ int) (PeoplePage, error) {
+		calls++
+		return PeoplePage{Next: since + "x", More: calls < 3}, nil
+	}); err != nil || calls != 3 {
+		t.Fatalf("a moving pull: %v after %d calls", err, calls)
 	}
 }

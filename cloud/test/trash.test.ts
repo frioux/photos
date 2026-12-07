@@ -361,6 +361,38 @@ describe("the Dropbox delete", () => {
   });
 });
 
+describe("an excluded folder and the bin", () => {
+  it("leaves a photo in the bin when its folder is excluded, deletes it from Dropbox later, and drops it if Undo brings it back", async () => {
+    const fake = fakeDropbox();
+    fake.on.metadata = () => fileAs("a");
+    fake.on.delete = () => deleteOk();
+    const a = await seed("a", { path: "/Shots/a.jpg" });
+    const b = await seed("b", { path: "/Shots/b.jpg" });
+    const keep = await seed("keep", { path: "/Home/keep.jpg" });
+    const faces = await findFaces(a, [face(0)]);
+    const ed = await signIn("Ed", "editor");
+    const owner = await signIn("Owner", "owner");
+    await trash(ed.cookie, [a, b]);
+    expect((await call("PUT", "/api/exclude-prefixes", { prefixes: ["/shots"] }, owner.cookie)).status).toBe(200);
+
+    // The bin keeps them, with their faces and thumbnails; only the rows in view would have left.
+    expect(await libraryRows("SELECT id FROM photos ORDER BY id")).toEqual([{ id: a }, { id: b }, { id: keep }]);
+    expect(await libraryRows("SELECT gone FROM faces WHERE id = ?", faces[0])).toEqual([{ gone: 0 }]);
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM r2_trash")).toEqual([{ n: 0 }]);
+    expect(await listed(ed.cookie)).toEqual(["keep.jpg"]);
+
+    // One leaves through the normal path: deleted from Dropbox once its hour is up.
+    await trashedAgo(a, 2 * HOUR);
+    await fire();
+    expect(fake.all.map((c) => c.route)).toEqual(["get_metadata", "delete_v2"]);
+    expect(await state(a)).toMatchObject({ deleted_at: expect.any(String) });
+
+    // Undo of the other: it comes back, and since its folder is excluded it leaves the index at once.
+    expect(await restore(ed.cookie, [b])).toEqual({ ids: [b] });
+    expect(await libraryRows("SELECT id FROM photos WHERE id = ?", b)).toEqual([]);
+  });
+});
+
 describe("write permission", () => {
   it("is read from the permissions recorded when Dropbox was linked", async () => {
     const ed = await signIn("Ed", "editor");

@@ -1,11 +1,13 @@
 // Capture times: where a photo's date can come from, and how far each source is trusted.
+import { DATE_SOURCES } from "../shared/types";
+
 export const DAY = 86_400_000;
 
 // Every source a photo's date can come from, in the default order of trust: media info from Dropbox, the three EXIF
 // times (the camera's wall clock), the GPS fix (true UTC), a date in the file name, the file's modified time on the
-// uploading device, then the upload time. All of them are kept per photo; the owner's order (`sync_state`
-// "date_order") says which one `taken_at` is. A name here is a `taken_source` and a `sort` value.
-export const DATE_SOURCES = ["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified", "modified"] as const;
+// uploading device, then the upload time (the names live in shared/types.ts, the client lists them too). All of them
+// are kept per photo; the owner's order (`sync_state` "date_order") says which one `taken_at` is.
+export { DATE_SOURCES };
 
 // The column each source is read from.
 export const DATE_COLUMN: Record<string, string> = {

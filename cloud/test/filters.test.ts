@@ -152,3 +152,15 @@ describe("excluded images", () => {
     expect(apiQuery(noFilters)).not.toContain("excluded");
   });
 });
+
+describe("date sources", () => {
+  it("offers a sort and a label for every source the worker records", async () => {
+    const { DATE_SOURCES } = await import("../src/shared/types");
+    const { DATE_LABELS, SORTS } = await import("../src/client/filters");
+    for (const s of DATE_SOURCES) {
+      expect(DATE_LABELS[s], s).toBeTruthy();
+      expect(SORTS.some(([k]) => k === (s === "modified" ? "added" : s)), s).toBe(true);
+    }
+    expect(SORTS.every(([, label]) => label)).toBe(true);
+  });
+});

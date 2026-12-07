@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,4 +267,57 @@ func TestDotAgreesWithTheSimpleSumAndTreatsLengthsAlike(t *testing.T) {
 		}()
 		Dot(a, make([]float32, 1, 10)) // spare capacity does not hide it
 	}()
+}
+
+// candidatePairsAll is how the candidates were chosen when every pair of every person was held and sorted.
+func candidatePairsAll(coarse [][]float32, n, candidates int, reach float32) map[[2]int]bool {
+	type cand struct {
+		j int
+		c float32
+	}
+	want := map[[2]int]bool{}
+	per := make([][]cand, n)
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			c := coarse[i][j-i-1]
+			per[i] = append(per[i], cand{j, c})
+			per[j] = append(per[j], cand{i, c})
+		}
+	}
+	for i := range per {
+		sort.Slice(per[i], func(a, b int) bool { return per[i][a].c > per[i][b].c })
+		for k, c := range per[i] {
+			if k >= candidates && (c.c < reach || k >= 4*candidates) {
+				break
+			}
+			want[[2]int{min(i, c.j), max(i, c.j)}] = true
+		}
+	}
+	return want
+}
+
+func TestCandidatePairsMatchTheOneThatHeldEveryPair(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	for _, n := range []int{2, 3, 10, 40, 120} {
+		coarse := make([][]float32, n)
+		for i := range coarse {
+			coarse[i] = make([]float32, n-i-1)
+			for j := range coarse[i] {
+				coarse[i][j] = float32(rng.Float64())
+			}
+		}
+		for _, c := range []int{1, 3, 24} {
+			for _, reach := range []float32{-1, 0.5, 0.9, 2} {
+				got, want := candidatePairs(coarse, n, c, reach), candidatePairsAll(coarse, n, c, reach)
+				if len(got) != len(want) {
+					t.Fatalf("n=%d candidates=%d reach=%v: %d pairs, want %d", n, c, reach, len(got), len(want))
+				}
+				for p := range want {
+					if !got[p] {
+						t.Fatalf("n=%d candidates=%d reach=%v: missing %v", n, c, reach, p)
+					}
+				}
+			}
+		}
+	}
 }

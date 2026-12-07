@@ -16,7 +16,7 @@ export type Item =
   | { kind: "header"; top: number; height: number; label: string }
   | { kind: "row"; top: number; height: number; tiles: Tile[] };
 
-export const HEADER_HEIGHT = 44;
+const HEADER_HEIGHT = 44;
 // What a photo whose size is not known yet is laid out as.
 const DEFAULT_RATIO = 4 / 3;
 

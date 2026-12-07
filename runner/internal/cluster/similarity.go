@@ -212,30 +212,7 @@ func Similarities(people []Person, o SimOptions) []PairScore {
 	}
 	// The cheap score is noisier and, taken on few faces, lower than the full one for the same pair.
 	reach := o.Floor - 0.12
-	type cand struct {
-		j int
-		c float32
-	}
-	want := map[[2]int]bool{}
-	per := make([][]cand, n)
-	for i := 0; i < n; i++ {
-		for j := i + 1; j < n; j++ {
-			c := coarse[i][j-i-1]
-			per[i] = append(per[i], cand{j, c})
-			per[j] = append(per[j], cand{i, c})
-		}
-	}
-	// Each person's best Candidates pairs, and more of those within reach of Floor, up to four times as many:
-	// a library full of lookalikes costs at most that, not every pair.
-	for i := range per {
-		sort.Slice(per[i], func(a, b int) bool { return per[i][a].c > per[i][b].c })
-		for k, c := range per[i] {
-			if k >= o.Candidates && (c.c < reach || k >= 4*o.Candidates) {
-				break
-			}
-			want[[2]int{min(i, c.j), max(i, c.j)}] = true
-		}
-	}
+	want := candidatePairs(coarse, n, o.Candidates, reach)
 	jobs := make([][2]int, 0, len(want))
 	for p := range want {
 		jobs = append(jobs, p)
@@ -324,4 +301,46 @@ func mix64(x uint64) uint64 {
 	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
 	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
 	return x ^ (x >> 31)
+}
+
+// candidatePairs picks the pairs worth a full score from the cheap pass, where coarse[i][j-i-1] is the cheap
+// score of (i, j) for j > i. Each person's best candidates pairs are taken, and more of those with a cheap
+// score of at least reach, up to four times as many: a library full of lookalikes costs at most that, not every
+// pair. Only each person's top 4*candidates are held while scanning, never all n(n-1) of them.
+func candidatePairs(coarse [][]float32, n, candidates int, reach float32) map[[2]int]bool {
+	type cand struct {
+		j int
+		c float32
+	}
+	limit := 4 * candidates
+	want := map[[2]int]bool{}
+	best := make([]cand, 0, min(limit, n))
+	for i := 0; i < n; i++ {
+		best = best[:0] // best first; of equal scores the lower j stays ahead
+		for j := 0; j < n; j++ {
+			if j == i {
+				continue
+			}
+			c := coarse[min(i, j)][max(i, j)-min(i, j)-1]
+			if len(best) == limit && c <= best[limit-1].c {
+				continue
+			}
+			if len(best) < limit {
+				best = append(best, cand{})
+			}
+			k := len(best) - 1
+			for k > 0 && best[k-1].c < c {
+				best[k] = best[k-1]
+				k--
+			}
+			best[k] = cand{j, c}
+		}
+		for k, c := range best {
+			if k >= candidates && c.c < reach {
+				break
+			}
+			want[[2]int{min(i, c.j), max(i, c.j)}] = true
+		}
+	}
+	return want
 }

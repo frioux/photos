@@ -20,5 +20,3 @@ export function loadPeople(fresh = false): Promise<PeopleResponse> {
 export const forgetPeople = () => {
   cached = null;
 };
-
-export type { PersonSummary };

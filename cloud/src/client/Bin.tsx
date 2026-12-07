@@ -103,6 +103,11 @@ export function Bin({ user }: { user: User }) {
               </section>
             )}
             {error && <p class="error">{error}</p>}
+            {error && !meta && !loading && (
+              <button class="btn" onClick={() => void load(null)}>
+                Retry
+              </button>
+            )}
             {meta && meta.total > 0 && (
               <div class="row center-y">
                 <span class="muted grow">{meta.total.toLocaleString()} waiting</span>

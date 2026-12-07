@@ -27,7 +27,7 @@ func TestOrientMapsCorners(t *testing.T) {
 		o, w, h, x, y int
 	}{{2, 3, 2, 2, 0}, {3, 3, 2, 2, 1}, {4, 3, 2, 0, 1}, {5, 2, 3, 0, 0}, {6, 2, 3, 1, 0}, {7, 2, 3, 1, 2}, {8, 2, 3, 0, 2}}
 	for _, c := range cases {
-		got := orient(src, c.o)
+		got := orient(cloneRGBA(src), c.o)
 		if got.Bounds().Dx() != c.w || got.Bounds().Dy() != c.h {
 			t.Errorf("o=%d: size %v", c.o, got.Bounds())
 			continue
@@ -293,5 +293,76 @@ func TestOpenSaysWhetherTheFileOrTheDiskIsAtFault(t *testing.T) {
 	}
 	if _, err := Open(dir); err == nil || errors.Is(err, ErrNotImage) {
 		t.Errorf("a directory: %v", err)
+	}
+}
+
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	return &image.RGBA{Pix: append([]byte(nil), src.Pix...), Stride: src.Stride, Rect: src.Rect}
+}
+
+// orientCopy is how orient used to work: into a second buffer.
+func orientCopy(src *image.RGBA, o int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	nw, nh := w, h
+	if o >= 5 {
+		nw, nh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var dx, dy int
+			switch o {
+			case 2:
+				dx, dy = w-1-x, y
+			case 3:
+				dx, dy = w-1-x, h-1-y
+			case 4:
+				dx, dy = x, h-1-y
+			case 5:
+				dx, dy = y, x
+			case 6:
+				dx, dy = h-1-y, x
+			case 7:
+				dx, dy = h-1-y, w-1-x
+			case 8:
+				dx, dy = y, w-1-x
+			}
+			dst.SetRGBA(dx, dy, src.RGBAAt(x, y))
+		}
+	}
+	return dst
+}
+
+func TestOrientInPlaceMatchesACopyForEveryOrientation(t *testing.T) {
+	for _, dims := range [][2]int{{1, 1}, {1, 5}, {5, 1}, {2, 2}, {3, 2}, {7, 4}, {13, 31}, {64, 65}} {
+		w, h := dims[0], dims[1]
+		src := image.NewRGBA(image.Rect(0, 0, w, h))
+		for i := 0; i < w*h; i++ {
+			src.Pix[i*4], src.Pix[i*4+1], src.Pix[i*4+2], src.Pix[i*4+3] = byte(i), byte(i>>8), byte(i*7), 255
+		}
+		for o := 2; o <= 8; o++ {
+			want := orientCopy(src, o)
+			got := orient(cloneRGBA(src), o)
+			if got.Rect != want.Rect || got.Stride != want.Stride || !bytes.Equal(got.Pix, want.Pix) {
+				t.Errorf("%dx%d o=%d: differs from the copy (got %v, want %v)", w, h, o, got.Rect, want.Rect)
+			}
+		}
+	}
+}
+
+func TestOrientPacksARowPaddedImage(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 3, 2))
+	padded := &image.RGBA{Pix: make([]byte, 5*4*2), Stride: 5 * 4, Rect: src.Rect}
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 3; x++ {
+			c := color.RGBA{uint8(y*3 + x + 1), 9, 9, 255}
+			src.SetRGBA(x, y, c)
+			padded.SetRGBA(x, y, c)
+		}
+	}
+	for _, o := range []int{3, 6} {
+		if got, want := orient(cloneRGBA(padded), o), orientCopy(src, o); !bytes.Equal(got.Pix, want.Pix) {
+			t.Errorf("o=%d: %v != %v", o, got.Pix, want.Pix)
+		}
 	}
 }

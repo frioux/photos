@@ -13,10 +13,12 @@ function Folders({ prefix, excluded, onPick }: { prefix: string; excluded: boole
   const [data, setData] = useState<FoldersResponse | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
+    let live = true;
     setData(null);
     api<FoldersResponse>("GET", `/api/folders?prefix=${encodeURIComponent(prefix)}${excluded ? "&excluded=1" : ""}`)
-      .then((r) => (setData(r), setError("")))
-      .catch((e) => setError(errorMessage(e)));
+      .then((r) => live && (setData(r), setError("")))
+      .catch((e) => live && setError(errorMessage(e)));
+    return () => void (live = false);
   }, [prefix, excluded]);
   const crumbs = prefix.split("/").filter(Boolean);
   return (

@@ -75,6 +75,8 @@ export class Work {
     for (const k of kinds) if (k !== "reassign" && !isKind(k)) throw invalid(`kinds: unknown kind ${k}`);
     const limit = a.limit === undefined ? 1 : int(a.limit, "limit", 1, MAX_CLAIM);
     const lease = a.lease_s === undefined ? LEASE_DEFAULT : int(a.lease_s, "lease_s", LEASE_MIN / 1000, LEASE_MAX / 1000) * 1000;
+    // Dropbox is stopped (revoked link): a render or faces item would die in `OriginalLink` and count as a failed try.
+    if (this.db.getState("work_stopped")) return { items: [], next_at: null };
     const t = this.now();
     const items: unknown[] = [];
     let next: number | null = null;
@@ -123,6 +125,7 @@ export class Work {
 
   // What a `claim` of every kind would get right now, in a few words; null when it would get nothing.
   readyWork(): string | null {
+    if (this.db.getState("work_stopped")) return null;
     const t = this.now();
     for (const [name, k] of Object.entries(KINDS)) {
       if (this.db.rows(`SELECT 1 FROM photos WHERE ${queued(k)} AND ${k.after} <= ? LIMIT 1`, t).length) return name === "render" ? "photos wait to be rendered" : name === "video" ? "videos wait for their poster" : "photos wait for their faces";
@@ -132,6 +135,7 @@ export class Work {
 
   // When, with nobody doing anything, something more becomes claimable (what `claim` calls next_at); null for never.
   nextDueAt(): number | null {
+    if (this.db.getState("work_stopped")) return null;
     const t = this.now();
     let next = this.reassignAt(t);
     for (const k of Object.values(KINDS)) {

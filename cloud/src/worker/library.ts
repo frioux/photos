@@ -422,8 +422,15 @@ export class Library extends DurableObject<Env> {
     this.setState("want_sync", 1);
     this.setState("failures", null);
     this.setState("work_failures", null);
-    this.setState("work_stopped", null);
+    this.releaseWork();
     await this.wake();
+  }
+
+  // Clears a stop (see `work_stopped`). The runner was handed nothing meanwhile and may be asleep, so it is told.
+  private releaseWork(): void {
+    if (!this.getState("work_stopped")) return;
+    this.setState("work_stopped", null);
+    this.nudgeRunner();
   }
 
   // Arms the alarm for now, pulling forward one armed for later (a metadata retry, the caption cap's midnight) so a
@@ -1126,6 +1133,12 @@ export class Library extends DurableObject<Env> {
        WHERE id IN (SELECT value FROM json_each(?)) AND trashed_at IS NOT NULL AND deleted_at IS NULL RETURNING id`,
       list,
     ).map((r) => r.id as number);
+    // One whose folder was excluded while it waited in the bin comes back and leaves the index, as the exclusion says.
+    const excluded = this.excludePrefixes();
+    if (done.length && excluded.length) {
+      const range = `path_lower = ? OR (${FOLDER_RANGE})`;
+      this.dropIndexed(`id IN (SELECT value FROM json_each(?)) AND (${excluded.map(() => `(${range})`).join(" OR ")})`, JSON.stringify(done), ...excluded.flatMap((p) => [p, ...folderRange(p)]));
+    }
     if (done.length) {
       this.nudgeRunner(); // what the runner skipped while they were in the bin is claimable again
       await this.arm(0);
@@ -1257,11 +1270,8 @@ export class Library extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM exclude_prefixes");
       for (const p of next) this.sql.exec("INSERT INTO exclude_prefixes (prefix) VALUES (?)", p);
-      for (const p of next.filter((p) => !before.includes(p))) {
-        this.faces.dropPhotos(`path_lower = ? OR (${FOLDER_RANGE})`, Date.now(), p, ...folderRange(p));
-        this.sql.exec(`INSERT OR IGNORE INTO r2_trash SELECT dropbox_id FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
-        this.sql.exec(`DELETE FROM photos WHERE path_lower = ? OR (${FOLDER_RANGE})`, p, ...folderRange(p));
-      }
+      // The photos in the bin stay: they leave through the normal path (deleted from Dropbox after the grace).
+      for (const p of next.filter((p) => !before.includes(p))) this.dropIndexed(`trashed_at IS NULL AND (path_lower = ? OR (${FOLDER_RANGE}))`, p, ...folderRange(p));
       if (removed) {
         // A new generation too, as after a cursor reset (see `failed`).
         this.setState("cursor", null);
@@ -1271,6 +1281,13 @@ export class Library extends DurableObject<Env> {
     if (removed) await this.requestSync();
     else await this.wake(); // the thumbnails of what left are deleted by the alarm
     return next;
+  }
+
+  // Removes the photos a `WHERE` picks from the index: their faces, thumbnails and rows.
+  private dropIndexed(where: string, ...args: SqlStorageValue[]): void {
+    this.faces.dropPhotos(where, Date.now(), ...args);
+    this.sql.exec(`INSERT OR IGNORE INTO r2_trash SELECT dropbox_id FROM photos WHERE ${where}`, ...args);
+    this.sql.exec(`DELETE FROM photos WHERE ${where}`, ...args);
   }
 
   // ---- the runner (RUNNER.md) ----
@@ -1756,7 +1773,7 @@ export class Library extends DurableObject<Env> {
     const changed = this.rows("SELECT changes() AS n")[0].n as number;
     if (changed) this.nudgeRunner();
     this.setState("work_failures", null);
-    this.setState("work_stopped", null);
+    this.releaseWork();
     this.setState("caption_next_at", null);
     if (this.getState("refresh_token") || this.captions.enabled()) await this.wake();
     return changed;

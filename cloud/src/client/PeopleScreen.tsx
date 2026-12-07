@@ -190,6 +190,7 @@ export function PeopleScreen({ user }: { user: User }) {
   const [error, setError] = useState("");
   const [viewing, setViewing] = useState<FaceRef | null>(null);
   const [version, setVersion] = useState(0);
+  const [attempt, setAttempt] = useState(0);
   const undone = useUndone();
   useEffect(() => {
     let live = true;
@@ -197,7 +198,7 @@ export function PeopleScreen({ user }: { user: User }) {
       .then((r) => live && (setData(r), setError("")))
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
-  }, [query, version, undone]);
+  }, [query, version, undone, attempt]);
   const setFilters = (f: Filters) => navigate(browseUrl("/people", PEOPLE, f, false), true);
   const shown = (data?.people ?? []).filter((p) => (hidden || !p.hidden) && (!word || (p.name ?? "").toLowerCase().includes(word)));
   const named = shown.filter((p) => p.name !== null);
@@ -218,6 +219,11 @@ export function PeopleScreen({ user }: { user: User }) {
       <SelectedPeople filters={filters} onChange={setFilters} />
       <div class="scroll pad stack">
         {error && <p class="error">{error}</p>}
+        {!data && error && (
+          <button class="btn" onClick={() => (setError(""), setAttempt((a) => a + 1))}>
+            Retry
+          </button>
+        )}
         {!data && !error && <p class="muted">Loading...</p>}
         {data && (
           <>

@@ -1,3 +1,6 @@
+import { DATE_SOURCES } from "../shared/types";
+import type { DateSource } from "../shared/types";
+
 // A browser's filters live in the URL (`/?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a
 // search can be bookmarked and the back button closes the lightbox. Dates are inclusive days here; the API's `to` is exclusive.
 export interface Filters {
@@ -19,15 +22,17 @@ export interface Filters {
 }
 
 // What the screens call each source of a photo's date (the API's `taken_source` names).
-export const DATE_LABELS: Record<string, string> = {
+const LABELS: Record<DateSource, string> = {
   media_info: "Dropbox media info", exif_original: "EXIF original", exif_digitized: "EXIF digitized", exif_modified: "EXIF modified",
   gps: "GPS time", filename: "File name", client_modified: "File modified", modified: "Added to Dropbox",
 };
 
+export const DATE_LABELS: Record<string, string> = LABELS;
+
 // The dates a timeline can be sorted (and bounded) by: the API's `sort` values, "taken" being the default.
 export const SORTS: [string, string][] = [
-  ["taken", "Best date"], ["added", DATE_LABELS.modified],
-  ...["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified"].map((k): [string, string] => [k, DATE_LABELS[k]]),
+  ["taken", "Best date"], ["added", LABELS.modified],
+  ...DATE_SOURCES.filter((k) => k !== "modified").map((k): [string, string] => [k, LABELS[k]]),
 ];
 
 // What a screen shows when its URL says nothing: faces or photos, and which text a search covers.

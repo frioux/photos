@@ -146,6 +146,14 @@ type PersonInfo struct{ Named, Hidden bool }
 // PullDifferentFunc is PullDifferent.
 type PullDifferentFunc func(ctx context.Context, since string, limit int) (DifferentPage, error)
 
+// maxCacheAge is how old a saved cache may be and still be trusted. The Worker keeps its "gone" markers (a
+// removed face, a merged person) seven days (cloud/RUNNER.md); a runner away longer must start over, so this
+// stays a day short of that. Sync keeps an idle cache young.
+const maxCacheAge = 6 * 24 * time.Hour
+
+// now is the clock, replaced in tests.
+var now = time.Now
+
 // Mirror is the in-memory index. It is safe for concurrent use.
 type Mirror struct {
 	path  string
@@ -184,6 +192,9 @@ func Open(path, model string) (m *Mirror, note string) {
 		return m, note
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err == nil && now().Sub(st.ModTime()) > maxCacheAge {
+		return m, "face cache older than the Worker's removal markers, rebuilding"
+	}
 	c, err := read(bufio.NewReaderSize(f, 1<<20))
 	if err != nil {
 		return m, "face cache damaged, rebuilding: " + err.Error()
@@ -414,6 +425,9 @@ func (m *Mirror) SyncPeople(ctx context.Context, pull PullPeopleFunc) error {
 		if err != nil {
 			return err
 		}
+		if page.More && page.Next == since {
+			return errNoProgress
+		}
 		m.mu.Lock()
 		for _, p := range page.People {
 			if p.Gone {
@@ -457,6 +471,9 @@ func (m *Mirror) SyncDifferent(ctx context.Context, pull PullDifferentFunc) erro
 		if err != nil {
 			return err
 		}
+		if page.More && page.Next == since {
+			return errNoProgress
+		}
 		m.mu.Lock()
 		for _, p := range page.Pairs {
 			m.different[pairKey(p.A, p.B)] = true
@@ -487,8 +504,27 @@ func (m *Mirror) Sync(ctx context.Context, pull PullFunc) error {
 		m.mu.Unlock()
 		err = m.sync(ctx, pull, true)
 	}
+	if err == nil {
+		m.keepYoung()
+	}
 	return err
 }
+
+// keepYoung stamps the cache file as current when it holds what the mirror does, so a week in which nothing
+// changed (Save writes nothing) does not make Open refuse it. A dirty mirror is left to Save.
+func (m *Mirror) keepYoung() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.dirty {
+		t := now()
+		os.Chtimes(m.path, t, t) // no file yet is fine
+	}
+}
+
+// errNoProgress is a pull that says there is more but does not move the watermark: asking again would get the
+// same page for ever. It is a plain error, so the runner treats it as temporary (no rebuild) and the caller's
+// own retry pace applies.
+var errNoProgress = errors.New("the Worker's watermark did not advance")
 
 var errNeedAll = errors.New("a face has no vector here")
 
@@ -501,6 +537,9 @@ func (m *Mirror) sync(ctx context.Context, pull PullFunc, all bool) error {
 		page, err := pull(ctx, since, pageSize, withVecs)
 		if err != nil {
 			return err
+		}
+		if page.More && page.Next == since {
+			return errNoProgress
 		}
 		if err := m.apply(page, withVecs); err != nil {
 			return err

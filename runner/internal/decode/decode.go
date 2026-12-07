@@ -25,7 +25,7 @@ import (
 const MaxFileBytes = 512 << 20
 
 // MaxPixels caps the size of a picture before any pixel is allocated: 120 MP is
-// 480 MB of RGBA, and a flipped photo holds a second copy.
+// 480 MB of RGBA. Orientation is applied in place, so a rotated photo holds no second copy.
 const MaxPixels = 120_000_000
 
 // GPS is a position from EXIF.
@@ -168,36 +168,84 @@ func toRGBA(src image.Image) *image.RGBA {
 	return dst
 }
 
-// orient applies an EXIF orientation value to produce an upright image.
+// orient applies an EXIF orientation value to produce an upright image. The pixels are moved inside the
+// slice they are in: a flip swaps pixels in pairs, and a quarter turn is a transpose (every pixel follows its
+// cycle, a bitmap of one bit per pixel marking those done) and a flip. No second full-size copy is made.
 func orient(src *image.RGBA, o int) *image.RGBA {
 	w, h := src.Bounds().Dx(), src.Bounds().Dy()
-	nw, nh := w, h
-	if o >= 5 {
-		nw, nh = h, w
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	for y := 0; y < h; y++ {
-		row := src.Pix[y*src.Stride : y*src.Stride+w*4]
-		for x := 0; x < w; x++ {
-			var dx, dy int
-			switch o {
-			case 2:
-				dx, dy = w-1-x, y
-			case 3:
-				dx, dy = w-1-x, h-1-y
-			case 4:
-				dx, dy = x, h-1-y
-			case 5:
-				dx, dy = y, x
-			case 6:
-				dx, dy = h-1-y, x
-			case 7:
-				dx, dy = h-1-y, w-1-x
-			case 8:
-				dx, dy = y, w-1-x
-			}
-			copy(dst.Pix[dy*dst.Stride+dx*4:dy*dst.Stride+dx*4+4], row[x*4:x*4+4])
+	pix := src.Pix[:src.Stride*(h-1)+w*4]
+	if src.Stride != w*4 { // pack the rows, front to back, so the picture is one run of w*h pixels
+		for y := 1; y < h; y++ {
+			copy(pix[y*w*4:], src.Pix[y*src.Stride:y*src.Stride+w*4])
 		}
 	}
-	return dst
+	pix = pix[:w*h*4]
+	nw, nh := w, h
+	if o >= 5 {
+		transpose(pix, w, h)
+		nw, nh = h, w
+	}
+	switch o {
+	case 2, 6:
+		flipX(pix, nw, nh)
+	case 3, 7:
+		flipX(pix, nw, nh)
+		flipY(pix, nw, nh)
+	case 4, 8:
+		flipY(pix, nw, nh)
+	}
+	return &image.RGBA{Pix: pix, Stride: nw * 4, Rect: image.Rect(0, 0, nw, nh)}
+}
+
+// flipX mirrors every row of a w x h picture.
+func flipX(pix []byte, w, h int) {
+	for y := 0; y < h; y++ {
+		row := pix[y*w*4 : (y+1)*w*4]
+		for a, b := 0, w-1; a < b; a, b = a+1, b-1 {
+			for k := 0; k < 4; k++ {
+				row[a*4+k], row[b*4+k] = row[b*4+k], row[a*4+k]
+			}
+		}
+	}
+}
+
+// flipY mirrors the rows of a w x h picture.
+func flipY(pix []byte, w, h int) {
+	n := w * 4
+	tmp := make([]byte, n)
+	for a, b := 0, h-1; a < b; a, b = a+1, b-1 {
+		ra, rb := pix[a*n:(a+1)*n], pix[b*n:(b+1)*n]
+		copy(tmp, ra)
+		copy(ra, rb)
+		copy(rb, tmp)
+	}
+}
+
+// transpose turns a w x h picture into an h x w one in place. The pixel at index s = y*w+x belongs at
+// x*h+y = s*h mod (w*h-1); the first and last pixels stay.
+func transpose(pix []byte, w, h int) {
+	n := w * h
+	if n < 2 {
+		return
+	}
+	done := make([]uint64, (n+63)/64)
+	for start := 1; start < n-1; start++ {
+		if done[start/64]&(1<<(start%64)) != 0 {
+			continue
+		}
+		var carry [4]byte
+		copy(carry[:], pix[start*4:start*4+4])
+		for s := start; ; {
+			d := int(int64(s) * int64(h) % int64(n-1))
+			done[s/64] |= 1 << (s % 64)
+			var next [4]byte
+			copy(next[:], pix[d*4:d*4+4])
+			copy(pix[d*4:d*4+4], carry[:])
+			carry = next
+			s = d
+			if s == start {
+				break
+			}
+		}
+	}
 }

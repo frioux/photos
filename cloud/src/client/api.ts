@@ -12,16 +12,21 @@ export function setUnauthorizedHandler(fn: () => void): void {
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
+  // AbortSignal.timeout is missing before iOS 16.4; the deadline still holds there.
+  const abort = new AbortController();
+  const timer = typeof AbortSignal.timeout === "function" ? null : setTimeout(() => abort.abort(), 30_000);
   try {
     res = await fetch(path, {
       method,
       credentials: "same-origin",
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: timer === null ? AbortSignal.timeout(30_000) : abort.signal,
     });
   } catch {
     throw new ApiError(0, "Network error");
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
   if (!res.ok) {
     let message = res.statusText || `Error ${res.status}`;

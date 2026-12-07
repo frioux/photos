@@ -19,7 +19,8 @@ export function SearchBox({ filters, fields, placeholder, onChange }: {
   const { q, in: field } = filters;
   const [text, setText] = useState(q);
   const [chosen, setChosen] = useState(field);
-  useEffect(() => setText(q), [q]);
+  // The URL holds the trimmed text: keep the box as typed (a trailing space) when it already says the same.
+  useEffect(() => setText((t) => (t.trim() === q.trim() ? t : q)), [q]);
   useEffect(() => {
     if (q.trim()) setChosen(field);
   }, [q, field]);

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
 import type { Library } from "../src/worker/library";
 import type { PhotoDetail, Status } from "../src/shared/types";
-import { call, connect as socket, inLibrary, J, libraryRows, libraryStub, ORIGIN, reset, signIn, workerEnv } from "./helpers";
+import { call, connect as socket, inLibrary, J, libraryRows, libraryStub, link, ORIGIN, reset, signIn, workerEnv } from "./helpers";
 import { bearer, err, face, findFaces, JPEG, ok, photoRow, put, rpc, runnerFetch, seed } from "./runner-helpers";
 
 beforeEach(reset);
@@ -206,6 +206,24 @@ describe("leases, failures and retries", () => {
     await libraryRows(`UPDATE photos SET content_hash = 'new', render_tries = 0, render_after = 0 WHERE id = ${id}`);
     await err("Fail", { kind: "render", photo_id: id, attempt: 1, version: item.version, error: "x" }, "conflict");
     expect((await put(`/runner/thumb/id:a/lg?version=${item.version}`)).status).toBe(409);
+  });
+});
+
+describe("a stopped Dropbox link", () => {
+  it("hands the runner nothing and raises no wake while stopped, and claims again once the link is restored", async () => {
+    await seed("a");
+    await seed("b", { thumb: "unsupported" });
+    const claimable = async () => (await ok("Claim", { kinds: ["render", "faces"], limit: 5, lease_s: 60 })).items.length;
+    await libraryRows("INSERT INTO sync_state (key, value) VALUES ('work_stopped', 1)");
+    expect(await ok("Claim", { kinds: ["render", "faces"], limit: 5 })).toMatchObject({ items: [], next_at: null });
+    expect(await inLibrary((l) => (l as any).work.readyWork())).toBeNull();
+    expect(await inLibrary((l) => (l as any).work.nextDueAt())).toBeNull();
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM photos WHERE face_tries + render_tries > 0")).toEqual([{ n: 0 }]); // nothing was leased
+
+    await link();
+    await inLibrary((l) => l.requestSync()); // the owner relinked
+    expect(await libraryRows("SELECT 1 FROM sync_state WHERE key = 'work_stopped'")).toEqual([]);
+    expect(await claimable()).toBeGreaterThan(0);
   });
 });
 

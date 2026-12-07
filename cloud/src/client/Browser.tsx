@@ -277,10 +277,11 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   }, [data.photos, data.faces, data.faceMode, inner, target]);
 
   useEffect(() => {
-    if (restore.current === null || !height) return;
+    // Wait for the real measurement: until the columns have a width every row is 0 high and the offset would be clamped.
+    if (restore.current === null || !view.width || !height) return;
     box.current?.scrollTo(0, restore.current);
     restore.current = null;
-  }, [height]);
+  }, [height, view.width]);
 
   // Where the viewport is in the grid's own coordinates.
   const top = view.top - view.offset;
