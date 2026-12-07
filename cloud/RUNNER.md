@@ -52,7 +52,7 @@ of any other shape is answered `{"error": {"code": "invalid", ...}}`, with the `
 - Send the text `ping` every 15 seconds. The Worker answers `pong` without waking the object, so an idle socket costs
   nothing. The runner is shown **online** while its socket has had a ping (or its opening) within 45 seconds. Every other
   frame you send is a billed request at 1/20 of a call, so do not chatter.
-- The Worker sends `{"source":"<id>"}` to a connected runner that updates itself and is on another source (see "Updating
+- The Worker sends `{"source":"<id>"}`, the runner source it carries, when it has just started (see "Updating
   itself"), and otherwise only `{"wake":true}`, when work you could do may have appeared (a render finished and so made faces
   claimable, a thumbnail Dropbox could not make, a user's correction, a retry from the status screen, `RequeueFaces`).
   Answer it with `Claim`. Wakes are cheap and may be spurious. They are not repeated for work already there.
@@ -440,8 +440,9 @@ step. The runner only dials out and holds no secret for it: the code comes over 
 - **`GET /runner/source`** answers the tarball (`application/gzip`, about 150 KiB) with the id in `X-Source-Id`. Bearer
   token only, like every `/runner/*` route. The runner checks the SHA-256 of what it got against the id it was told.
 - **Telling the runner.** Every `Claim` and `Report` result carries `source`, the id the Worker carries. When a Worker
-  with this code starts (the first request after a deploy) and a connected runner has reported another id and says it
-  updates itself, the Library also pushes `{"source":"<id>"}` on its socket.
+  with this code starts (`npm run deploy` ends with two requests, so that is at once), the Library also pushes
+  `{"source":"<id>"}` on every runner socket: an idle runner may have reported nothing to this build, so the runner
+  compares, not the Worker.
 - **Telling the Worker.** `Report` carries `source`, the id the binary was built from (omit it when unknown: a dev build),
   `self_update` (true when it updates itself; it counts only with a `source`), and, after a failed update,
   `update_failed: {"source": id, "error": text}` (the error is cut to 300 characters). The Library keeps the last

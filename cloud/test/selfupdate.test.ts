@@ -158,13 +158,8 @@ describe("telling the Pi and the runner", () => {
     w.ws.close();
   });
 
-  it("tells a connected runner on another source which one is wanted, and a current one nothing", async () => {
+  it("tells a connected runner which source is wanted, also one that has reported nothing to this build", async () => {
     const r = await connect("/runner/ws", bearer);
-    await report({ source: SOURCE_ID, self_update: true });
-    await inLibrary((l) => l.checkBuild("1000"));
-    await new Promise((x) => setTimeout(x, 60));
-    expect(r.messages).toEqual([]);
-    await report({ source: OLD, self_update: true });
     await inLibrary((l) => l.checkBuild("1000"));
     expect(JSON.parse((await r.next(1))!)).toEqual({ source: SOURCE_ID });
     r.ws.close();

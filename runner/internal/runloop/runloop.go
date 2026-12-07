@@ -260,11 +260,12 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			r.log.Info("stopping: the item limit was reached", "items", r.claimed)
 			return nil
 		}
-		if r.updated(soft) {
-			return nil
-		}
 		if r.pauseForGame(soft) {
 			continue
+		}
+		// After the game: a build is not run beside one.
+		if r.updated(soft) {
+			return nil
 		}
 		// Everything from here to the wait is work, or the attempt to find some: the machine stays awake.
 		// Not while the Worker keeps failing, though: retries a minute apart would hold it awake for good.

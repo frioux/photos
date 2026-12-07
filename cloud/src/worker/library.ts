@@ -1513,9 +1513,9 @@ export class Library extends DurableObject<Env> {
     return own !== null && own !== SOURCE_ID && this.getState("runner_self_update") !== null && this.updateFailure()?.source !== SOURCE_ID;
   }
 
-  // Tells a connected runner out of date which source is wanted now (a Claim or Report also carries it).
+  // Tells a connected runner which source is wanted now (a Claim or Report also carries it). The runner compares: what
+  // it last reported is not asked, since an idle one may have reported nothing to this build.
   private pushSource(): void {
-    if (!this.outOfDate()) return;
     for (const ws of this.ctx.getWebSockets("runner")) {
       try {
         ws.send(JSON.stringify({ source: SOURCE_ID }));

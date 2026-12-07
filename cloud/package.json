@@ -10,6 +10,7 @@
     "build": "vite build",
     "predeploy": "npm run runner-source",
     "deploy": "vite build && wrangler deploy",
+    "postdeploy": "node scripts/tell-objects.mjs",
     "pretypecheck": "npm run runner-source",
     "typecheck": "tsc -p .",
     "pretest": "npm run runner-source",
