@@ -46,6 +46,8 @@ type fakeWorker struct {
 	merges               []map[string]any  // applied automatic merges
 	thumbs               map[string][]byte // "<dropbox id>/<size>" -> version tag "|" bytes
 	thumbVer             map[string]string
+	previews             map[string][]byte // "<dropbox id>" -> the clip
+	previewVer           map[string]string
 	crops                map[int64][]byte
 	calls                []fCall
 	rev                  int64
@@ -89,6 +91,7 @@ type fPhoto struct {
 	errs     map[string]string
 	perm     map[string]bool
 	model    string
+	isVideo  bool
 }
 
 type fFace struct {
@@ -111,12 +114,13 @@ const fakeToken = "test-token"
 
 func newFake(t *testing.T) *fakeWorker {
 	f := &fakeWorker{t: t, photos: map[int64]*fPhoto{}, faces: map[int64]*fFace{}, people: map[int64]bool{}, named: map[int64]bool{}, hidden: map[int64]bool{}, simStage: map[int64][]map[string]any{}, thumbs: map[string][]byte{},
-		waitCh: make(chan struct{}, 1), thumbVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}, taken: map[int64]time.Time{}}
+		waitCh: make(chan struct{}, 1), thumbVer: map[string]string{}, previews: map[string][]byte{}, previewVer: map[string]string{}, crops: map[int64][]byte{}, conflictStore: map[int64]bool{}, failStatus: map[int64]int{}, taken: map[int64]time.Time{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/runner/rpc", f.auth(f.handleRPC))
 	mux.HandleFunc("/runner/ws", f.auth(f.handleWS))
 	mux.HandleFunc("/runner/wait", f.auth(f.handleWait))
 	mux.HandleFunc("/runner/thumb/", f.auth(f.handleThumb))
+	mux.HandleFunc("/runner/preview/", f.auth(f.handlePreview))
 	mux.HandleFunc("/runner/face/", f.auth(f.handleFace))
 	mux.HandleFunc("/dl/", f.handleDownload)
 	f.srv = httptest.NewServer(mux)
@@ -140,7 +144,7 @@ func (f *fakeWorker) now() int64 { return time.Now().UnixMilli() }
 // ---- seeding ----
 
 func newPhoto(id int64) *fPhoto {
-	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending"},
+	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending", "video": "pending"},
 		tries: map[string]int{}, after: map[string]int64{}, errs: map[string]string{}, perm: map[string]bool{}}
 }
 
@@ -162,6 +166,17 @@ func (f *fakeWorker) addRenderPhoto(id int64, original []byte) *fPhoto {
 	p := newPhoto(id)
 	p.thumb = "unsupported"
 	p.original, p.size, p.path = original, int64(len(original)), fmt.Sprintf("/Camera/IMG_%d.jpg", id)
+	f.photos[id] = p
+	return p
+}
+
+// addVideo is a video the Worker wants a poster, a preview and metadata of, with its original.
+func (f *fakeWorker) addVideo(id int64, original []byte) *fPhoto {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := newPhoto(id)
+	p.thumb, p.isVideo = "unsupported", true
+	p.original, p.size, p.path = original, int64(len(original)), fmt.Sprintf("/Camera/MOV_%d.mov", id)
 	f.photos[id] = p
 	return p
 }
@@ -422,7 +437,8 @@ func (f *fakeWorker) handleThumb(w http.ResponseWriter, r *http.Request) {
 				p = c
 			}
 		}
-		if p == nil || p.thumb != "unsupported" || p.state["render"] != "pending" || p.version != r.URL.Query().Get("version") {
+		waiting := p != nil && (p.state["render"] == "pending" && !p.isVideo || p.state["video"] == "pending" && p.isVideo)
+		if p == nil || p.thumb != "unsupported" || !waiting || p.version != r.URL.Query().Get("version") {
 			w.WriteHeader(409)
 			return
 		}
@@ -434,6 +450,30 @@ func (f *fakeWorker) handleThumb(w http.ResponseWriter, r *http.Request) {
 		f.thumbs[key], f.thumbVer[key] = body, p.version
 		io.WriteString(w, `{"ok":true}`)
 	}
+}
+
+// handlePreview takes the hover clip of a video that is being worked on.
+func (f *fakeWorker) handlePreview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/runner/preview/")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var p *fPhoto
+	for _, c := range f.photos {
+		if c.dropbox == id {
+			p = c
+		}
+	}
+	if r.Method != "PUT" || p == nil || !p.isVideo || p.state["video"] != "pending" || p.version != r.URL.Query().Get("version") {
+		w.WriteHeader(409)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	if len(body) < 12 || string(body[4:8]) != "ftyp" || r.Header.Get("Content-Type") != "video/mp4" {
+		w.WriteHeader(400)
+		return
+	}
+	f.previews[id], f.previewVer[id] = body, p.version
+	io.WriteString(w, `{"ok":true}`)
 }
 
 func (f *fakeWorker) handleFace(w http.ResponseWriter, r *http.Request) {
@@ -467,7 +507,7 @@ func (f *fakeWorker) handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Write(p.original)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(p.original)) // with Range, as Dropbox does
 }
 
 // ---- the protocol ----
@@ -562,10 +602,13 @@ func (f *fakeWorker) queued(p *fPhoto, kind string) bool {
 	if p.state[kind] != "pending" {
 		return false
 	}
-	if kind == "render" {
-		return p.thumb == "unsupported"
+	switch kind {
+	case "render":
+		return p.thumb == "unsupported" && !p.isVideo
+	case "video":
+		return p.isVideo
 	}
-	return p.thumb == "done"
+	return p.thumb == "done" && !p.isVideo
 }
 
 func (f *fakeWorker) claim(a map[string]any) map[string]any {
@@ -622,7 +665,7 @@ func (f *fakeWorker) claim(a map[string]any) map[string]any {
 			}
 			p.after[kind] = t + l
 			it := map[string]any{"kind": kind, "photo_id": p.id, "dropbox_id": p.dropbox, "version": p.version, "attempt": p.tries[kind], "lease_until": t + l}
-			if kind == "render" {
+			if kind == "render" || kind == "video" {
 				it["path"], it["size"] = p.path, p.size
 			} else {
 				it["width"], it["height"] = nil, nil
@@ -871,6 +914,25 @@ func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 		p.meta = a
 		p.thumb, p.state["render"] = "done", "done"
 		f.wakeLocked()
+		return map[string]any{}, nil
+	case "video":
+		p, e := f.current("video", a)
+		if e != nil {
+			return nil, e
+		}
+		for _, s := range []string{"lg", "sm"} {
+			if f.thumbVer[p.dropbox+"/"+s] != p.version {
+				return nil, fail("invalid", "the "+s+" thumbnail is not uploaded")
+			}
+		}
+		if a["preview"] == true && f.previewVer[p.dropbox] != p.version {
+			return nil, fail("invalid", "the preview is not uploaded")
+		}
+		if _, ok := a["recorded"]; ok && f.refuseMeta {
+			return nil, fail("invalid", "recorded: not a plausible date")
+		}
+		p.meta = a
+		p.thumb, p.state["video"] = "done", "done"
 		return map[string]any{}, nil
 	case "faces":
 		p, e := f.current("faces", a)

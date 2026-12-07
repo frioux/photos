@@ -11,6 +11,7 @@ import { choosePicture } from "./merge";
 import { faceUrl, forgetPeople, loadPeople } from "./people";
 import { PersonList, SelectedPeople } from "./PeoplePicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
+import { clock } from "./format";
 import { go, navigate, useLocation } from "./router";
 import { FIELDS, SearchBox } from "./SearchBox";
 
@@ -40,22 +41,60 @@ let kept: { key: string; data: Loaded; top: number; at: number; bin: number } | 
 
 const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
 
+// Only one video plays its hover preview at a time: a tile that starts one stops the one before.
+let stopPreview: (() => void) | null = null;
+const HOVER_MS = 150;
+// A preview is for a mouse over a tile: never on a touch screen, and not for people who ask for less motion.
+const hoverable = () => matchMedia("(hover: hover) and (pointer: fine)").matches && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 // While choosing photos a tap marks the tile instead of opening the photo.
 function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
   photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; onOpen: (from: DOMRect) => void;
 }) {
-  const pic = photo.kind === "photo" && photo.thumbState === "done";
+  const pic = photo.thumbState === "done";
+  const video = photo.kind === "video";
+  const [previewing, setPreviewing] = useState(false);
+  const timer = useRef(0);
+  const off = useRef(() => {
+    clearTimeout(timer.current);
+    setPreviewing(false);
+  }).current;
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+    if (stopPreview === off) stopPreview = null;
+  }, []);
+  const enter = () => {
+    if (!video || !photo.preview || !hoverable()) return;
+    clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      stopPreview?.();
+      stopPreview = off;
+      setPreviewing(true);
+    }, HOVER_MS);
+  };
   return (
     <button
       class={`tile${on ? " on" : ""}`} style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}
-      aria-pressed={choosing ? on : undefined}
+      aria-pressed={choosing ? on : undefined} onMouseEnter={enter} onMouseLeave={off}
     >
       {pic ? (
         <img src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/sm`} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
       ) : (
-        <span class="ph">{photo.kind === "video" ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
+        <span class="ph">{video ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
       )}
-      {photo.kind === "video" && <span class="badge">&#9654; video</span>}
+      {previewing && (
+        <video
+          src={`/thumb/${photo.dropboxId}/${photo.thumbVersion}/preview`} muted loop playsInline autoplay preload="auto" disablePictureInPicture
+          ref={(v) => {
+            if (v) {
+              v.muted = true;
+              void v.play().catch(() => undefined);
+            }
+          }}
+          onError={off}
+        />
+      )}
+      {video && <span class="badge">&#9654; {photo.duration !== null ? clock(photo.duration) : "video"}</span>}
       {on && <span class="badge tick">&#10003;</span>}
     </button>
   );

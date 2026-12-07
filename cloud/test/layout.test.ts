@@ -6,7 +6,7 @@ import { firstVisible, layout, ratio } from "../src/client/layout";
 const box = (p: PhotoRow) => ({ sortAt: p.sortAt, ratio: ratio(p) });
 const photo = (id: number, sortAt: string, width: number | null = 4000, height: number | null = 3000): PhotoRow => ({
   id, dropboxId: `id:${id}`, thumbVersion: "v1", path: `/${id}.jpg`, kind: "photo", size: 1, sortAt, takenAt: sortAt, takenSource: "media_info",
-  width, height, thumbState: "done", metaState: "done", faceState: "pending",
+  width, height, duration: null, preview: false, thumbState: "done", metaState: "done", faceState: "pending",
 });
 
 describe("the justified grid", () => {

@@ -15,6 +15,7 @@ import (
 	"github.com/frioux/photos/runner/internal/decode"
 	"github.com/frioux/photos/runner/internal/mirror"
 	"github.com/frioux/photos/runner/internal/render"
+	"github.com/frioux/photos/runner/internal/video"
 )
 
 // item is one claimed piece of work.
@@ -161,6 +162,8 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 	switch it.Kind {
 	case "render":
 		err = r.render(ctx, it)
+	case "video":
+		err = r.video(ctx, it)
 	case "faces":
 		ids, err = r.faces(ctx, it)
 	default:
@@ -170,7 +173,7 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 	case err == nil:
 		h.settle()
 		return done, ids, nil
-	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render":
+	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render" && it.Kind != "video":
 		h.settle()
 		return dropped, nil, err // stale: the Worker has moved on
 	case errors.Is(context.Cause(ctx), errStaleClaim):
@@ -310,6 +313,115 @@ func (r *Runner) render(ctx context.Context, it item) error {
 	r.log.Info("rendered", "photo", it.PhotoID, "bytes", it.Size, "fetch_ms", fetch.Milliseconds(), "render_ms", rendered.Milliseconds(), "upload_ms", time.Since(t0).Milliseconds(),
 		"lg", len(lg), "sm", len(sm))
 	return nil
+}
+
+// ---- video ----
+
+// The poster is fitted into the same boxes as a photo's thumbnails.
+var posterBox = map[string]int{"lg": render.Lg.LongEdge, "sm": render.Sm.LongEdge}
+
+// video makes a poster at both thumbnail sizes, a hover preview clip and the metadata of a video, reading the
+// original over its Dropbox link (ffmpeg seeks with Range; the file is never downloaded whole).
+func (r *Runner) video(ctx context.Context, it item) error {
+	var link struct {
+		URL string `json:"url"`
+	}
+	if err := r.cloud.Call(ctx, "OriginalLink", map[string]any{"photo_id": it.PhotoID}, &link); err != nil {
+		if cloud.IsCode(err, "not_found") {
+			return permanent("the file is gone from Dropbox: %v", err)
+		}
+		return err
+	}
+	select {
+	case r.cpu <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	t0 := time.Now()
+	var info video.Info
+	var lg, sm, clip []byte
+	var previewErr error
+	err := func() error {
+		defer func() { <-r.cpu }()
+		var err error
+		if info, err = video.Probe(ctx, link.URL); err != nil {
+			if strings.Contains(err.Error(), "no video stream") {
+				return permanent("not a video: %v", err)
+			}
+			return fmt.Errorf("probe: %w", err)
+		}
+		if lg, err = video.Poster(ctx, link.URL, info, posterBox["lg"], posterBox["lg"]); err != nil {
+			return fmt.Errorf("poster: %w", err)
+		}
+		if sm, err = video.Poster(ctx, link.URL, info, posterBox["sm"], posterBox["sm"]); err != nil {
+			return fmt.Errorf("poster: %w", err)
+		}
+		// The poster is what matters: a clip that cannot be made leaves a video without a hover preview.
+		if clip, previewErr = video.Preview(ctx, link.URL, info); previewErr != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	made := time.Since(t0)
+	if previewErr != nil {
+		r.log.Warn("no preview clip", "photo", it.PhotoID, "err", previewErr)
+		clip = nil
+	}
+
+	t0 = time.Now()
+	if err := r.cloud.PutThumb(ctx, it.DropboxID, "lg", it.Version, lg); err != nil {
+		return fmt.Errorf("upload lg: %w", err)
+	}
+	if err := r.cloud.PutThumb(ctx, it.DropboxID, "sm", it.Version, sm); err != nil {
+		return fmt.Errorf("upload sm: %w", err)
+	}
+	if clip != nil {
+		if err := r.cloud.PutPreview(ctx, it.DropboxID, it.Version, clip); err != nil {
+			return fmt.Errorf("upload preview: %w", err)
+		}
+	}
+	args := videoFinish(it, info, clip != nil)
+	err = r.cloud.Call(ctx, "Finish", args, nil)
+	if cloud.IsCode(err, "invalid") && (args["recorded"] != nil || args["duration"] != nil) {
+		// The files are in place; never lose them over a date or a length.
+		r.log.Warn("the Worker refused the metadata; finishing without it", "photo", it.PhotoID, "err", err)
+		delete(args, "recorded")
+		delete(args, "recorded_offset")
+		delete(args, "duration")
+		err = r.cloud.Call(ctx, "Finish", args, nil)
+	}
+	if err != nil {
+		return err
+	}
+	r.log.Info("video", "photo", it.PhotoID, "make_ms", made.Milliseconds(), "upload_ms", time.Since(t0).Milliseconds(),
+		"lg", len(lg), "sm", len(sm), "preview", len(clip))
+	return nil
+}
+
+// videoFinish is the Finish call for a video: its length, displayed size and recording time, as the camera's wall clock
+// with its zone when the file gave one, else as UTC with no zone.
+func videoFinish(it item, info video.Info, preview bool) map[string]any {
+	args := map[string]any{"kind": "video", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version,
+		"width": info.Width, "height": info.Height, "preview": preview}
+	if info.Duration != nil {
+		args["duration"] = *info.Duration
+	}
+	if !info.Recorded.IsZero() {
+		at := info.Recorded.UTC()
+		if info.RecordedZone {
+			at = info.Recorded
+		}
+		if s := at.Format("2006-01-02T15:04:05"); plausibleTime(s) {
+			args["recorded"] = s
+			if info.RecordedZone {
+				args["recorded_offset"] = at.Format("-07:00")
+			}
+		}
+	}
+	return args
 }
 
 // plausibleTime is what the Worker accepts as an EXIF date: between 1990 and 24 hours from now.

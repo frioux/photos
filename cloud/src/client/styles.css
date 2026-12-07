@@ -93,6 +93,7 @@ select.input { appearance: auto; }
   background: var(--card); cursor: pointer; color: var(--muted); font: inherit; font-size: 12px;
 }
 .tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; background: #000; }
 .tile.on { outline: 3px solid var(--accent); outline-offset: -3px; }
 .tile .badge.tick { left: auto; right: 4px; }
 .tile .ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
@@ -116,9 +117,11 @@ select.input { appearance: auto; }
 .lightbox .stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; touch-action: manipulation; }
 .lightbox .pic { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .lightbox .picbox { position: relative; flex: none; }
+.lightbox .picbox video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; }
 .lightbox .picbox img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-select: none; }
 .lightbox .picbox .lg { opacity: 0; transition: opacity 0.2s ease-out; }
 .lightbox .picbox .lg.in { opacity: 1; }
+.lightbox .videonote { position: absolute; left: 0; right: 0; bottom: 56px; margin: 0; padding: 0 12px; text-align: center; font-size: 14px; text-shadow: 0 0 4px #000; }
 .lightbox .picnote { position: absolute; left: 0; right: 0; bottom: 8px; margin: 0; text-align: center; font-size: 13px; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) { .lightbox .picbox .lg { transition: none; } }
 .lightbox .muted { color: #bbb; }

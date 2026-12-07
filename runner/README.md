@@ -33,7 +33,7 @@ No camera RAW (the HEIC and image libraries have none). No Python at runtime.
 ### macOS (Apple Silicon, tested on M2 Pro)
 
 ```sh
-brew install go onnxruntime llama.cpp      # llama.cpp only for captions
+brew install go onnxruntime ffmpeg llama.cpp      # ffmpeg only for videos, llama.cpp only for captions
 cd runner && go build -o runner .
 ```
 
@@ -62,6 +62,11 @@ there with cgo (a Mac cross-build would need a glibc cross-compiler); the unit a
   reports CUDA 13.5, so CUDA 13.x libraries run.
 - The unit sets `ORT_LIB`, `LD_LIBRARY_PATH` (`ort` and `cuda` directories) and `PHOTOS_RUNNER_DATA`;
   by hand, export the same.
+- Videos (posters, hover previews, lengths and recording times) need `ffmpeg` and `ffprobe` with libx264 on the
+  `PATH`; they are the system's, not installed under `~/photos-runner`. On Nobara/Fedora: `sudo dnf install ffmpeg`
+  (Nobara has the full build; on plain Fedora enable RPM Fusion first, as `ffmpeg-free` has no libx264).
+  `linux-setup.sh` checks for them and says so if they are missing. Without them the runner logs the install hint
+  once at start, does not claim `video` work and does everything else.
 - Captions need a CUDA `llama-server` (`-DGGML_CUDA=on`, `-llama-server /path`); not installed there.
 
 The runner picks CUDA on Linux and falls back to CPU if the CUDA provider fails to initialise

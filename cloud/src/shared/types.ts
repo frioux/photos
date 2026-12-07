@@ -49,12 +49,12 @@ export type WorkState = "pending" | "done" | "failed" | "unsupported";
 export interface FailedItem {
   id: number;
   path: string;
-  stage: "thumbnail" | "metadata" | "render" | "faces" | "captions";
+  stage: "thumbnail" | "metadata" | "render" | "video" | "faces" | "captions";
   error: string;
 }
 
 // The work the runner claims. `reassign` is library-wide; the others are per photo.
-export type WorkKind = "render" | "faces" | "reassign";
+export type WorkKind = "render" | "video" | "faces" | "reassign";
 
 // Photos of one kind of work: ready to be claimed, leased to the runner, waiting for a retry, and failed for good.
 export interface QueueDepth {
@@ -169,6 +169,10 @@ export interface PhotoRow {
   takenSource: string | null;
   width: number | null;
   height: number | null;
+  // Seconds, for a video whose file has been read; null when unknown (always for a photo).
+  duration: number | null;
+  // /thumb/<dropboxId>/<thumbVersion>/preview is a short muted clip of the video.
+  preview: boolean;
   thumbState: WorkState;
   metaState: WorkState;
   faceState: WorkState;

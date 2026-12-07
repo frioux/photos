@@ -30,6 +30,10 @@ and Cloudflare container.
     SigLIP 2 through `yalue/onnxruntime_go` (cgo, needs `libonnxruntime` installed), HEIC through
     `gen2brain/heic`, and captions through a `llama-server` child process as podpipes does. On the Mac the
     face models are fastest on CoreML (NeuralNetwork format) and SigLIP on CPU. Linux with CUDA is not yet tried.
+  - Videos: `ffmpeg` and `ffprobe` (with libx264) are the runner's one system dependency besides `libonnxruntime`
+    (`brew install ffmpeg`; `sudo dnf install ffmpeg` on Nobara). The `video` kind makes the poster (the video's
+    thumbnails), a three-second muted hover clip (`thumbs/{id}/preview.mp4`, served with Range), the length and the
+    recording time, reading the Dropbox temporary link directly. A runner without ffmpeg does not claim `video`.
   - Gemma 4 thinks by default: caption requests need `"chat_template_kwargs":{"enable_thinking":false}`.
 - A Raspberry Pi on the LAN wakes the runner's machine (`service/pi/`, podpipes' script unchanged): it holds a WebSocket
   to the Worker's `GET /wake` (own `WAKE_TOKEN`), and the `Library` pushes `{"wake":true,"reason"}` when the runner is

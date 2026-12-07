@@ -6,7 +6,7 @@ import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library, type PhotoFilter } from "./library";
-import { faceCrop, runnerAuthorized, runnerFacePut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
+import { faceCrop, runnerAuthorized, runnerFacePut, runnerPreviewPut, runnerRpc, runnerSocket, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
 import { dropboxWebhook } from "./webhook";
 
 export { Directory, Library };
@@ -171,7 +171,8 @@ route("GET", "/api/photos/(\\d+)", async (request, env, [id]) => {
   return json(photo);
 });
 
-// Dropbox links last four hours and are made per click; a redirect is never cached.
+// Dropbox links last four hours; a redirect is never cached by the browser, so a video that is played and sought in
+// asks here for each range, and the Library hands out the link it made a few minutes ago (see `originalLink`).
 route("GET", "/api/photos/(\\d+)/original", async (request, env, [id]) => {
   await requireUser(request, env);
   const r = await library(env).originalLink(Number(id));
@@ -200,6 +201,54 @@ route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/(sm|lg)", async (request, env, 
     throw fail(404, "no thumbnail");
   }
   return new Response(object.body, { headers: { ...headers, "Content-Type": "image/jpeg", "Content-Length": String(object.size) } });
+});
+
+// The hover preview of a video: a short MP4, named and versioned like a thumbnail. Browsers (iOS Safari always) fetch
+// video in ranges, so `Range` is answered: 206 with Content-Range, 416 when no byte of it exists, and the whole clip when
+// the header is not a single byte range.
+route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/preview", async (request, env, [dropboxId, version]) => {
+  await requireUser(request, env);
+  const etag = `"${version}-preview"`;
+  const headers = {
+    ETag: etag, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
+    "Accept-Ranges": "bytes", "Content-Type": "video/mp4",
+  };
+  const wanted = request.headers.get("If-None-Match")?.split(",").map((t) => t.trim().replace(/^W\//, ""));
+  if (wanted?.includes(etag) || wanted?.includes("*")) return new Response(null, { status: 304, headers });
+  const key = `thumbs/${dropboxId}/preview.mp4`;
+  const head = await env.BUCKET.head(key);
+  if (!head || head.customMetadata?.version !== version) throw fail(404, "no preview");
+  const total = head.size;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("Range")?.trim() ?? "");
+  if (!m || (m[1] === "" && m[2] === "")) {
+    const object = await env.BUCKET.get(key);
+    if (!object || object.customMetadata?.version !== version) {
+      await object?.body.cancel();
+      throw fail(404, "no preview");
+    }
+    return new Response(object.body, { headers: { ...headers, "Content-Length": String(object.size) } });
+  }
+  // bytes=a-b, bytes=a- and bytes=-n (the last n bytes).
+  let start: number;
+  let end: number;
+  if (m[1] === "") {
+    const n = Number(m[2]);
+    start = Math.max(total - n, 0);
+    end = total - 1;
+    if (n === 0) start = total; // asks for nothing: unsatisfiable
+  } else {
+    start = Number(m[1]);
+    end = m[2] === "" ? total - 1 : Math.min(Number(m[2]), total - 1);
+  }
+  if (start >= total || end < start) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}`, "Accept-Ranges": "bytes" } });
+  const object = await env.BUCKET.get(key, { range: { offset: start, length: end - start + 1 } });
+  if (!object || object.customMetadata?.version !== version || !("body" in object)) {
+    throw fail(404, "no preview");
+  }
+  return new Response(object.body, {
+    status: 206,
+    headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${total}`, "Content-Length": String(end - start + 1) },
+  });
 });
 
 // Face crops, like thumbnails, come from R2 for any signed-in user.
@@ -328,6 +377,7 @@ route("GET", "/runner/wait", runnerWait);
 route("GET", "/wake", wakeRoute);
 route("GET", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbGet);
 route("PUT", "/runner/thumb/(id:[\\w-]{1,200})/(sm|lg)", runnerThumbPut);
+route("PUT", "/runner/preview/(id:[\\w-]{1,200})", runnerPreviewPut);
 route("PUT", "/runner/face/(\\d{1,15})", runnerFacePut);
 
 route("GET", "/api/exclude-prefixes", async (request, env) => {

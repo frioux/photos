@@ -5,6 +5,8 @@ import { fail, library, readBytes, readText, type Env } from "./http";
 const MAX_LG = 8 * 1024 * 1024;
 const MAX_SM = 2 * 1024 * 1024;
 const MAX_CROP = 256 * 1024;
+// A hover preview: about three seconds, 320 pixels wide.
+const MAX_PREVIEW = 4 * 1024 * 1024;
 // A call's JSON: the biggest is the faces of one photo (200 faces, 2.7 KB each as base64).
 const MAX_RPC = 4 * 1024 * 1024;
 
@@ -84,6 +86,19 @@ export async function runnerThumbPut(request: Request, env: Env, [dropboxId, siz
   const bytes = await readBytes(request, size === "lg" ? MAX_LG : MAX_SM);
   jpeg(bytes);
   await env.BUCKET.put(thumbKey(dropboxId, size), bytes, { httpMetadata: { contentType: "image/jpeg" }, customMetadata: { version } });
+  return Response.json({ ok: true });
+}
+
+// PUT /runner/preview/<dropbox id>?version=<version from Claim>: the hover clip of a video the runner is working on, an
+// MP4 (an `ftyp` box first). The poster goes by /runner/thumb.
+export async function runnerPreviewPut(request: Request, env: Env, [dropboxId]: string[]): Promise<Response> {
+  const version = new URL(request.url).searchParams.get("version") ?? "";
+  const wanted = await library(env).renderTarget(dropboxId);
+  if (wanted === null) throw fail(409, "this video is not waiting for its preview");
+  if (wanted !== version) throw fail(409, "the video has new content: claim it again");
+  const bytes = await readBytes(request, MAX_PREVIEW);
+  if (bytes.length < 12 || String.fromCharCode(...bytes.subarray(4, 8)) !== "ftyp") throw fail(400, "not an MP4");
+  await env.BUCKET.put(`thumbs/${dropboxId}/preview.mp4`, bytes, { httpMetadata: { contentType: "video/mp4" }, customMetadata: { version } });
   return Response.json({ ok: true });
 }
 

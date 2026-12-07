@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/frioux/photos/runner/internal/cluster"
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/runloop"
+	"github.com/frioux/photos/runner/internal/video"
 )
 
 // detector adapts a face engine to the run loop. The engine is loaded when first used and can be
@@ -69,7 +71,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("run", &c)
 	cloudURL := fs.String("cloud", "", "the Worker's base URL ($PHOTOS_CLOUD)")
-	kinds := fs.String("kinds", "render,faces,reassign", "kinds of work to do")
+	kinds := fs.String("kinds", "render,video,faces,reassign", "kinds of work to do (video needs ffmpeg and ffprobe with libx264, and is left out with a warning when they are missing)")
 	faceModel := fs.String("faces", "buffalo_l", "face model set ("+strings.Join(faces.Names(), ", ")+")")
 	batch := fs.Int("batch", 8, "items claimed at once")
 	lease := fs.Int("lease", 900, "seconds a claimed batch is leased for (60 to 3600); it must cover the batch")
@@ -115,7 +117,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg := runloop.Config{
-		Kinds: splitList(*kinds), Batch: *batch, LeaseSeconds: *lease, Workers: *workers, DataDir: c.dataDir,
+		Kinds: kindsWithTools(splitList(*kinds), video.Available, log), Batch: *batch, LeaseSeconds: *lease, Workers: *workers, DataDir: c.dataDir,
 		StopAfter: *stopAfter, ClusterAfter: *clusterAfter, ReindexFaces: *reindex,
 		SimilarityAfter: *similarityAfter, MergeThreshold: float32(*mergeAt), YieldToGames: *yield,
 		Window: time.Duration(*windowDays * float64(24*time.Hour)), DupSim: float32(*dupSim), ClusterK: *clusterK, ClusterMinSim: float32(*clusterMinSim),
@@ -165,6 +167,19 @@ func cmdRun(ctx context.Context, args []string) error {
 	}()
 	log.Info("running", "cloud", base, "kinds", cfg.Kinds, "data", c.dataDir, "window_days", *windowDays, "dup_sim", *dupSim, "cluster_k", *clusterK, "cluster_minsim", *clusterMinSim, "merge_threshold", *mergeAt)
 	return r.Run(ctx, hard)
+}
+
+// kindsWithTools drops the kinds whose tools are not installed, saying so once, so that the runner never claims
+// work it cannot do and still does everything else. Today that is video, which needs ffmpeg.
+func kindsWithTools(kinds []string, available func() error, log *slog.Logger) []string {
+	if !slices.Contains(kinds, "video") {
+		return kinds
+	}
+	if err := available(); err != nil {
+		log.Warn("not doing video work (posters, hover previews, lengths of videos); everything else goes on", "err", err)
+		return slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return k == "video" })
+	}
+	return kinds
 }
 
 // loadEnvFile fills in the environment from ~/.config/photos/env (KEY=value lines) for variables

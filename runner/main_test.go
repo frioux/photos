@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -70,5 +72,24 @@ func TestFacesEvalEndToEnd(t *testing.T) {
 	m := got.Models[0]
 	if got.Images != 12 || m.People != 4 || m.Faces != 12 || m.Top1.Accuracy != 1 || m.Clusters.Purity != 1 || m.Version == "" || m.Same.Mean < m.Diff.Mean+0.4 {
 		t.Fatalf("%+v", m)
+	}
+}
+
+func TestKindsWithoutFfmpegLeaveVideoOutAndSayWhy(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	kinds := []string{"render", "video", "faces", "reassign"}
+	if got := kindsWithTools(kinds, func() error { return errors.New("ffmpeg not found on PATH: install it") }, log); !reflect.DeepEqual(got, []string{"render", "faces", "reassign"}) {
+		t.Errorf("without ffmpeg: %v", got)
+	}
+	if !strings.Contains(logs.String(), "install it") || strings.Count(logs.String(), "\n") != 1 || !reflect.DeepEqual(kinds, []string{"render", "video", "faces", "reassign"}) {
+		t.Errorf("one line was expected, and the caller's list left alone: %q %v", logs.String(), kinds)
+	}
+	if got := kindsWithTools(kinds, func() error { return nil }, log); !reflect.DeepEqual(got, kinds) {
+		t.Errorf("with ffmpeg: %v", got)
+	}
+	// Nothing is asked of ffmpeg when video is not wanted.
+	if got := kindsWithTools([]string{"render"}, func() error { t.Error("checked"); return nil }, log); len(got) != 1 {
+		t.Errorf("%v", got)
 	}
 }

@@ -81,4 +81,9 @@ if [ ! -f cuda/.installed ] || [ "$(cat cuda/.installed)" != "$CUDA_PKGS" ]; the
 	echo "$CUDA_PKGS" > cuda/.installed
 fi
 rm -f dl/*.whl dl/*.tgz
+# Videos need the system's ffmpeg and ffprobe, with libx264 (not installed here: it needs root). Without them the
+# runner leaves video work to a runner that has them.
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264; then
+	echo "note: no ffmpeg with libx264 on the PATH, so videos get no poster or preview: sudo dnf install ffmpeg (RPM Fusion, if it is the stripped ffmpeg-free)"
+fi
 echo "setup ok"

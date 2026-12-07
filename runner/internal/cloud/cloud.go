@@ -269,18 +269,23 @@ func (c *Client) GetThumb(ctx context.Context, dropboxID, size string, limit int
 
 // PutThumb stores a rendered thumbnail for the photo version it was claimed at.
 func (c *Client) PutThumb(ctx context.Context, dropboxID, size, version string, jpeg []byte) error {
-	return c.put(ctx, "/runner/thumb/"+url.PathEscape(dropboxID)+"/"+size+"?version="+url.QueryEscape(version), jpeg)
+	return c.put(ctx, "/runner/thumb/"+url.PathEscape(dropboxID)+"/"+size+"?version="+url.QueryEscape(version), "image/jpeg", jpeg)
+}
+
+// PutPreview stores the hover clip (an MP4) of a video for the version it was claimed at.
+func (c *Client) PutPreview(ctx context.Context, dropboxID, version string, mp4 []byte) error {
+	return c.put(ctx, "/runner/preview/"+url.PathEscape(dropboxID)+"?version="+url.QueryEscape(version), "video/mp4", mp4)
 }
 
 // PutFace stores the crop of a face StoreFaces returned.
 func (c *Client) PutFace(ctx context.Context, faceID int64, jpeg []byte) error {
-	return c.put(ctx, fmt.Sprintf("/runner/face/%d", faceID), jpeg)
+	return c.put(ctx, fmt.Sprintf("/runner/face/%d", faceID), "image/jpeg", jpeg)
 }
 
-func (c *Client) put(ctx context.Context, path string, jpeg []byte) error {
+func (c *Client) put(ctx context.Context, path, contentType string, body []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, c.opt.CallTimeout)
 	defer cancel()
-	data, status, err := c.do(ctx, http.MethodPut, path, "image/jpeg", bytes.NewReader(jpeg), 1<<16)
+	data, status, err := c.do(ctx, http.MethodPut, path, contentType, bytes.NewReader(body), 1<<16)
 	if err != nil {
 		return err
 	}

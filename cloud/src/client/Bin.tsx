@@ -113,7 +113,7 @@ export function Bin({ user }: { user: User }) {
             <ul class="list">
               {photos.map((p) => (
                 <li key={p.id} class="item bin">
-                  {p.kind === "photo" && p.thumbState === "done" ? (
+                  {p.thumbState === "done" ? (
                     <img class="binthumb" src={`/thumb/${p.dropboxId}/${p.thumbVersion}/sm`} alt="" loading="lazy" draggable={false} />
                   ) : (
                     <span class="binthumb ph">{p.kind === "video" ? "video" : ""}</span>

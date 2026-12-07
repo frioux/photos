@@ -30,6 +30,8 @@ const TRASH_LIST_MAX = 500;
 const DELETE_BACKOFF = 60_000;
 const DELETE_BACKOFF_MAX = 60 * 60_000;
 // What the scan of the photos of a user's own states reads: not removed from Dropbox, not in the bin.
+const LINK_KEPT = 10 * 60_000;
+const LINKS_KEPT = 200;
 const SHOWN = "deleted_at IS NULL AND trashed_at IS NULL";
 const OAUTH_TTL = 10 * 60_000;
 const MAX_FAILURES = 5;
@@ -137,7 +139,7 @@ export interface PhotoFilter {
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
 type Stage = "sync" | "trash" | "delete" | "thumb" | "meta";
 
-const thumbKeys = (dropboxId: string) => [`thumbs/${dropboxId}/lg.jpg`, `thumbs/${dropboxId}/sm.jpg`];
+const thumbKeys = (dropboxId: string) => [`thumbs/${dropboxId}/lg.jpg`, `thumbs/${dropboxId}/sm.jpg`, `thumbs/${dropboxId}/preview.mp4`];
 
 const toPhoto = (r: Row): PhotoRow => ({
   id: r.id as number,
@@ -151,6 +153,8 @@ const toPhoto = (r: Row): PhotoRow => ({
   takenSource: (r.taken_source as string | null) ?? null,
   width: (r.width as number | null) ?? null,
   height: (r.height as number | null) ?? null,
+  duration: (r.duration as number | null) ?? null,
+  preview: r.preview === 1,
   thumbState: r.thumb_state as WorkState,
   metaState: r.meta_state as WorkState,
   faceState: r.face_state as WorkState,
@@ -223,6 +227,12 @@ export class Library extends DurableObject<Env> {
           render_tries INTEGER NOT NULL DEFAULT 0,
           render_after INTEGER NOT NULL DEFAULT 0,
           render_error TEXT,
+          video_state TEXT NOT NULL DEFAULT 'pending',
+          video_tries INTEGER NOT NULL DEFAULT 0,
+          video_after INTEGER NOT NULL DEFAULT 0,
+          video_error TEXT,
+          duration REAL,
+          preview INTEGER,
           face_tries INTEGER NOT NULL DEFAULT 0,
           face_after INTEGER NOT NULL DEFAULT 0,
           face_error TEXT,
@@ -248,6 +258,10 @@ export class Library extends DurableObject<Env> {
         // The runner's work (see work.ts): the state, tries, wait and error of each kind.
         ["render_state", "TEXT NOT NULL DEFAULT 'pending'"], ["render_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["render_after", "INTEGER NOT NULL DEFAULT 0"], ["render_error", "TEXT"],
+        // A video's poster, hover preview and metadata are the runner's too: the same four columns, the length in
+        // seconds (unknown is NULL) and 1 when the preview clip is in R2. A row made before is 'pending': videos are queued.
+        ["video_state", "TEXT NOT NULL DEFAULT 'pending'"], ["video_tries", "INTEGER NOT NULL DEFAULT 0"],
+        ["video_after", "INTEGER NOT NULL DEFAULT 0"], ["video_error", "TEXT"], ["duration", "REAL"], ["preview", "INTEGER"],
         ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
         // The captions (see captions.ts): the same four columns, the model, and what it said (tags are JSON).
         ["caption_state", "TEXT NOT NULL DEFAULT 'pending'"], ["caption_tries", "INTEGER NOT NULL DEFAULT 0"],
@@ -293,7 +307,7 @@ export class Library extends DurableObject<Env> {
       }
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
-      if (attention && !String(attention.sql).includes("caption_state")) this.sql.exec("DROP INDEX photos_attention");
+      if (attention && !String(attention.sql).includes("video_state")) this.sql.exec("DROP INDEX photos_attention");
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
@@ -309,7 +323,7 @@ export class Library extends DurableObject<Env> {
         DROP INDEX IF EXISTS photos_states;
         DROP INDEX IF EXISTS photos_hash;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
-          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
+          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
         ${DATE_SOURCES.filter((n) => n !== "modified").map((n) => `CREATE INDEX IF NOT EXISTS photos_date_${n} ON photos (${DATE_COLUMN[n]} DESC, id DESC) WHERE deleted_at IS NULL AND ${DATE_COLUMN[n]} IS NOT NULL;`).join("\n")}
         ${WORK_INDEXES}
@@ -609,9 +623,9 @@ export class Library extends DurableObject<Env> {
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "error", "meta_error", "render_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
-         ${["meta_state", "face_state", "render_state", "caption_state"].map(redo).join(", ")},
-         ${["meta_tries", "meta_after", "render_tries", "render_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
+         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
+         ${["meta_state", "face_state", "render_state", "video_state", "caption_state"].map(redo).join(", ")},
+         ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
@@ -621,6 +635,7 @@ export class Library extends DurableObject<Env> {
       e.id, e.path_lower, e.path_display ?? e.path_lower, e.rev, e.content_hash ?? null, e.size, e.server_modified, e.client_modified ?? null,
       video ? "video" : "photo", video ? "unsupported" : "pending", gen ?? 0, dateFromName(e.path_lower),
     );
+    if (video) this.runnerWork = true; // its poster and preview are the runner's to make
     // A rename, or a new modified time, can change the date of a photo that has one (new content has none yet).
     const { at, source } = derived(this.dateOrder());
     const moved = `dropbox_id = ? AND taken_source IS NOT NULL AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`;
@@ -921,7 +936,9 @@ export class Library extends DurableObject<Env> {
          date_media_info = ?, date_filename = ?, date_exif_original = COALESCE(?, date_exif_original),
          date_exif_digitized = COALESCE(?, date_exif_digitized), date_exif_modified = COALESCE(?, date_exif_modified),
          exif_offset = COALESCE(?, exif_offset), date_gps = COALESCE(?, date_gps),
-         lat = COALESCE(?, lat), lon = COALESCE(?, lon), width = COALESCE(?, width), height = COALESCE(?, height)
+         lat = COALESCE(?, lat), lon = COALESCE(?, lon),
+         width = CASE WHEN kind = 'video' AND video_state = 'done' THEN width ELSE COALESCE(?, width) END,
+         height = CASE WHEN kind = 'video' AND video_state = 'done' THEN height ELSE COALESCE(?, height) END
        WHERE id = ? AND content_hash IS ?`,
       md.client_modified ?? null, fromInfo, dateFromName(r.path_lower as string), exif?.original ?? null, exif?.digitized ?? null, exif?.modified ?? null,
       exif?.offset ?? null, exif?.gps ?? null, place ? lat : null, place ? lon : null,
@@ -1662,19 +1679,23 @@ export class Library extends DurableObject<Env> {
       lastError: this.getState("last_error"),
       runner: this.runnerStatus(),
       waker: this.wakerStatus(),
-      queues: this.work.depths({ render: renderFailed, faces: counts.faces.failed ?? 0 }),
+      queues: this.work.depths({
+        render: renderFailed, faces: counts.faces.failed ?? 0,
+        video: this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND video_state = 'failed'`)[0].n as number,
+      }),
       people: this.faces.stats(),
       captions: this.captions.status(),
       rates: { thumbs: this.rate("thumb"), meta: this.rate("meta") },
       failed: this.rows(
-        `SELECT id, path_display, thumb_state, meta_state, render_state, face_state, caption_state, error, meta_error, render_error, face_error, caption_error FROM photos
-         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
+        `SELECT id, path_display, thumb_state, meta_state, render_state, video_state, face_state, caption_state, error, meta_error, render_error, video_error, face_error, caption_error FROM photos
+         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
          ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
         ...(r.thumb_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "thumbnail" as const, error: (r.error as string | null) ?? "failed" }] : []),
         ...(r.meta_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "metadata" as const, error: (r.meta_error as string | null) ?? "failed" }] : []),
         ...(r.render_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "render" as const, error: (r.render_error as string | null) ?? "failed" }] : []),
+        ...(r.video_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "video" as const, error: (r.video_error as string | null) ?? "failed" }] : []),
         ...(r.face_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "faces" as const, error: (r.face_error as string | null) ?? "failed" }] : []),
         ...(r.caption_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "captions" as const, error: (r.caption_error as string | null) ?? "failed" }] : []),
       ]).slice(0, FAILED_LISTED),
@@ -1695,6 +1716,10 @@ export class Library extends DurableObject<Env> {
          render_tries = CASE WHEN render_state = 'failed' THEN 0 ELSE render_tries END,
          render_after = CASE WHEN render_state = 'failed' THEN 0 ELSE render_after END,
          render_state = CASE WHEN render_state = 'failed' THEN 'pending' ELSE render_state END,
+         video_error = CASE WHEN video_state = 'failed' THEN NULL ELSE video_error END,
+         video_tries = CASE WHEN video_state = 'failed' THEN 0 ELSE video_tries END,
+         video_after = CASE WHEN video_state = 'failed' THEN 0 ELSE video_after END,
+         video_state = CASE WHEN video_state = 'failed' THEN 'pending' ELSE video_state END,
          face_error = CASE WHEN face_state = 'failed' THEN NULL ELSE face_error END,
          face_tries = CASE WHEN face_state = 'failed' THEN 0 ELSE face_tries END,
          face_after = CASE WHEN face_state = 'failed' THEN 0 ELSE face_after END,
@@ -1703,7 +1728,7 @@ export class Library extends DurableObject<Env> {
          caption_tries = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_tries END,
          caption_after = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_after END,
          caption_state = CASE WHEN caption_state = 'failed' THEN 'pending' ELSE caption_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
     );
     const changed = this.rows("SELECT changes() AS n")[0].n as number;
     if (changed) this.nudgeRunner();
@@ -1855,12 +1880,24 @@ export class Library extends DurableObject<Env> {
   }
 
   // A fresh Dropbox link for the original, for the worker to redirect to.
+  // A player asks for every range of a video in its own request: a video's link (of its current content) is kept for
+  // LINK_KEPT, so that does not call Dropbox each time. A photo's is made per click.
+  private links = new Map<string, { link: string; until: number }>();
+
   async originalLink(id: number): Promise<{ link: string } | { status: 404 | 503; error: string }> {
-    const r = this.rows(`SELECT dropbox_id FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
+    const r = this.rows(`SELECT dropbox_id, rev, kind FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
     const dropbox = r ? await this.dropbox() : null;
     if (!r || !dropbox) return { status: 404, error: "photo not found" };
+    const key = `${id}:${String(r.rev)}`;
+    const kept = r.kind === "video" ? this.links.get(key) : undefined;
+    if (kept && kept.until > Date.now()) return { link: kept.link };
     try {
-      return { link: await dropbox.temporaryLink(r.dropbox_id as string) };
+      const link = await dropbox.temporaryLink(r.dropbox_id as string);
+      const now = Date.now();
+      for (const [k, v] of this.links) if (v.until <= now) this.links.delete(k);
+      if (this.links.size >= LINKS_KEPT) this.links.delete(this.links.keys().next().value as string);
+      if (r.kind === "video") this.links.set(key, { link, until: now + LINK_KEPT });
+      return { link };
     } catch (e) {
       if (e instanceof RateLimited) return { status: 503, error: e.message };
       if (e instanceof ApiFailure && e.status === 409) return { status: 404, error: "the file is no longer in Dropbox" };

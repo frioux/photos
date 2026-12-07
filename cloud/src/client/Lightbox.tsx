@@ -47,7 +47,8 @@ const ZOOM_MS = 220;
 // boxes (`children`, laid over the whole box) cover exactly the same rectangle. The small thumbnail (the grid's own
 // URL, so already cached) is the lower layer and shows at once, scaled up; the large one fades in over it when it
 // has loaded. The component is keyed by photo, so a load that finishes after moving on lands on nothing. `from` is
-// the grid tile's rectangle: the first picture grows out of it.
+// the grid tile's rectangle: the first picture grows out of it. A video is the same box with its player over the
+// posters (which are not there while the runner has not made them); a file the browser cannot play leaves the poster and a note.
 function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string; from: DOMRect | null; children: ComponentChildren }) {
   const holder = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -56,6 +57,21 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
   // The small thumbnail's own shape, for a photo whose size is not known (or is stored unrotated).
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
   const [state, setState] = useState<"loading" | "loaded" | "failed">("loading");
+  const video = photo.kind === "video";
+  const poster = photo.thumbState === "done";
+  const [unplayable, setUnplayable] = useState(false);
+  const player = useRef<HTMLVideoElement | null>(null);
+  // Moving on or closing stops the video and lets go of its download.
+  useEffect(
+    () => () => {
+      const v = player.current;
+      if (!v) return;
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     const el = holder.current!;
@@ -66,7 +82,7 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
     return () => ro.disconnect();
   }, []);
 
-  const size = natural ? fitBox(natural.w, natural.h, avail.w, avail.h) : fitBox(photo.width ?? 4, photo.height ?? 3, avail.w, avail.h);
+  const size = natural ? fitBox(natural.w, natural.h, avail.w, avail.h) : fitBox(photo.width ?? (video ? 16 : 4), photo.height ?? (video ? 9 : 3), avail.w, avail.h);
   // With no stored size the box is 4:3 until the small image loads, so the faces wait for the real shape.
   const shaped = natural !== null || (!!photo.width && !!photo.height);
 
@@ -90,20 +106,40 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
     <div class="pic" ref={holder}>
       {size && (
         <div class="picbox" ref={box} style={{ width: `${size.w}px`, height: `${size.h}px` }}>
-          <img
-            class="sm" src={thumbUrl(photo, "sm")} alt="" draggable={false}
-            onLoad={(e) => {
-              const i = e.currentTarget as HTMLImageElement;
-              if (i.naturalWidth && i.naturalHeight) setNatural({ w: i.naturalWidth, h: i.naturalHeight });
-            }}
-          />
-          {state !== "failed" && (
+          {poster && (
+            <img
+              class="sm" src={thumbUrl(photo, "sm")} alt="" draggable={false}
+              onLoad={(e) => {
+                const i = e.currentTarget as HTMLImageElement;
+                if (i.naturalWidth && i.naturalHeight) setNatural({ w: i.naturalWidth, h: i.naturalHeight });
+              }}
+            />
+          )}
+          {poster && state !== "failed" && (
             <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
+          )}
+          {video && !unplayable && (
+            <video
+              ref={(v) => void (v && (player.current = v))} controls playsInline preload="metadata" poster={poster ? thumbUrl(photo, "lg") : undefined} src={`/api/photos/${photo.id}/original`}
+              aria-label={alt} onError={() => setUnplayable(true)}
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget as HTMLVideoElement;
+                if (!natural && !photo.width && v.videoWidth && v.videoHeight) setNatural({ w: v.videoWidth, h: v.videoHeight });
+              }}
+            />
           )}
           {shaped && children}
         </div>
       )}
-      {state === "failed" && <p class="muted picnote">The large version did not load.</p>}
+      {poster && state === "failed" && <p class="muted picnote">The large version did not load.</p>}
+      {unplayable && (
+        <p class="muted videonote">
+          This browser can't play this video.{" "}
+          <a href={`/api/photos/${photo.id}/original`} target="_blank" rel="noopener">
+            Open original
+          </a>
+        </p>
+      )}
     </div>
   );
 }
@@ -213,7 +249,7 @@ export function Lightbox(props: {
 
   // Warm the neighbours' large images.
   useEffect(() => {
-    for (const p of [prev, next]) if (p && p.kind === "photo" && p.thumbState === "done") new Image().src = thumbUrl(p, "lg");
+    for (const p of [prev, next]) if (p && p.thumbState === "done") new Image().src = thumbUrl(p, "lg");
   }, [prev?.id, next?.id]);
 
   // Puts this photo in the bin (the notice with Undo is the bin's), then shows the next one, else the previous one, else
@@ -234,8 +270,13 @@ export function Lightbox(props: {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "ArrowLeft" && prev) onMove(prev.id);
-      else if (e.key === "ArrowRight" && next) onMove(next.id);
+      // The arrows of a focused player seek in the video.
+      const inPlayer = e.target instanceof HTMLVideoElement;
+      if (e.key === "ArrowLeft" && prev) {
+        if (!inPlayer) onMove(prev.id);
+      } else if (e.key === "ArrowRight" && next) {
+        if (!inPlayer) onMove(next.id);
+      }
       else if (e.key === "Escape") onClose();
       else if (edit && ["d", "Delete", "Backspace"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat) {
         // Not while typing, or on a control that the key means something to.
@@ -250,14 +291,19 @@ export function Lightbox(props: {
   }, [prev?.id, next?.id, onMove, onClose, id, edit, onRemoved]);
 
   const row = at >= 0 ? photos[at] : detail;
-  const showsImage = row && row.kind === "photo" && row.thumbState === "done";
+  const showsImage = row && (row.kind === "video" || row.thumbState === "done");
   const source = detail?.takenSource ? SOURCES[detail.takenSource] : null;
 
   return (
     <div class="lightbox" role="dialog" aria-modal="true">
       <div
         class="stage"
-        onTouchStart={(e) => (touch.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null)}
+        onTouchStart={(e) => {
+          touch.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+          // A drag along a video's own controls (its scrubber) is not a swipe to the next one.
+          const el = e.target instanceof HTMLVideoElement ? e.target : null;
+          if (el && touch.current && touch.current.y > el.getBoundingClientRect().bottom - 64) touch.current = null;
+        }}
         onTouchEnd={(e) => {
           const t = touch.current;
           touch.current = null;
@@ -290,7 +336,7 @@ export function Lightbox(props: {
             )}
           </Picture>
         ) : (
-          row && <p class="muted">{row.kind === "video" ? "Video: no preview. Open the original to play it." : "No preview available."}</p>
+          row && <p class="muted">No preview available.</p>
         )}
         {prev && (
           <button class="nav left" aria-label="Previous" onClick={() => onMove(prev.id)}>

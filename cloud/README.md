@@ -77,7 +77,7 @@ for now even when it is armed for later (a metadata retry, the caption cap's mid
 - Thumbnails: `files/get_thumbnail_batch` (content host), three photos per call, three calls at once (a 2048x1536 and a 640x480 JPEG each,
   by file id, `bestfit`), written to R2 as `thumbs/<dropbox id>/lg.jpg` and `sm.jpg`. A reply is capped at 6 MB (memory arithmetic in `library.ts`); a bigger
   one is retried one photo at a time. HEIC and RAW are tried too; files Dropbox cannot convert (and files over 20 MB, which
-  are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported`.
+  are not asked about) become `unsupported` with the reason in `error`, other failures `failed`. Videos are `unsupported` until the runner's `video` work gives them a poster (then `done`).
   The Worker never resizes anything.
 - Metadata: `files/get_metadata` with media info, sixteen files per unit, three at a time. Every source of a photo's date is
   stored beside the others, and `taken_at` / `taken_source` are derived from them (stored, because the timeline index reads

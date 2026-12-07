@@ -70,14 +70,15 @@ runner when claimed. Kinds:
 | kind | in the queue when | the runner does |
 | --- | --- | --- |
 | `render` | the photo is an image whose Dropbox thumbnail is `unsupported` (HEIC, RAW, over 20 MB, ...) | downloads the original, uploads `lg` and `sm` JPEGs, may report EXIF |
+| `video` | the file is a video (`mov`, `mp4`, `m4v`, `avi`) and its video work is `pending` | reads the original over its temporary link (ffmpeg seeks with Range, no whole download), uploads the poster as `lg` and `sm` JPEGs and a hover clip, reports length, size and recording time. Only a runner with ffmpeg asks for it |
 | `faces` | the photo has a thumbnail (`done`) and its faces are `pending` | reads the `lg` thumbnail, detects and embeds faces, uploads crops |
 | `reassign` | not a photo: library-wide, wanted after users correct faces | recomputes automatic assignments over everything it holds (below) |
 
-Videos are in no queue. A later kind (`embed`, image embeddings) will be one more entry of the same shape. Captions are not the runner's: the Worker makes them (see `README.md`).
+A later kind (`embed`, image embeddings) will be one more entry of the same shape. Captions are not the runner's: the Worker makes them (see `README.md`).
 
 ### `Claim`
 
-Args: `kinds` (array of `render`, `faces`, `reassign`; required, in the order you want them filled), `limit` (1 to 100,
+Args: `kinds` (array of `render`, `video`, `faces`, `reassign`; a runner without ffmpeg leaves `video` out; required, in the order you want them filled), `limit` (1 to 100,
 default 1: the total across kinds), `lease_s` (60 to 3600, default 600).
 
 Result: `{"items": [...], "next_at": 1767225600000 | null, "reassign_ready": false, "auto_merge": true}`.
@@ -95,6 +96,8 @@ period before a reassign pass ends); `null` when nothing is waiting for time. Sl
 ```json
 {"kind": "render", "photo_id": 12, "dropbox_id": "id:AbC", "path": "/Camera/IMG_1.HEIC", "size": 3145728,
  "version": "9f2c...", "attempt": 1, "lease_until": 1767225600000}
+{"kind": "video", "photo_id": 14, "dropbox_id": "id:GhI", "path": "/Camera/MOV_1.mov", "size": 52428800,
+ "version": "5b10...", "attempt": 1, "lease_until": 1767225600000}
 {"kind": "faces", "photo_id": 13, "dropbox_id": "id:DeF", "width": 4032, "height": 3024,
  "version": "77aa...", "attempt": 1, "lease_until": 1767225600000}
 {"kind": "reassign", "attempt": 1, "lease_until": 1767225600000}
@@ -108,7 +111,7 @@ A photo that was leased five times without ever getting a result or a `Fail` is 
 
 ### `Release` and `Extend`
 
-Both take `items`, a list of at most 100 claims named as in `Finish`: `{"kind": "render" | "faces", "photo_id": 12,
+Both take `items`, a list of at most 100 claims named as in `Finish`: `{"kind": "render" | "video" | "faces", "photo_id": 12,
 "attempt": 1, "version": "9f2c..."}` or `{"kind": "reassign", "attempt": 1}`. A claim that is no longer the current one
 (claimed again, the file changed, finished, no longer in the queue) is **not** an error of the call: it is listed in
 `stale` as `{"index": 2, "message": "..."}` (index into `items`) and the others are applied. A call whose `items` is empty
@@ -134,6 +137,22 @@ A failure counts the try and puts the photo back for a later try: after the 1st,
 and 125 minutes. The 5th failure, or `permanent: true` (the file is not an image, say), leaves it `failed`: it stays so,
 listed with its error on the status screen, until an editor or owner presses Retry (which resets the tries). A failed
 `reassign` waits the same way, capped at an hour, and is never given up.
+
+### `Finish` for `video`
+
+Upload the poster as both JPEGs (`PUT /runner/thumb/<id>/lg` and `sm`, as for `render`) and, if you made one, the clip
+(`PUT /runner/preview/<id>`), then call `Finish` with `kind: "video"`, `photo_id`, `attempt`, `version` and:
+
+| field | |
+| --- | --- |
+| `width`, `height` | Required. Pixels of the video **as displayed** (rotation applied). |
+| `duration` | Optional. Seconds. Unknown is left out, never 0. |
+| `preview` | Optional boolean. True when the clip was uploaded for this `version` (checked; else `invalid`). False or missing removes any clip of an earlier version of the file. |
+| `recorded`, `recorded_offset` | Optional. The recording time as `YYYY-MM-DDTHH:MM:SS`. With `recorded_offset` (`+HH:MM`) it is the camera's wall clock in that zone and ranks as an EXIF original date (stored in `date_exif_original` and `exif_offset`, only filling an empty one). Without it it is true UTC and is kept as the GPS time (`date_gps`). Between 1990 and tomorrow. |
+
+On success the video's thumbnail is `done` (the grid and lightbox show the poster), `duration` and `preview` are set and the
+date is derived again. A file ffmpeg cannot read is a `Fail` like any other: it is tried five times and then stays failed (the
+tile keeps the plain video badge). A video is never claimed while in the bin.
 
 ### `Finish` for `render`
 
@@ -216,7 +235,8 @@ it with `permanent`), `unavailable` (Dropbox is rate limiting; wait).
 | Route | |
 | --- | --- |
 | `GET /runner/thumb/<dropbox_id>/<sm\|lg>` | The stored thumbnail, `image/jpeg`; 404 if none. `<dropbox_id>` is the id as it came in the claim, `id:...`. |
-| `PUT /runner/thumb/<dropbox_id>/<sm\|lg>?version=<version>` | Stores a rendered thumbnail. Body is the JPEG. Only while the photo is claimed for `render` and `version` is its current one (else 409). `lg` at most 8 MiB, `sm` 2 MiB (413). |
+| `PUT /runner/thumb/<dropbox_id>/<sm\|lg>?version=<version>` | Stores a rendered thumbnail. Body is the JPEG. Only while the photo is claimed for `render` (or the video for `video`) and `version` is its current one (else 409). `lg` at most 8 MiB, `sm` 2 MiB (413). |
+| `PUT /runner/preview/<dropbox_id>?version=<version>` | Stores the hover clip of a video claimed for `video`: an MP4 (`ftyp` box first), at most 4 MiB (413), `thumbs/<id>/preview.mp4`. Else 409 (not waiting, or other content) or 400. Users get it at `GET /thumb/<id>/<version>/preview`, with Range. |
 | `PUT /runner/face/<face_id>` | Stores a face crop (about 160 px square, JPEG, at most 256 KiB), for a face `StoreFaces` returned (else 404). Stored as `faces/<face_id>.jpg`. |
 
 A PUT body must start with the JPEG magic `FF D8 FF` (else 400). Answers are `{"ok": true}`. Face crops are shown to
