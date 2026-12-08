@@ -32,7 +32,7 @@ function Chip({ children, onOpen, onRemove, removeLabel }: {
   );
 }
 
-// Browses the folders a level at a time; Add takes the folder you are in, and the row stays open to add another.
+// Browses the folders a level at a time; Add takes the folder you are in.
 function Folders({ excluded, onAdd }: { excluded: boolean; onAdd: (prefix: string) => void }) {
   const [at, setAt] = useState("");
   const [data, setData] = useState<FoldersResponse | null>(null);
@@ -99,8 +99,15 @@ export function Chips({ filters, onChange, pinned, sort = false, children }: {
   const people = usePeople();
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
   const close = () => setEditing(null);
-  const addPrefix = (prefix: string) => !filters.prefixes.includes(prefix) && set({ prefixes: [...filters.prefixes, prefix].slice(0, MAX_PREFIXES) });
-  const addPerson = (id: number) => !filters.people.includes(id) && set({ people: [...filters.people, id].slice(0, MAX_PEOPLE) });
+  // A pick is the end of an edit: the editor closes, as a search box does when you press Return.
+  const addPrefix = (prefix: string) => {
+    if (!filters.prefixes.includes(prefix)) set({ prefixes: [...filters.prefixes, prefix].slice(0, MAX_PREFIXES) });
+    close();
+  };
+  const addPerson = (id: number) => {
+    if (!filters.people.includes(id)) set({ people: [...filters.people, id].slice(0, MAX_PEOPLE) });
+    close();
+  };
   const { year, month } = shortcut(filters);
   const dates = year !== null ? (month === null ? String(year) : `${MONTHS[month - 1]} ${year}`) : filters.from || filters.to ? `${filters.from || "…"} to ${filters.to || "…"}` : "";
   const pickYear = (value: string) => (value ? set(span(Number(value), month)) : set({ from: "", to: "" }));
