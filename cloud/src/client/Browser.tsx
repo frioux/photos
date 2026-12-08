@@ -436,9 +436,11 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
       </header>
       <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
       <Chips filters={filters} onChange={setFilters} pinned={person} sort>
-        <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
-          Faces
-        </button>
+        {facesDefault && (
+          <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
+            Faces
+          </button>
+        )}
       </Chips>
       {selecting && !faces && (
         <div class="selbar">
