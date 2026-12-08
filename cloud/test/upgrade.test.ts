@@ -200,7 +200,7 @@ it("upgrades the deployed schema in place: the runner's columns, people and face
     expect(await claim("render")).toEqual(["id:heic"]);
     expect(await claim("faces")).toEqual(["id:done"]);
     expect(lib.status()).toMatchObject({ photos: 4, deleted: 1, queues: { render: { leased: 1, ready: 0 }, faces: { leased: 1, ready: 0 } }, runner: { online: false }, people: { faces: 0 } });
-    expect(lib.listPhotos({ prefix: null, cursor: null, limit: 10, people: [1] }).photos).toEqual([]);
+    expect(lib.listPhotos({ prefixes: null, cursor: null, limit: 10, people: [1] }).photos).toEqual([]);
 
     // Starting again on the upgraded database changes nothing.
     new Library(state, workerEnv);
@@ -307,7 +307,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
     for (let i = 0; i < 100 && rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'").length; i++) await new Promise((r) => setTimeout(r, 20));
     expect(rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'")).toEqual([]);
     expect(rows("SELECT COUNT(*) AS n FROM photo_text")).toEqual([{ n: 6 }]);
-    const found = (q: string) => lib.listPhotos({ prefix: null, cursor: null, limit: 10, q }).photos.map((p) => p.dropboxId);
+    const found = (q: string) => lib.listPhotos({ prefixes: null, cursor: null, limit: 10, q }).photos.map((p) => p.dropboxId);
     expect(found("italy")).toEqual(["id:clip", "id:heic", "id:p1"]); // the deleted one is in the index but not in results
     expect(found("spain img")).toEqual(["id:p2"]);
     // New rows are kept by the triggers from now on.

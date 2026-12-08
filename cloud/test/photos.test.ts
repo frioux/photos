@@ -794,6 +794,15 @@ describe("GET /api/photos", () => {
     expect(all.photos[0]).toMatchObject({ width: 400, height: 300, takenSource: "media_info", thumbState: "done", metaState: "done" });
     expect(ids(all)).toEqual(["b", "a"]);
   });
+
+  it("takes several prefixes, and lists the photos under any of them", async () => {
+    await dated();
+    const { cookie } = await signIn("Vi", "viewer");
+    expect(ids(await get("?prefix=/Home&prefix=/Trips/2019", cookie))).toEqual(["e", "b", "a"]);
+    expect(ids(await get("?prefix=/Trips/2019&prefix=/trips/2020", cookie))).toEqual(["d", "c", "b", "a"]);
+    expect(ids(await get("?prefix=/Home&prefix=/nowhere", cookie))).toEqual(["e"]);
+    expect(ids(await get("?prefix=/Home&prefix=/Trips&from=2020-01-01&to=2021-01-01", cookie))).toEqual(["d", "c"]);
+  });
 });
 
 describe("GET /api/photos/{id}", () => {

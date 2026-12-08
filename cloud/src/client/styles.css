@@ -169,8 +169,16 @@ select.input { appearance: auto; }
 .row .btn.small { flex: none; }
 .center-y { align-items: center; }
 .row .btn.clip { flex: 0 1 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); flex: none; }
-.chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px 0 6px; border-radius: 18px; border: 1px solid var(--border); background: var(--card); color: inherit; font: inherit; cursor: pointer; }
+.chips { position: relative; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); flex: none; }
+.chip { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 0 8px; border-radius: 18px; border: 1px solid var(--border); background: var(--card); color: inherit; font: inherit; cursor: pointer; max-width: 60vw; }
+.chip.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip.add { border-style: dashed; }
+.chip.sort { margin-left: auto; }
+.chip-body { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.chip-body > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-body .crop { flex: none; border-radius: 50%; }
+.chip-x { flex: none; min-width: 28px; padding: 0; border: 0; background: none; color: inherit; font: inherit; opacity: 0.7; cursor: pointer; }
+.chip-sep { min-height: 36px; padding: 0 2px; border: 0; background: none; color: inherit; font: inherit; font-size: 12px; letter-spacing: 0.04em; opacity: 0.65; cursor: pointer; }
 .seg { display: inline-flex; gap: 4px; margin-left: auto; }
 .list .item.folder .crop { margin-right: 4px; }
 
@@ -194,7 +202,6 @@ select.input { appearance: auto; }
 .search .input { font-size: 16px; min-width: 0; } /* 16px keeps iOS Safari from zooming the page when the box is focused */
 .search select.input { flex: none; width: auto; max-width: 40%; }
 .search input.input { flex: 1; }
-.tools { flex: none; display: flex; gap: 8px; padding: 6px calc(12px + var(--sar)) 6px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); }
 .selbar { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 8px calc(12px + var(--sar)) 8px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); max-height: 60vh; overflow-y: auto; }
 .pickbox { padding-top: 4px; }
 .lightbox .caption { margin: 2px 0; font-size: 15px; line-height: 1.35; }

@@ -2,12 +2,12 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import type { BulkRebuildResult, Change, FaceRef, MergeResult, MixedPerson, PeopleResponse, PersonSummary, RebuildResult, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Browser } from "./Browser";
-import { FilterPanel } from "./FilterPanel";
+import { Chips } from "./Chips";
 import { browseUrl, filterQuery, hasFilters, parseSearch, PEOPLE, PERSON } from "./filters";
 import type { Filters } from "./filters";
 import { PhotoViewer } from "./Lightbox";
 import { ChangePicture, clearNotice, differentPair, FaceButton, mergePair, offerUndo, percent, RebuildControl, Side, undoChange, useUndone } from "./merge";
-import { Crop, PersonList, SelectedPeople, useSimilar } from "./PeoplePicker";
+import { Crop, PersonList, useSimilar } from "./PeoplePicker";
 import { faceUrl, forgetPeople, loadPeople, personLabel } from "./people";
 import { go, navigate, useLocation } from "./router";
 import { SearchBox } from "./SearchBox";
@@ -210,13 +210,12 @@ export function PeopleScreen({ user }: { user: User }) {
           Timeline
         </a>
         <h1>People</h1>
-        <FilterPanel filters={filters} onChange={setFilters} />
         <a class="btn small" href="/account" onClick={go("/account")}>
           {user.name}
         </a>
       </header>
       <SearchBox filters={filters} fields={NAME_FIELDS} placeholder="Search by name, or in photos" onChange={setFilters} />
-      <SelectedPeople filters={filters} onChange={setFilters} />
+      <Chips filters={filters} onChange={setFilters} />
       <div class="scroll pad stack">
         {error && <p class="error">{error}</p>}
         {!data && error && (

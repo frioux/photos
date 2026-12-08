@@ -4,7 +4,7 @@ import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPL
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,7 +30,7 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefix: "/trips", people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
@@ -41,6 +41,14 @@ describe("browseUrl", () => {
     expect(parseSearch("?sort=nonsense", PHOTOS).filters.sort).toBe("taken");
     expect(apiQuery({ ...noFilters, sort: "filename" })).toContain("sort=filename");
     expect(apiQuery(noFilters)).not.toContain("sort");
+  });
+  it("repeats prefix for each folder, so the folders are an OR, and keeps eight of them", () => {
+    expect(browseUrl("/", PHOTOS, { ...noFilters, prefixes: ["/trips", "/Home"] }, false)).toBe("/?prefix=%2Ftrips&prefix=%2FHome");
+    expect(new URLSearchParams(apiQuery({ ...noFilters, prefixes: ["/trips", "/Home"] })).getAll("prefix")).toEqual(["/trips", "/Home"]);
+    expect(parseSearch("?prefix=/trips&prefix=/Home&prefix=", PHOTOS).filters.prefixes).toEqual(["/trips", "/Home"]);
+    expect(parseSearch("?prefix=/a&prefix=/a", PHOTOS).filters.prefixes).toEqual(["/a"]);
+    expect(parseSearch(`?${Array.from({ length: 12 }, (_, i) => `prefix=/f${i}`).join("&")}`, PHOTOS).filters.prefixes).toHaveLength(8);
+    expect(hasFilters({ ...noFilters, prefixes: ["/a"] })).toBe(true);
   });
   it("keeps mode=any only with two or more people", () => {
     expect(browseUrl("/", PHOTOS, { ...noFilters, people: [3], mode: "any" }, false)).toBe("/?people=3");

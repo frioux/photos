@@ -6,7 +6,8 @@ import type { DateSource } from "../shared/types";
 export interface Filters {
   from: string;
   to: string;
-  prefix: string;
+  // Folders; a photo in any of them matches (`prefix` repeats in the URL), as with `people` and "any".
+  prefixes: string[];
   // Person ids; `mode` says whether a photo needs all of them or any.
   people: number[];
   mode: "all" | "any";
@@ -46,6 +47,10 @@ export const PEOPLE: Defaults = { faces: false, in: "name" };
 
 const FIELDS = ["caption", "tags", "path", "name"] as const;
 
+// The most folders one search may be for.
+const MAX_PREFIXES = 8;
+const prefixes = (q: URLSearchParams) => [...new Set(q.getAll("prefix").filter(Boolean))].slice(0, MAX_PREFIXES);
+
 const DAY = /^\d{4}-\d\d-\d\d$/;
 // A real calendar day: 2019-13-01 and 2019-02-31 are not.
 const realDay = (s: string) => {
@@ -60,7 +65,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
   const field = q.get("in");
   return {
     filters: {
-      from: day("from"), to: day("to"), prefix: q.get("prefix") ?? "",
+      from: day("from"), to: day("to"), prefixes: prefixes(q),
       people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
@@ -79,7 +84,7 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   const q = new URLSearchParams();
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", f.to);
-  if (f.prefix) q.set("prefix", f.prefix);
+  for (const p of f.prefixes) q.append("prefix", p);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
   if (f.q.trim()) {
@@ -108,7 +113,7 @@ export function filterQuery(f: Filters, person?: number): string {
   const q = new URLSearchParams();
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", nextDay(f.to));
-  if (f.prefix) q.set("prefix", f.prefix);
+  for (const p of f.prefixes) q.append("prefix", p);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1) q.set("mode", f.mode);
   if (f.q.trim() && f.in !== "name") {
@@ -147,6 +152,6 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
   return { year: null, month: null };
 }
 
-// The filter panel's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefix || f.people.length || f.excluded);
-export const noFilters: Filters = { from: "", to: "", prefix: "", people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false };
+// The chips row's: the search box is its own control and is not one of them.
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.people.length || f.excluded);
+export const noFilters: Filters = { from: "", to: "", prefixes: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false };

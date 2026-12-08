@@ -1,7 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import type { PersonSummary, SimilarPerson } from "../shared/types";
 import { api } from "./api";
-import type { Filters } from "./filters";
 import { percent } from "./merge";
 import { faceUrl, loadPeople, personLabel } from "./people";
 
@@ -85,49 +84,6 @@ export function PersonList({ people, onPick, onNew, exclude = [], similar = [] }
         ))}
         {shown.length === 0 && <li class="muted">{q ? "Nobody by that name." : "No named people yet."}</li>}
       </ul>
-    </div>
-  );
-}
-
-// The people a search is for, as chips; shown under the header so the state is visible with the panel closed.
-export function SelectedPeople({ filters, onChange }: { filters: Filters; onChange: (f: Filters) => void }) {
-  const people = usePeople();
-  if (!filters.people.length) return null;
-  return (
-    <div class="chips" role="group" aria-label="People">
-      {filters.people.map((id) => {
-        const p = people?.find((x) => x.id === id);
-        return (
-          <button key={id} class="chip" onClick={() => onChange({ ...filters, people: filters.people.filter((x) => x !== id) })} aria-label={`Remove ${p ? personLabel(p) : "person"}`}>
-            <Crop id={p?.coverFaceId ?? null} size={24} />
-            <span>{p ? personLabel(p) : `#${id}`}</span>
-            <span aria-hidden="true">&times;</span>
-          </button>
-        );
-      })}
-      {filters.people.length > 1 && (
-        <span class="seg" role="group" aria-label="Match">
-          {(["all", "any"] as const).map((m) => (
-            <button key={m} class={`btn small${filters.mode === m ? " primary" : ""}`} aria-pressed={filters.mode === m} onClick={() => onChange({ ...filters, mode: m })}>
-              {m === "all" ? "All of them" : "Any of them"}
-            </button>
-          ))}
-        </span>
-      )}
-    </div>
-  );
-}
-
-// In the filter panel: pick the people to look for.
-export function PeoplePicker({ filters, onChange, pinned }: { filters: Filters; onChange: (f: Filters) => void; pinned?: number }) {
-  const people = usePeople();
-  if (people !== null && !people.some((p) => !p.hidden && p.name !== null)) return null;
-  return (
-    <div class="stack">
-      <h3>People</h3>
-      {people === null ? <p class="muted">Loading...</p> : (
-        <PersonList people={people} exclude={pinned === undefined ? filters.people : [...filters.people, pinned]} onPick={(p) => onChange({ ...filters, people: [...filters.people, p.id].slice(0, 10) })} />
-      )}
     </div>
   );
 }

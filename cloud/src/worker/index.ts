@@ -105,12 +105,12 @@ function peopleParam(value: string | null): number[] {
   return value.split(",").map(Number);
 }
 
-// The filter that photos, faces and people share, from the query string.
+// The filter that photos, faces and people share, from the query string. `prefix` may name up to eight folders.
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const person = q.get("person");
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
   return {
-    prefix: q.get("prefix") || null, from: q.get("from") || null, to: q.get("to") || null,
+    prefixes: q.getAll("prefix").filter(Boolean).slice(0, 8), from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
     person: person === null ? null : Number(person), excluded: q.get("excluded") === "1",
   };

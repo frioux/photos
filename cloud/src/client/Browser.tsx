@@ -2,16 +2,17 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { FilterPanel } from "./FilterPanel";
+import { Chips } from "./Chips";
 import { apiQuery, browseUrl, hasFilters, parseSearch, PERSON, PHOTOS } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
 import { choosePicture } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
-import { PersonList, SelectedPeople } from "./PeoplePicker";
+import { PersonList } from "./PeoplePicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { clock } from "./format";
+import { Popover } from "./Popover";
 import { go, navigate, useLocation } from "./router";
 import { FIELDS, SearchBox } from "./SearchBox";
 
@@ -147,6 +148,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
   const [open, setOpen] = useState(false);
+  const [menu, setMenu] = useState(false);
   const [view, setView] = useState({ width: 0, height: 0, top: back ? back.top : 0, offset: 0 });
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -403,34 +405,41 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     <div class="screen wide">
       <header class="bar">
         <h1>{title}</h1>
-        <FilterPanel filters={filters} onChange={setFilters} pinned={person} />
-        <a class="btn small" href="/people" onClick={go("/people")}>
-          People
-        </a>
-        <a class="btn small" href="/status" onClick={go("/status")}>
-          Status
-        </a>
-        <a class="btn small" href="/account" onClick={go("/account")}>
-          {user.name}
-        </a>
-      </header>
-      <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
-      <div class="tools">
-        <button class={`btn small${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
-          Faces
-        </button>
         {edit && !selecting && (
           <button class="btn small" disabled={(faces ? data.faces : data.photos).length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
             Select
           </button>
         )}
-        {edit && (
-          <a class="btn small" href="/trash" onClick={go("/trash")}>
-            Recently deleted
-          </a>
+        <button class="btn small" aria-label="More" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+          &hellip;
+        </button>
+        {menu && (
+          <Popover onClose={() => setMenu(false)}>
+            <div class="stack">
+              <a class="btn" href="/people" onClick={go("/people")}>
+                People
+              </a>
+              {edit && (
+                <a class="btn" href="/trash" onClick={go("/trash")}>
+                  Recently deleted
+                </a>
+              )}
+              <a class="btn" href="/status" onClick={go("/status")}>
+                Status
+              </a>
+              <a class="btn" href="/account" onClick={go("/account")}>
+                {user.name}
+              </a>
+            </div>
+          </Popover>
         )}
-      </div>
-      <SelectedPeople filters={filters} onChange={setFilters} />
+      </header>
+      <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
+      <Chips filters={filters} onChange={setFilters} pinned={person} sort>
+        <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
+          Faces
+        </button>
+      </Chips>
       {selecting && !faces && (
         <div class="selbar">
           <div class="row wrap center-y">

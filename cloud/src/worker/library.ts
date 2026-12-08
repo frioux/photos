@@ -135,7 +135,8 @@ const SORT_AT = "COALESCE(taken_at, server_modified)";
 
 // The filter every list of photos, faces and people takes (see photoFilter). Each is as it came in the request.
 export interface PhotoFilter {
-  prefix?: string | null; from?: string | null; to?: string | null; people?: number[]; mode?: string | null;
+  // Folders, of which a photo in any one matches.
+  prefixes?: string[] | null; from?: string | null; to?: string | null; people?: number[]; mode?: string | null;
   q?: string | null; in?: string | null; sort?: string | null; person?: number | null;
   // True shows the photos under the search excludes, which every list leaves out otherwise.
   excluded?: boolean;
@@ -1879,10 +1880,10 @@ export class Library extends DurableObject<Env> {
       where.push(`${key} ${op} ?`);
       args.push(value);
     }
-    if (opts.prefix) {
-      const p = normalizePrefix(opts.prefix);
-      where.push(`(path_lower = ? OR (${FOLDER_RANGE}))`);
-      args.push(p, ...folderRange(p));
+    if (opts.prefixes?.length) {
+      const paths = opts.prefixes.map(normalizePrefix);
+      where.push(`(${paths.map(() => `(path_lower = ? OR (${FOLDER_RANGE}))`).join(" OR ")})`);
+      for (const p of paths) args.push(p, ...folderRange(p));
     }
     if (!opts.excluded) {
       const out = outside(this.searchExcludePrefixes());
