@@ -2,8 +2,8 @@ import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
   registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
-import type { Box } from "../shared/types";
 import { cleanTag } from "../shared/types";
+import { filterConditions } from "./albums";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
@@ -104,30 +104,15 @@ route("POST", "/api/status/retry", async (request, env) => {
   return json({ retried: await library(env).retryFailed() });
 });
 
-function peopleParam(value: string | null): number[] {
-  if (!value) return [];
-  if (!/^\d+(,\d+)*$/.test(value)) throw fail(400, "people must be person ids separated by commas");
-  return value.split(",").map(Number);
-}
-
-// `box=west,south,east,north` in decimal degrees; the Library checks the ranges.
-function boxParam(value: string | null): Box | null {
-  if (value === null) return null;
-  const parts = value.split(",");
-  if (parts.length !== 4 || !parts.every((p) => /^-?\d{1,3}(\.\d{1,15})?$/.test(p))) throw fail(400, "box must be west,south,east,north in degrees");
-  return parts.map(Number) as Box;
-}
-
-// The filter that photos, faces and people share, from the query string. `prefix` may name up to eight folders and `tag`
-// up to ten tags (exact, and a photo needs every one).
+// The filter that photos, faces and people share, from the query string: the conditions an album stores (see
+// filterConditions) and `sort`, `order` ("asc" lists oldest first), `person` and `album` (one more filter: the album's own).
 function photoFilter(q: URLSearchParams): PhotoFilter {
-  const person = q.get("person");
+  const [person, album] = [q.get("person"), q.get("album")];
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
+  if (album !== null && !/^[1-9]\d{0,14}$/.test(album)) throw fail(400, "album must be an album id");
   return {
-    prefixes: q.getAll("prefix").filter(Boolean).slice(0, 8), from: q.get("from") || null, to: q.get("to") || null,
-    people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
-    person: person === null ? null : Number(person), excluded: q.get("excluded") === "1", box: boxParam(q.get("box")),
-    tags: [...new Set(q.getAll("tag").filter(Boolean))].slice(0, 10),
+    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"),
+    person: person === null ? null : Number(person), album: album === null ? null : Number(album),
   };
 }
 
@@ -196,6 +181,47 @@ route("POST", "/api/photos/tags", async (request, env) => {
   const remove = names(body.remove, "remove");
   if (!add.length && !remove.length) throw fail(400, "nothing to add or remove");
   return json(await library(env).tagPhotos(body.ids, add, remove));
+});
+
+// Albums: anyone signed in reads, an editor or owner writes. An album is a name and a stored filter (see albums.ts); a simple
+// one is its own hidden tag on its photos. POST body: { name, description?, filter?, photoIds? }: with a `filter` a live album,
+// without one a simple album that photoIds (at most TRASH_IDS_MAX) are put in. PATCH body: any of { name, description, filter,
+// coverPhotoId } (the filter of a filter album only; null clears the cover). Photos body: { add?: [ids], remove?: [ids] }, of a
+// simple album only. Deleting an album never touches photos.
+route("GET", "/api/albums", async (request, env) => {
+  await requireUser(request, env);
+  return json(await library(env).albums());
+});
+
+route("GET", "/api/albums/(\\d{1,15})", async (request, env, [id]) => {
+  await requireUser(request, env);
+  const album = await library(env).album(Number(id));
+  if (!album) throw fail(404, "album not found");
+  return json(album);
+});
+
+route("POST", "/api/albums", async (request, env) => {
+  const user = await requireUser(request, env, "editor");
+  const body = await readJson(request);
+  return json(await library(env).createAlbum(user.id, body.name, body.description, body.filter, body.photoIds));
+});
+
+route("PATCH", "/api/albums/(\\d{1,15})", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const { name, description, filter, coverPhotoId } = await readJson(request);
+  return json(await library(env).patchAlbum(Number(id), { name, description, filter, coverPhotoId }));
+});
+
+route("DELETE", "/api/albums/(\\d{1,15})", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  if (!(await library(env).deleteAlbum(Number(id)))) throw fail(404, "album not found");
+  return json({ ok: true });
+});
+
+route("POST", "/api/albums/(\\d{1,15})/photos", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const { add, remove } = await readJson(request);
+  return json(await library(env).albumPhotos(Number(id), add, remove));
 });
 
 route("POST", "/api/photos/restore", async (request, env) => {
@@ -324,7 +350,7 @@ route("GET", "/api/people", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
-  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag"].some((name) => q.has(name));
+  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag", "album"].some((name) => q.has(name));
   return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null, q.get("excluded") === "1"));
 });
 

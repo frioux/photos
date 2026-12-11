@@ -4,7 +4,7 @@ import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPL
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&tag=dog&tag=album_3&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null, album: null, oldest: false, editing: null });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,7 +30,7 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number] };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number], album: 4, oldest: true, editing: 9 };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);

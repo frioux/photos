@@ -55,6 +55,13 @@ and Cloudflare container.
   chips row and the select bar, and `tag=` (repeating, ANDed) is the exact filter everywhere a filter applies. A tag with
   an underscore is hidden (`hiddenTag`): left out of lists and suggestions, never typeable, yet filterable; the app's own
   tags (albums) use it.
+- Albums (`albums` table in the `Library`; the sketch lists them out of scope, this file wins) are household-wide: a name, a
+  stored filter, an optional description and an optional chosen cover. The filter is the canonical query string of the lists'
+  own conditions (`worker/albums.ts`, `to` exclusive as the API takes it; never `album`, sort or paging). A simple album is one
+  whose filter is exactly its own hidden tag `album_<id>`, which photos are given by hand; any other is a filter album and
+  live. `album=<id>` is one more filter on every list (photos, faces, map, people): the album's conditions ANDed with the
+  request's. An album shows oldest first (`order=asc`, which every list takes). Its cover is the chosen photo while that is
+  shown and still in the album, else the album's oldest.
 
 ## TV slideshows
 A packaged TV app (another repo, cross-origin, no cookie) shows a slideshow. It pairs by device code (`worker/tv.ts`): `POST

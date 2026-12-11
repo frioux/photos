@@ -2,13 +2,16 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
 import { hiddenTag } from "../shared/types";
+import { SimpleAlbumList } from "./AlbumPicker";
+import { SaveAsAlbum } from "./AlbumForm";
+import { addToAlbum, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
 import { Chips } from "./Chips";
-import { apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS, withTag } from "./filters";
+import { ALBUM, apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS, withTag } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
-import { choosePicture } from "./merge";
+import { choosePicture, offerRestore } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList } from "./PeoplePicker";
 import { changeTags } from "./tags";
@@ -45,6 +48,8 @@ const KEEP_MS = 5 * 60_000;
 const CORRECTION_IDS = 500;
 // `bin` is the count of restores when it was kept: after a restore the photos it lacks are loaded again.
 const KEPT_LISTS = 3;
+// How long the notice with Undo for photos put in an album stays.
+const NOTICE_MS = 12_000;
 const kept = new Map<string, { data: Loaded; top: number; at: number; bin: number }>();
 
 const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
@@ -126,22 +131,26 @@ function FaceTile({ face, x, y, size, choosing, on, onTap }: {
 // One way of browsing, with the same search, filters, grid and lightbox on every screen. It lists photos, or the faces
 // on them (`faces`, whose default is the screen's), under the filters in the URL; `person` pins the faces (and photos)
 // to one person. `children` are the screen's own tools and scroll with the grid, above it. `version` loads the list
-// again when it changes; `onChanged` is told when a correction changed who the faces are.
-export function Browser({ user, base, facesDefault, person, personName, title, version = 0, onChanged, children }: {
+// again when it changes; `onChanged` is told when a correction changed who the faces are, or photos left an album.
+// `album` pins the list to an album's photos (oldest first unless the URL says otherwise) and says whether it is a simple
+// one, where photos can be taken out and any photo made the cover.
+export function Browser({ user, base, facesDefault, person, personName, album, title, version = 0, onChanged, children }: {
   user: User;
   base: string;
   facesDefault: boolean;
   person?: number;
+  album?: { id: number; simple: boolean };
   personName?: string | null;
   title: string;
   version?: number;
   onChanged?: () => void;
   children?: ComponentChildren;
 }) {
-  const d = facesDefault ? PERSON : PHOTOS;
+  const d = album ? ALBUM : facesDefault ? PERSON : PHOTOS;
   const edit = user.role !== "viewer";
   const { search } = useLocation();
-  const { filters, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
+  const { filters: parsed, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
+  const filters = useMemo(() => (album ? { ...parsed, album: album.id } : parsed), [parsed, album?.id]);
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
@@ -157,6 +166,8 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [picking, setPicking] = useState(false);
   const [tagging, setTagging] = useState(false);
+  const [albuming, setAlbuming] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [actionError, setActionError] = useState("");
   // The key whose pages are shown, and the offset still to scroll to once the grid has its height.
@@ -243,7 +254,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
 
   // Choosing is of faces or of photos, not both: switching what is listed ends it.
   useEffect(() => setSelecting(false), [faces]);
-  useEffect(() => void (selecting || setTagging(false)), [selecting]);
+  useEffect(() => void (selecting || (setTagging(false), setAlbuming(false))), [selecting]);
 
   useEffect(() => {
     if (openId !== null || !corrected.current) return;
@@ -308,7 +319,8 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const visible: typeof items = [];
   for (let i = from; i < items.length && items[i].top < top + view.height + OVERSCAN; i++) visible.push(items[i]);
 
-  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, f, mode, photo);
+  // An album's own screen has its album in the path, not the query.
+  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, album ? { ...f, album: null } : f, mode, photo);
   const openPhoto = (photoId: number, rect: DOMRect) => {
     origin.current = { id: photoId, rect };
     setOpen(true);
@@ -408,7 +420,42 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     setSelected(new Set());
     setSelecting(false);
   };
+  // Puts the selection in a simple album, or in a new one named so (then that album opens). The notice can take them out again.
+  const albumSelected = async (target: number | string, name: string) => {
+    setActionError("");
+    setAlbuming(false);
+    const picked = [...selected];
+    const r = await addToAlbum(target, picked);
+    if (r.error) setActionError(r.error);
+    if (!r.done.length || r.album === null) return;
+    setSelected(new Set());
+    setSelecting(false);
+    if (typeof target === "string") return navigate(`/albums/${r.album}`);
+    const to = r.album;
+    offerRestore(`Added ${r.done.length.toLocaleString()} ${r.done.length === 1 ? "photo" : "photos"} to ${name}`, async () => void (await removeFromAlbum(to, r.done)), NOTICE_MS);
+  };
+  // Takes the selection out of this simple album; they leave the list.
+  const unalbum = async () => {
+    setActionError("");
+    const { done, error } = await removeFromAlbum(album!.id, [...selected]);
+    dropPhotos(done);
+    if (done.length) onChanged?.();
+    if (error) return setActionError(error);
+    setSelecting(false);
+  };
+  const setAsCover = async () => {
+    setActionError("");
+    try {
+      await api("PATCH", `/api/albums/${album!.id}`, { coverPhotoId: [...selected][0] });
+    } catch (e) {
+      return setActionError(errorMessage(e));
+    }
+    setSelected(new Set());
+    setSelecting(false);
+  };
   const ids = [...selected];
+  // "Save as album" is for the timeline with something to save, or being set to an album's filter.
+  const saveable = edit && base === "/" && !faces && filters.album === null && (hasFilters(filters) || filters.q.trim() !== "" || filters.editing !== null);
   // Confirm the chosen faces for the pinned person; with none pinned, where they already are (a face nobody has is skipped).
   const confirm = () => {
     if (person !== undefined) return void act([{ ids, personId: person }]);
@@ -441,6 +488,14 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
               <a class="btn" href="/people" onClick={go("/people")}>
                 People
               </a>
+              <a class="btn" href="/albums" onClick={go("/albums")}>
+                Albums
+              </a>
+              {saveable && (
+                <button class="btn" onClick={() => (setMenu(false), setSaving(true))}>
+                  {filters.editing !== null ? "Update album" : "Save as album"}
+                </button>
+              )}
               {edit && (
                 <a class="btn" href="/trash" onClick={go("/trash")}>
                   Recently deleted
@@ -457,7 +512,8 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
         )}
       </header>
       <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
-      <Chips filters={filters} onChange={setFilters} pinned={person} sort>
+      {saving && <SaveAsAlbum filters={filters} onCancel={() => setSaving(false)} />}
+      <Chips filters={filters} onChange={setFilters} pinned={person} albumPinned={album !== undefined} sort>
         {facesDefault && (
           <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
             Faces
@@ -476,6 +532,19 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
                 Remove tag {filterTag}
               </button>
             )}
+            <button class="btn small" disabled={!selected.size} onClick={() => setAlbuming(!albuming)} aria-expanded={albuming}>
+              Add to album&hellip;
+            </button>
+            {album?.simple && (
+              <button class="btn small" disabled={!selected.size} onClick={() => void unalbum()}>
+                Remove from album
+              </button>
+            )}
+            {album && (
+              <button class="btn small" disabled={selected.size !== 1} onClick={() => void setAsCover()}>
+                Use as cover
+              </button>
+            )}
             <button class="btn small danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
               Delete
             </button>
@@ -488,6 +557,12 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
             <section class="stack pickbox">
               <h2>Tag {selected.size}</h2>
               <TagList create onPick={(tag) => void tagSelected({ add: [tag] })} />
+            </section>
+          )}
+          {albuming && (
+            <section class="stack pickbox">
+              <h2>Add {selected.size} to an album</h2>
+              <SimpleAlbumList exclude={album?.simple ? [album.id] : []} onPick={(t, name) => void albumSelected(t, name)} />
             </section>
           )}
         </div>
@@ -584,8 +659,12 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           {data.loading && !data.error && <p class="muted">Loading...</p>}
           {!data.loading && !data.error && data.photos.length === 0 && (
             <p class="muted">
-              {hasFilters(filters) || filters.q.trim()
+              {hasFilters({ ...filters, album: null }) || filters.q.trim()
                 ? `No ${faces ? "faces" : "photos"} match.`
+                : album
+                  ? album.simple
+                    ? "No photos in this album yet. Select photos on the timeline and add them."
+                    : "No photos match this album's filter."
                 : faces
                   ? "No faces."
                   : "No photos yet. Link Dropbox from the account screen and wait for the first crawl."}
@@ -600,6 +679,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           photos={data.photos}
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
+          album={album?.id}
           onChanged={() => (corrected.current = true)}
           onRemoved={dropPhotos}
           from={origin.current?.id === openId ? origin.current.rect : null}

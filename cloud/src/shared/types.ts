@@ -280,7 +280,32 @@ export interface PhotoDetail extends PhotoRow {
   // What the caption stage saw in the photo, and its visible tags (the model's and people's, none removed); null and [] until it has.
   caption: string | null;
   tags: string[];
+  // The simple albums the photo is in, by name.
+  albums: PhotoAlbumRef[];
   faces: PhotoFace[];
+}
+
+export interface PhotoAlbumRef {
+  id: number;
+  name: string;
+}
+
+// An album: a name and a stored filter (the lists' query parameters, `to` exclusive). `simple` is one whose filter is its own
+// hidden tag, the photos of which are added and removed by hand; any other is live. `photos` counts the shown ones, and
+// the cover is the chosen photo while it is shown and in the album, else the album's oldest (null while it is empty).
+export interface Album {
+  id: number;
+  name: string;
+  description: string | null;
+  filter: string;
+  simple: boolean;
+  photos: number;
+  coverPhotoId: number | null;
+  coverThumb: { dropboxId: string; thumbVersion: string } | null;
+}
+
+export interface AlbumsResponse {
+  albums: Album[];
 }
 
 export interface PersonSummary {

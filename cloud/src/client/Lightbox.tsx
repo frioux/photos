@@ -1,6 +1,8 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
+import { SimpleAlbumList } from "./AlbumPicker";
+import { addToAlbum, forgetAlbums } from "./albums";
 import { api, errorMessage } from "./api";
 import { trashPhotos } from "./trash";
 import { fitBox } from "./fit";
@@ -220,6 +222,8 @@ export function Lightbox(props: {
   from: DOMRect | null;
   // A face of the photo to open on: the boxes are shown and this one is picked.
   face?: number;
+  // The album whose screen this is: editors can make the photo its cover.
+  album?: number;
   onClose: () => void;
 }) {
   const { user, id, photos, hasMore, loadMore, onChanged, onRemoved, onMove, onTag, from, onClose } = props;
@@ -235,6 +239,9 @@ export function Lightbox(props: {
   const [reload, setReload] = useState(0);
   const [tagging, setTagging] = useState(false);
   const [tagError, setTagError] = useState("");
+  const [albuming, setAlbuming] = useState(false);
+  const [albumError, setAlbumError] = useState("");
+  const [coverSet, setCoverSet] = useState(false);
   const started = useRef(false);
 
   useEffect(() => {
@@ -248,7 +255,25 @@ export function Lightbox(props: {
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
   }, [id, reload]);
-  useEffect(() => (setDetail(null), setTagging(false), setTagError("")), [id]);
+  useEffect(() => (setDetail(null), setTagging(false), setTagError(""), setAlbuming(false), setAlbumError(""), setCoverSet(false)), [id]);
+
+  // Puts this photo in a simple album (or a new one), then reads it again for the albums it is in.
+  const putInAlbum = async (target: number | string) => {
+    setAlbuming(false);
+    const { done, error } = await addToAlbum(target, [id]);
+    setAlbumError(error);
+    if (done.length) (setReload((n) => n + 1), onChanged?.());
+  };
+  const useAsCover = async () => {
+    setAlbumError("");
+    try {
+      await api("PATCH", `/api/albums/${props.album}`, { coverPhotoId: id });
+      forgetAlbums();
+      setCoverSet(true);
+    } catch (e) {
+      setAlbumError(errorMessage(e));
+    }
+  };
 
   // Adds or removes one tag of this photo, then reads it again; the grid behind is told, for a list that needs the tag.
   const tag = async (change: { add?: string[]; remove?: string[] }) => {
@@ -440,6 +465,36 @@ export function Lightbox(props: {
               </div>
             )}
             {tagError && <p class="error">{tagError}</p>}
+            {(detail.albums.length > 0 || edit) && (
+              <div class="links">
+                {detail.albums.length > 0 && <span class="muted">In</span>}
+                {detail.albums.map((a) => (
+                  <a key={a.id} href={`/albums/${a.id}`} onClick={go(`/albums/${a.id}`)}>
+                    {a.name}
+                  </a>
+                ))}
+                {edit && (
+                  <button class="link" onClick={() => setAlbuming(!albuming)} aria-expanded={albuming}>
+                    Add to album
+                  </button>
+                )}
+                {edit && props.album !== undefined && (
+                  <button class="link" onClick={() => void useAsCover()}>
+                    Use as cover
+                  </button>
+                )}
+              </div>
+            )}
+            {edit && albuming && (
+              <div class="facepanel stack">
+                <SimpleAlbumList exclude={detail.albums.map((a) => a.id)} onPick={(t) => void putInAlbum(t)} />
+                <button class="btn small" onClick={() => setAlbuming(false)}>
+                  Cancel
+                </button>
+              </div>
+            )}
+            {coverSet && <p class="muted">This is now the album's cover.</p>}
+            {albumError && <p class="error">{albumError}</p>}
             <div class="links">
               <a href={`/api/photos/${id}/original`} target="_blank" rel="noopener">
                 Open original

@@ -2,6 +2,7 @@ import type { ComponentChildren } from "preact";
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import type { FoldersResponse } from "../shared/types";
+import { AlbumList, useAlbums } from "./AlbumPicker";
 import { api, errorMessage } from "./api";
 import { mapUrl, MAX_TAGS, SORTS, shortcut, span } from "./filters";
 import type { Filters } from "./filters";
@@ -84,17 +85,35 @@ function Folders({ excluded, onAdd }: { excluded: boolean; onAdd: (prefix: strin
   );
 }
 
-type Editing = "add" | "person" | "folder" | "tag" | "date" | "sort" | null;
+type Editing = "add" | "person" | "folder" | "tag" | "album" | "date" | "sort" | null;
+
+// Every album to choose one from (they load when it opens).
+function AlbumChoice({ onPick, exclude }: { onPick: (id: number) => void; exclude: number[] }) {
+  return <AlbumList albums={useAlbums()} exclude={exclude} onPick={(a) => onPick(a.id)} />;
+}
+
+// The album the list is of, as a chip; the albums load when it is first drawn.
+function AlbumChip({ id, onOpen, onRemove }: { id: number; onOpen: () => void; onRemove: () => void }) {
+  const albums = useAlbums();
+  const name = albums?.find((a) => a.id === id)?.name;
+  return (
+    <Chip onOpen={onOpen} onRemove={onRemove} removeLabel={`Remove the album ${name ?? id}`}>
+      <span>{name ?? `Album ${id}`}</span>
+    </Chip>
+  );
+}
 
 // The query, as one wrapping row of chips: a date, folders, tags, people, and the sort. Chips of one kind are an OR of
 // each other ("Ada or Ben", "in /trips or /paris"), except tags, which are all needed; kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
-// (Faces), at the front; `pinned` is a person the list is already of, who is not offered again. `place` offers the map:
+// (Faces), at the front; `pinned` is a person the list is already of, who is not offered again, and `albumPinned` says the
+// screen is an album's own, so its album is neither a chip nor offered. `place` offers the map:
 // the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
-export function Chips({ filters, onChange, pinned, sort = false, place = true, children }: {
+export function Chips({ filters, onChange, pinned, albumPinned = false, sort = false, place = true, children }: {
   filters: Filters;
   onChange: (f: Filters) => void;
   pinned?: number;
+  albumPinned?: boolean;
   sort?: boolean;
   place?: boolean;
   children?: ComponentChildren;
@@ -155,6 +174,7 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
           </Fragment>
         );
       })}
+      {filters.album !== null && !albumPinned && <AlbumChip id={filters.album} onOpen={() => setEditing("album")} onRemove={() => set({ album: null })} />}
       {place && filters.box && (
         <Chip onOpen={() => navigate(mapUrl(filters, pinned))} onRemove={() => set({ box: null })} removeLabel="Remove the map area">
           Map area
@@ -171,6 +191,7 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
       {sort && (
         <button class="chip sort" onClick={() => setEditing("sort")} aria-expanded={editing === "sort"}>
           {SORTS.find(([k]) => k === filters.sort)?.[1] ?? SORTS[0][1]}
+          {filters.oldest ? ", oldest first" : ""}
         </button>
       )}
       {editing === "add" && (
@@ -188,6 +209,11 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
             <button class="btn" onClick={() => setEditing("date")}>
               Date
             </button>
+            {!albumPinned && (
+              <button class="btn" onClick={() => setEditing("album")}>
+                Album
+              </button>
+            )}
             {place && (
               <button class="btn" onClick={() => navigate(mapUrl(filters, pinned))}>
                 Place
@@ -216,6 +242,11 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
       {editing === "tag" && (
         <Popover onClose={close}>
           <TagList exclude={filters.tags} onPick={addTag} />
+        </Popover>
+      )}
+      {editing === "album" && (
+        <Popover onClose={close}>
+          <AlbumChoice onPick={(id) => (set({ album: id }), close())} exclude={filters.album === null ? [] : [filters.album]} />
         </Popover>
       )}
       {editing === "date" && (
@@ -255,6 +286,14 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
       {editing === "sort" && (
         <Popover onClose={close}>
           <ul class="list">
+            {([[false, "Newest first"], [true, "Oldest first"]] as const).map(([oldest, label]) => (
+              <li key={label}>
+                <button class="item folder" onClick={() => (set({ oldest }), close())} aria-pressed={filters.oldest === oldest}>
+                  <span class="grow">{label}</span>
+                  {filters.oldest === oldest && <span aria-hidden="true">&#10003;</span>}
+                </button>
+              </li>
+            ))}
             {SORTS.map(([k, label]) => (
               <li key={k}>
                 <button class="item folder" onClick={() => (set({ sort: k }), close())} aria-pressed={filters.sort === k}>

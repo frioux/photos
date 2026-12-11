@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState,
 } from "../shared/types";
 import { hiddenTag } from "../shared/types";
@@ -14,6 +14,7 @@ import { SOURCE_ID } from "./runner-source-id";
 import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
+import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter } from "./albums";
 import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
@@ -159,6 +160,10 @@ export interface PhotoFilter {
   box?: Box | null;
   // Exact tags (see photo_tags): a photo must have every one, a hidden tag included; a tag removed from it does not count.
   tags?: string[] | null;
+  // The photos of this album: its stored filter (see albums.ts) joins the others. An album that is not there keeps nothing.
+  album?: number | null;
+  // "asc" lists oldest first, by the sort key and then the id; anything else, newest first.
+  order?: string | null;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -379,6 +384,7 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_slideshow ON photos (id) WHERE deleted_at IS NULL AND trashed_at IS NULL AND kind = 'photo' AND thumb_state = 'done';
         ${FACE_SCHEMA}
         ${CAPTION_SCHEMA}
+        ${ALBUM_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
       // The log of automatic merges became the log of changes to people: its rows move over, with their ids.
@@ -1117,6 +1123,131 @@ export class Library extends DurableObject<Env> {
       prefix, `${prefix}\u{10FFFF}`, TAGS_LISTED,
     );
     return { tags: rows.map((r) => ({ tag: r.tag as string, photos: r.n as number })) };
+  }
+
+  // ---- albums ----
+  // One album as the lists show it: the shown photos in it and its cover. A filter that cannot match anything is an empty album.
+  private albumOf(r: Row): Album {
+    const id = r.id as number;
+    const f = this.photoFilter({ album: id });
+    let photos = 0;
+    let cover: Row | undefined;
+    if (f) {
+      photos = this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${f.photos.where}`, ...f.photos.args)[0].n as number;
+      const chosen = r.cover_photo_id as number | null;
+      const pick = (more: string, ...args: SqlStorageValue[]) =>
+        this.rows(`SELECT id, dropbox_id, content_hash, rev FROM photos WHERE ${f.photos.where}${more} LIMIT 1`, ...f.photos.args, ...args)[0];
+      // The oldest in the listing's order, so that it stays put while newer photos arrive.
+      cover = (chosen === null ? undefined : pick(" AND photos.id = ?", chosen)) ?? pick(` ORDER BY ${f.key} ASC, photos.id ASC`);
+    }
+    return {
+      id, name: r.name as string, description: (r.description as string | null) ?? null, filter: r.filter as string, simple: r.filter === simpleFilter(id), photos,
+      coverPhotoId: cover ? (cover.id as number) : null,
+      coverThumb: cover ? { dropboxId: cover.dropbox_id as string, thumbVersion: thumbVersion(cover.content_hash, cover.rev) } : null,
+    };
+  }
+
+  albums(): AlbumsResponse {
+    return { albums: this.rows("SELECT * FROM albums ORDER BY name COLLATE NOCASE, id").map((r) => this.albumOf(r)) };
+  }
+
+  album(id: number): Album | null {
+    const r = this.rows("SELECT * FROM albums WHERE id = ?", id)[0];
+    return r ? this.albumOf(r) : null;
+  }
+
+  private albumName(v: unknown): string {
+    if (typeof v !== "string" || !oneLine(v) || oneLine(v).length > NAME_MAX) throw new Error(`invalid name: 1 to ${NAME_MAX} characters`);
+    return oneLine(v);
+  }
+
+  private albumDescription(v: unknown): string | null {
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "string" || v.trim().length > DESCRIPTION_MAX) throw new Error(`invalid description: at most ${DESCRIPTION_MAX} characters`);
+    return v.trim() || null;
+  }
+
+  // A filter as it is stored: canonical, and one that could keep photos (see canonicalFilter and photoFilter, which also
+  // refuses a bad date, box or person).
+  private albumFilter(v: unknown): string {
+    if (typeof v !== "string") throw new Error("invalid filter: expected query parameters");
+    const filter = canonicalFilter(v);
+    if (!this.photoFilter(filterConditions(new URLSearchParams(filter)))) throw new Error("invalid filter: no words to look for");
+    return filter;
+  }
+
+  // Makes an album. With a `filter` it is a live one; without, a simple one with its own tag, put on `photoIds` (when given).
+  createAlbum(userId: string, name: unknown, description: unknown, filter: unknown, photoIds: unknown): Album {
+    const n = this.albumName(name);
+    const d = this.albumDescription(description);
+    const f = filter === undefined ? null : this.albumFilter(filter);
+    const ids = Array.isArray(photoIds) && !photoIds.length ? undefined : photoIds;
+    if (ids !== undefined) {
+      if (f !== null) throw new Error("invalid photoIds: a filter album has no photos to add");
+      this.photoIds(ids);
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const id = this.rows(
+        "INSERT INTO albums (name, description, filter, created_at, created_by) VALUES (?, ?, ?, ?, ?) RETURNING id", n, d, f ?? "", Date.now(), userId,
+      )[0].id as number;
+      if (f === null) {
+        this.sql.exec("UPDATE albums SET filter = ? WHERE id = ?", simpleFilter(id), id);
+        if (ids !== undefined) this.tagPhotos(ids, [albumTag(id)], []);
+      }
+      return this.album(id)!;
+    });
+  }
+
+  // Changes what is given: `name`, `description`, `filter` (a filter album's: a simple one's is its tag), and the chosen cover
+  // (a photo that is in the album, or null for none). Anything left undefined stays.
+  patchAlbum(id: number, patch: { name?: unknown; description?: unknown; filter?: unknown; coverPhotoId?: unknown }): Album {
+    const r = this.rows("SELECT * FROM albums WHERE id = ?", id)[0];
+    if (!r) throw new Error("not found: album");
+    const simple = r.filter === simpleFilter(id);
+    return this.ctx.storage.transactionSync(() => {
+      if (patch.name !== undefined) this.sql.exec("UPDATE albums SET name = ? WHERE id = ?", this.albumName(patch.name), id);
+      if (patch.description !== undefined) this.sql.exec("UPDATE albums SET description = ? WHERE id = ?", this.albumDescription(patch.description), id);
+      if (patch.filter !== undefined) {
+        if (simple) throw new Error("invalid filter: a simple album's photos are added and removed by hand");
+        const filter = this.albumFilter(patch.filter);
+        if (filter === simpleFilter(id)) throw new Error("invalid filter: it is the tag of a simple album");
+        this.sql.exec("UPDATE albums SET filter = ? WHERE id = ?", filter, id);
+      }
+      if (patch.coverPhotoId !== undefined) {
+        const cover = patch.coverPhotoId;
+        if (cover !== null) {
+          const f = typeof cover === "number" && Number.isInteger(cover) && cover > 0 ? this.photoFilter({ album: id }) : null;
+          if (!f || !this.rows(`SELECT 1 FROM photos WHERE ${f.photos.where} AND photos.id = ?`, ...f.photos.args, cover as number).length) {
+            throw new Error("invalid coverPhotoId: a photo in the album");
+          }
+        }
+        this.sql.exec("UPDATE albums SET cover_photo_id = ? WHERE id = ?", cover as number | null, id);
+      }
+      return this.album(id)!;
+    });
+  }
+
+  // Deletes an album, and with a simple one the tag that put photos in it. The photos themselves are never touched.
+  deleteAlbum(id: number): boolean {
+    const r = this.rows("SELECT filter FROM albums WHERE id = ?", id)[0];
+    if (!r) return false;
+    this.ctx.storage.transactionSync(() => {
+      if (r.filter === simpleFilter(id)) this.sql.exec("DELETE FROM photo_tags WHERE tag = ?", albumTag(id));
+      this.sql.exec("DELETE FROM albums WHERE id = ?", id);
+    });
+    return true;
+  }
+
+  // Puts photos in a simple album and takes some out (ids as for tagPhotos), and returns the ids that were changed.
+  albumPhotos(id: number, add: unknown, remove: unknown): { added: number[]; removed: number[] } {
+    const r = this.rows("SELECT filter FROM albums WHERE id = ?", id)[0];
+    if (!r) throw new Error("not found: album");
+    if (r.filter !== simpleFilter(id)) throw new Error("invalid album: photos are added to a simple album only");
+    if (add === undefined && remove === undefined) throw new Error("invalid ids: nothing to add or remove");
+    return this.ctx.storage.transactionSync(() => ({
+      added: add === undefined ? [] : this.tagPhotos(add, [albumTag(id)], []).ids,
+      removed: remove === undefined ? [] : this.tagPhotos(remove, [], [albumTag(id)]).ids,
+    }));
   }
 
   // ---- captions ----
@@ -1963,7 +2094,21 @@ export class Library extends DurableObject<Env> {
   // `person` keeps the photos with that person in them, whatever `people` and `mode` say.
   // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix);
   // `in` limits that to one of them. `tags` keeps the photos that have every one of those exact tags.
-  private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string } | null {
+  // `album` adds the conditions of the album's stored filter (its dates bound the best date, whatever `sort` is). The photos
+  // under the search excludes are kept out of an album only when its filter says so, or the request asks for them: those
+  // of a simple album were put there by hand. `order` is "asc" for oldest first, and `asc` in the answer says so.
+  private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string; asc: boolean } | null {
+    if (opts.album !== undefined && opts.album !== null) {
+      if (!Number.isInteger(opts.album) || opts.album < 1) throw new Error("invalid album");
+      const a = this.rows("SELECT filter FROM albums WHERE id = ?", opts.album)[0];
+      if (!a) return null;
+      const stored = filterConditions(new URLSearchParams(a.filter as string));
+      const inner = this.photoFilter({ ...stored, excluded: true });
+      const rest = this.photoFilter({ ...opts, album: null, excluded: opts.excluded || stored.excluded || a.filter === simpleFilter(opts.album) });
+      if (!inner || !rest) return null;
+      return { ...rest, photos: { where: `${inner.photos.where} AND ${rest.photos.where}`, args: [...inner.photos.args, ...rest.photos.args] } };
+    }
+    if (opts.order && opts.order !== "asc" && opts.order !== "desc") throw new Error("invalid order");
     const sort = opts.sort || "taken";
     // The column comes from a fixed table, never from the request.
     const source = sort !== "modified" && Object.hasOwn(DATE_COLUMN, sort) ? DATE_COLUMN[sort] : null;
@@ -2024,24 +2169,27 @@ export class Library extends DurableObject<Env> {
       where.push(...out.where);
       args.push(...out.args);
     }
-    return { photos: { where: where.join(" AND "), args }, key };
+    return { photos: { where: where.join(" AND "), args }, key, asc: opts.order === "asc" };
   }
 
-  // The plain timeline: newest first by the sort key, then id, in keyset pages.
+  // The plain timeline: newest first (or oldest, see `order`) by the sort key, then id, in keyset pages.
   listPhotos(opts: PhotoFilter & { cursor: string | null; limit: number }): PhotosResponse {
     const f = this.photoFilter(opts);
     if (!f) return { photos: [], nextCursor: null };
-    const { key } = f;
+    const { key, asc } = f;
+    // Past the cursor: later in the order, which is smaller going down and larger going up. Either way it reads the
+    // photos_* index of the key backwards or forwards.
+    const [after, dir] = asc ? [">", "ASC"] : ["<", "DESC"];
     let where = f.photos.where;
     const args = [...f.photos.args];
     if (opts.cursor) {
       const m = /^(.+)~(\d+)$/.exec(opts.cursor);
       if (!m) throw new Error("invalid cursor");
-      where += ` AND (${key} < ? OR (${key} = ? AND photos.id < ?))`;
+      where += ` AND (${key} ${after} ? OR (${key} = ? AND photos.id ${after} ?))`;
       args.push(m[1], m[1], Number(m[2]));
     }
     const rows = this.rows(
-      `SELECT photos.*, ${key} AS sort_at FROM photos WHERE ${where} ORDER BY ${key} DESC, photos.id DESC LIMIT ?`,
+      `SELECT photos.*, ${key} AS sort_at FROM photos WHERE ${where} ORDER BY ${key} ${dir}, photos.id ${dir} LIMIT ?`,
       ...args, opts.limit + 1,
     );
     const photos = rows.slice(0, opts.limit).map(toPhoto);
@@ -2080,13 +2228,14 @@ export class Library extends DurableObject<Env> {
     };
   }
 
-  // The faces on the photos the filter keeps, in the photos' order (as listPhotos gives it), then by face id: only
+  // The faces on the photos the filter keeps, in the photos' order (as listPhotos gives it), then by face id (up either way): only
   // `person`'s faces when given, else only those of `people` (any of them), else every face. The cursor is
   // "<sort key>~<photo>~<face>". Each photo of the page comes once.
   listFaces(opts: PhotoFilter & { cursor: string | null; limit: number }): FacesResponse {
     const f = this.photoFilter(opts);
     if (!f) return { faces: [], photos: [], nextCursor: null };
-    const { key } = f;
+    const { key, asc } = f;
+    const [after, dir] = asc ? [">", "ASC"] : ["<", "DESC"];
     let where = `${f.photos.where} AND f.gone = 0`;
     const args = [...f.photos.args];
     if (opts.person !== undefined && opts.person !== null) {
@@ -2099,12 +2248,12 @@ export class Library extends DurableObject<Env> {
     if (opts.cursor) {
       const m = /^(.+)~(\d+)~(\d+)$/.exec(opts.cursor);
       if (!m) throw new Error("invalid cursor");
-      where += ` AND (${key} < ? OR (${key} = ? AND (photos.id < ? OR (photos.id = ? AND f.id > ?))))`;
+      where += ` AND (${key} ${after} ? OR (${key} = ? AND (photos.id ${after} ? OR (photos.id = ? AND f.id > ?))))`;
       args.push(m[1], m[1], Number(m[2]), Number(m[2]), Number(m[3]));
     }
     const rows = this.rows(
       `SELECT photos.*, ${key} AS sort_at, f.id AS face_id, f.person_id AS face_person, f.assigned_by AS face_by, f.assign_score AS face_score
-       FROM photos CROSS JOIN faces f ON f.photo_id = photos.id WHERE ${where} ORDER BY ${key} DESC, photos.id DESC, f.id LIMIT ?`,
+       FROM photos CROSS JOIN faces f ON f.photo_id = photos.id WHERE ${where} ORDER BY ${key} ${dir}, photos.id ${dir}, f.id LIMIT ?`,
       ...args, opts.limit + 1,
     );
     const page = rows.slice(0, opts.limit);
@@ -2185,6 +2334,9 @@ export class Library extends DurableObject<Env> {
       metaError: (r.meta_error as string | null) ?? null,
       caption: (r.caption as string | null) ?? null,
       tags: r.tags ? (JSON.parse(r.tags as string) as string[]) : [],
+      albums: this.rows(
+        "SELECT a.id, a.name FROM photo_tags t JOIN albums a ON t.tag = 'album_' || a.id WHERE t.photo_id = ? AND t.removed = 0 ORDER BY a.name COLLATE NOCASE, a.id", id,
+      ).map((a) => ({ id: a.id as number, name: a.name as string })),
       faces: this.faces.photoFaces(id),
     };
   }

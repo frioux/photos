@@ -34,7 +34,7 @@ export async function reset(): Promise<void> {
     for (const t of ["users", "credentials", "challenges", "sessions", "invites", "tv_pairings", "tv_devices"]) state.storage.sql.exec(`DELETE FROM ${t}`);
   });
   await runInDurableObject(libraryStub(), async (_l: Library, state) => {
-    for (const t of ["photos", "sync_state", "exclude_prefixes", "search_excludes", "r2_trash", "people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "change_log", "runner_report", "caption_batches", "caption_batch_photos", "caption_usage"]) state.storage.sql.exec(`DELETE FROM ${t}`);
+    for (const t of ["photos", "sync_state", "exclude_prefixes", "search_excludes", "r2_trash", "people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "change_log", "runner_report", "caption_batches", "caption_batch_photos", "caption_usage", "albums"]) state.storage.sql.exec(`DELETE FROM ${t}`);
     await state.storage.deleteAlarm();
   });
   const stored = await workerEnv.BUCKET.list();

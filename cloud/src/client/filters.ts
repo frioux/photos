@@ -24,6 +24,12 @@ export interface Filters {
   excluded: boolean;
   // Only photos taken inside this box on the map, as `box=west,south,east,north` (west > east crosses the 180th meridian).
   box: Box | null;
+  // Only the photos of this album (`album` in the URL), whose stored filter joins these. An album's own screen pins it.
+  album: number | null;
+  // Oldest first (`order=asc`) instead of newest first; the screen's default is in Defaults.
+  oldest: boolean;
+  // The album whose filter the timeline is being set to (`editing` in the URL, from "Edit filter"); never sent to the API.
+  editing: number | null;
 }
 
 // What the screens call each source of a photo's date (the API's `taken_source` names).
@@ -44,10 +50,13 @@ export const SORTS: [string, string][] = [
 export interface Defaults {
   faces: boolean;
   in: Filters["in"];
+  oldest: boolean;
 }
-export const PHOTOS: Defaults = { faces: false, in: "" };
-export const PERSON: Defaults = { faces: true, in: "" };
-export const PEOPLE: Defaults = { faces: false, in: "name" };
+export const PHOTOS: Defaults = { faces: false, in: "", oldest: false };
+export const PERSON: Defaults = { faces: true, in: "", oldest: false };
+export const PEOPLE: Defaults = { faces: false, in: "name", oldest: false };
+// An album shows its photos oldest first, as a story is read.
+export const ALBUM: Defaults = { faces: false, in: "", oldest: true };
 
 const FIELDS = ["caption", "tags", "path", "name"] as const;
 
@@ -81,6 +90,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
   const q = new URLSearchParams(search);
   const day = (k: string) => (realDay(q.get(k) ?? "") ? q.get(k)! : "");
   const photo = Number(q.get("photo"));
+  const id = (k: string) => (/^[1-9]\d{0,14}$/.test(q.get(k) ?? "") ? Number(q.get(k)) : null);
   const field = q.get("in");
   return {
     filters: {
@@ -92,6 +102,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
       sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
       excluded: q.get("excluded") === "1",
       box: parseBox(q.get("box")),
+      album: id("album"), oldest: q.get("order") === "asc" ? true : q.get("order") === "desc" ? false : d.oldest, editing: id("editing"),
     },
     faces: q.get("faces") === "1" ? true : q.get("faces") === "0" ? false : d.faces,
     photo: Number.isInteger(photo) && photo > 0 ? photo : null,
@@ -115,6 +126,9 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   if (f.sort !== "taken") q.set("sort", f.sort);
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
+  if (f.album !== null) q.set("album", String(f.album));
+  if (f.oldest !== d.oldest) q.set("order", f.oldest ? "asc" : "desc");
+  if (f.editing !== null) q.set("editing", String(f.editing));
   if (faces !== d.faces) q.set("faces", faces ? "1" : "0");
   if (photo !== null) q.set("photo", String(photo));
   const s = q.toString();
@@ -129,7 +143,7 @@ export const withTag = (f: Filters, tag: string): Filters => (f.tags.includes(ta
 export function mapUrl(f: Filters, pinned?: number): string {
   const g = f.in === "name" ? { ...f, q: "", in: "" as const } : f;
   const people = pinned === undefined || g.people.includes(pinned) ? g.people : [pinned, ...g.people].slice(0, 10);
-  return browseUrl("/map", PHOTOS, { ...g, people }, false);
+  return browseUrl("/map", PHOTOS, { ...g, people, oldest: false }, false);
 }
 
 // The day after `day` (YYYY-MM-DD), in UTC.
@@ -158,13 +172,33 @@ export function filterQuery(f: Filters, person?: number): string {
   if (f.sort !== "taken") q.set("sort", f.sort);
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
+  if (f.album !== null) q.set("album", String(f.album));
+  if (f.oldest) q.set("order", "asc");
   return q.toString();
+}
+
+// The filter an album stores: only the conditions, in the API's terms (so `to` is the day after, as the API takes it).
+// Sort, order, the album and the rest are not part of one (a stored `from` and `to` bound the best date).
+export const storedFilter = (f: Filters): string => filterQuery({ ...f, sort: "taken", oldest: false, album: null });
+
+// The filters of a stored filter, for the timeline to edit it: the inverse of storedFilter (`to` is back to the last day).
+export function filtersOf(stored: string): Filters {
+  const { filters } = parseSearch(`?${stored}`, PHOTOS);
+  const to = new URLSearchParams(stored).get("to") ?? "";
+  return { ...filters, to: realDay(to) ? previousDay(to) : "" };
 }
 
 // The query string for /api/photos and /api/faces (without the cursor).
 export function apiQuery(f: Filters, person?: number): string {
   const rest = filterQuery(f, person);
   return rest ? `limit=200&${rest}` : "limit=200";
+}
+
+// The day before `day` (YYYY-MM-DD), in UTC.
+function previousDay(day: string): string {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -188,5 +222,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 }
 
 // The chips row's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box);
-export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null };
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box || f.album !== null);
+export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null, album: null, oldest: false, editing: null };
