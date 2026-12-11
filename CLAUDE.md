@@ -72,8 +72,8 @@ go with the user who approved them). A device token opens only the `/api/tv/*` r
 cookie. The Worker answers CORS (`*`, no credentials) on `/api/tv/` and `/thumb/` only, and the Origin check skips only pair, token
 and bearer requests. What is shown is a pure function of seed, interval, the source's photo ids and time
 (`src/shared/schedule.ts`, a port of the TV app's `schedule.js`; the phone page uses it to show what is on screen).
-A TV picks a *source*, an opaque id: `all` or `folder:<lower-case path>`. `Library.tvSources` lists them and `Library.tvPhotos` lists
-a source's photos by id; albums, when they exist, plug in there as more ids.
+A TV picks a *source*, an opaque id: `album:<id>`, `all` or `folder:<lower-case path>`. `Library.tvSources` lists them (albums
+first, at the top) and `Library.tvPhotos` lists a source's photos by id.
 
 ## Lessons carried from podpipes
 - Every external fetch has a size cap and a deadline.

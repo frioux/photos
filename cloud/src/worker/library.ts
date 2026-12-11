@@ -144,6 +144,7 @@ const MAP_CELLS = 500;
 
 // A TV's source id for a folder is this and the folder's lower-case path; a page of its photos is this many.
 const FOLDER_SOURCE = "folder:";
+const ALBUM_SOURCE = "album:";
 const TV_PAGE = 5000;
 
 const SORT_AT = "COALESCE(taken_at, server_modified)";
@@ -2270,8 +2271,8 @@ export class Library extends DurableObject<Env> {
     };
   }
 
-  // What a TV can pick: "all", then the folders under `parent` ("folder:<path>"; none for the top) as sources, each saying
-  // whether it has folders of its own. Throws "invalid parent" for an id that is not a folder holding photos.
+  // What a TV can pick: at the top the albums ("album:<id>", by name) and "all", then the folders under `parent`
+  // ("folder:<path>"; none for the top) as sources, each saying whether it has folders of its own. Throws "invalid parent" for an id that is not a folder holding photos.
   tvSources(parent: string | null): TvSource[] {
     let base = "";
     if (parent !== null) {
@@ -2283,14 +2284,21 @@ export class Library extends DurableObject<Env> {
     const folders = listing.folders.map((f): TvSource => ({
       id: FOLDER_SOURCE + f.path, name: f.name, children: this.folders(f.path, false).folders.length > 0,
     }));
-    return parent === null ? [{ id: "all", name: "All photos", children: false }, ...folders] : folders;
+    if (parent !== null) return folders;
+    const albums = this.rows("SELECT id, name FROM albums ORDER BY name COLLATE NOCASE, id").map((a): TvSource => ({
+      id: ALBUM_SOURCE + a.id, name: a.name as string, children: false,
+    }));
+    return [...albums, { id: "all", name: "All photos", children: false }, ...folders];
   }
 
-  // The photos a slideshow can show of a source ("all" or "folder:<path>", whole subtree): the timeline's visibility
-  // (not removed, not in the bin, not under a search exclude) and only photos whose thumbnail is made. By id, after `cursor`.
+  // The photos a slideshow can show of a source ("all", "folder:<path>" for its whole subtree, or "album:<id>"): the
+  // timeline's visibility (not removed, not in the bin, not under a search exclude, but for what an album itself keeps,
+  // see photoFilter) and only photos whose thumbnail is made. By id, after `cursor`. An album that is gone has none.
   tvPhotos(source: string, cursor: string | null): TvPhotosResponse {
-    if (source !== "all" && !source.startsWith(FOLDER_SOURCE)) throw new Error("invalid source");
-    const folder = source === "all" ? null : source.slice(FOLDER_SOURCE.length);
+    const album = source.startsWith(ALBUM_SOURCE) ? source.slice(ALBUM_SOURCE.length) : null;
+    if (album !== null && !/^[1-9]\d{0,15}$/.test(album)) throw new Error("invalid source");
+    if (album === null && source !== "all" && !source.startsWith(FOLDER_SOURCE)) throw new Error("invalid source");
+    const folder = album !== null || source === "all" ? null : source.slice(FOLDER_SOURCE.length);
     const where = [SHOWN, "kind = 'photo'", "thumb_state = 'done'"];
     const args: SqlStorageValue[] = [];
     if (cursor !== null) {
@@ -2303,12 +2311,19 @@ export class Library extends DurableObject<Env> {
       where.push(`(path_lower = ? OR (${FOLDER_RANGE}))`);
       args.push(path, ...folderRange(path));
     }
-    const out = outside(this.searchExcludePrefixes());
-    where.push(...out.where);
-    args.push(...out.args);
+    if (album !== null) {
+      const f = this.photoFilter({ album: Number(album) });
+      if (!f) return { photos: [], nextCursor: null };
+      where.push(f.photos.where);
+      args.push(...f.photos.args);
+    } else {
+      const out = outside(this.searchExcludePrefixes());
+      where.push(...out.where);
+      args.push(...out.args);
+    }
     // SQLite would pick photos_status for the whole library and sort; the id index is what walks it in order and stops at the page.
     const rows = this.rows(
-      `SELECT id, dropbox_id, content_hash, rev, taken_at FROM photos ${folder === null ? "INDEXED BY photos_slideshow" : ""} WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`,
+      `SELECT id, dropbox_id, content_hash, rev, taken_at FROM photos ${folder === null && album === null ? "INDEXED BY photos_slideshow" : ""} WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`,
       ...args, TV_PAGE + 1,
     );
     const photos = rows.slice(0, TV_PAGE).map((r): TvPhoto => ({

@@ -407,6 +407,26 @@ describe("a source's photos", () => {
     return res.status === 200 ? await J(res) : res.status;
   };
 
+  it("lists the albums first as sources, and an album's photos through the same route", async () => {
+    const { cookie } = await signIn("Ed", "editor");
+    const a = await seed("a", { path: "/Trips/a.jpg" });
+    const b = await seed("b", { path: "/Trips/b.jpg" });
+    await seed("c", { path: "/Family/c.jpg" });
+    const picked = (await J(await call("POST", "/api/albums", { name: "Picked", photoIds: [b] }, cookie))) as { id: number };
+    const trips = (await J(await call("POST", "/api/albums", { name: "Away", filter: "prefix=%2Ftrips" }, cookie))) as { id: number };
+    const sources = (await J(await call("GET", "/api/tv/sources", undefined, cookie))).sources as { id: string; name: string }[];
+    expect(sources.slice(0, 3)).toEqual([
+      { id: `album:${trips.id}`, name: "Away", children: false },
+      { id: `album:${picked.id}`, name: "Picked", children: false },
+      { id: "all", name: "All photos", children: false },
+    ]);
+    const ids = async (source: string) => ((await photos(cookie, source)) as { photos: { id: string }[] }).photos.map((p) => p.id);
+    expect(await ids(`album:${picked.id}`)).toEqual([String(b)]);
+    expect(await ids(`album:${trips.id}`)).toEqual([String(a), String(b)]);
+    expect(await ids("album:999")).toEqual([]);
+    expect(await photos(cookie, "album:x")).toBe(400);
+  });
+
   it("lists the photos a slideshow can show by id, as strings, with the large thumbnail", async () => {
     const { cookie } = await signIn("Vi", "viewer");
     const a = await seed("a", { takenAt: "2021-05-06T07:08:09Z" });
@@ -471,7 +491,7 @@ describe("a source's photos", () => {
 
   it("refuses a bad source or cursor, and needs a sign-in", async () => {
     const { cookie } = await signIn("Vi", "viewer");
-    expect(await photos(cookie, "album:1")).toBe(400);
+    expect(await photos(cookie, "person:1")).toBe(400);
     expect(await photos(cookie, "folder:/" + "x".repeat(600))).toBe(400);
     for (const cursor of ["abc", "-1", "0", "1.5", "1e3"]) expect(await photos(cookie, "all", cursor), cursor).toBe(400);
     expect((await call("GET", "/api/tv/sources/all/photos")).status).toBe(401);
