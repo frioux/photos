@@ -35,9 +35,10 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
 
-The calls that need no sign-in are limited per address (`src/worker/limit.ts`, the `ratelimits` binding): about 60 a
+The calls that need no sign-in are limited per address (`src/worker/limit.ts`, the `ratelimits` binding): nominally 60 a
 minute for `/api/auth/*` and as many for a TV's `POST /api/tv/pair` and `/api/tv/token`; past that the answer is 429 with
-`Retry-After`. Cloudflare counts these per machine and only roughly, so the one exact limit is the Directory's: five
+`Retry-After`. Cloudflare counts these per machine and only roughly (tried from one address, some 600 calls in a minute had about one in
+ten refused), so it only damps a flood and the one exact limit is the Directory's: five
 pairings waiting per address, of 50 in all. An IPv6 caller is counted by its /64. Every other route refuses a request with
 no credential before it reaches a Durable Object. The limits run in the Worker, so they protect the Directory, not the
 request bill: a flood is still for Cloudflare's own protection or a rate limiting rule on the zone.
