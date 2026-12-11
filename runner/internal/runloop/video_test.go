@@ -14,14 +14,18 @@ import (
 )
 
 // clip makes a five second test video with a recording time (UTC), or skips the test without ffmpeg.
-func clip(t *testing.T) []byte {
+func clip(t *testing.T) []byte { return clipWith(t) }
+
+// clipWith is clip with more ffmpeg options (metadata).
+func clipWith(t *testing.T, extra ...string) []byte {
 	t.Helper()
 	if err := video.Available(); err != nil {
 		t.Skip(err)
 	}
 	p := filepath.Join(t.TempDir(), "in.mp4")
-	out, err := exec.Command("ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=5",
-		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-metadata", "creation_time=2023-05-06T07:08:09Z", p).CombinedOutput()
+	args := append([]string{"-nostdin", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=5",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-metadata", "creation_time=2023-05-06T07:08:09Z"}, extra...)
+	out, err := exec.Command("ffmpeg", append(args, p)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("ffmpeg: %v\n%s", err, out)
 	}
@@ -150,5 +154,104 @@ func TestVideoFinishArgs(t *testing.T) {
 	got = videoFinish(it, video.Info{Width: 10, Height: 20, Recorded: time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)}, false)
 	if got["recorded"] != nil || got["recorded_offset"] != nil {
 		t.Errorf("%v", got)
+	}
+}
+
+func TestVideoReportsItsLocation(t *testing.T) {
+	fw := newFake(t)
+	fw.addVideo(1, clipWith(t, "-metadata", "location=+37.3349-122.0090/"))
+	g := newRig(t, fw, nil, Config{Kinds: []string{"video"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	m := fw.photo(1).meta
+	if m["lat"] != 37.3349 || m["lon"] != -122.0090 {
+		t.Errorf("finish args %v", m)
+	}
+}
+
+func TestVideoWithoutALocationReportsNone(t *testing.T) {
+	fw := newFake(t)
+	fw.addVideo(1, clip(t))
+	g := newRig(t, fw, nil, Config{Kinds: []string{"video"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	if m := fw.photo(1).meta; m["lat"] != nil || m["lon"] != nil {
+		t.Errorf("finish args %v", m)
+	}
+}
+
+func TestVideoFinishesWithoutTheLocationTheWorkerRefuses(t *testing.T) {
+	fw := newFake(t)
+	fw.addVideo(1, clipWith(t, "-metadata", "location=+37.3349-122.0090/"))
+	fw.mutate(func() { fw.refuseMeta = true })
+	g := newRig(t, fw, nil, Config{Kinds: []string{"video"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	if p := fw.photo(1); p.state["video"] != "done" || p.meta["lat"] != nil || p.meta["lon"] != nil || len(fw.callsOf("Finish")) != 2 {
+		t.Errorf("%v %v", p.state, p.meta)
+	}
+}
+
+func TestLocateReadsTheLocationAndNothingElse(t *testing.T) {
+	fw := newFake(t)
+	fw.addLocatedVideo(1, clipWith(t, "-metadata", "location=+37.3349-122.0090/"))
+	fw.addLocatedVideo(2, clip(t))
+	fw.addVideo(3, clip(t)) // its video work is still pending: not for locate
+	g := newRig(t, fw, nil, Config{Kinds: []string{"locate"}, StopAfter: 2})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	p := fw.photo(1)
+	if p.state["locate"] != "done" || p.meta["kind"] != "locate" || p.meta["lat"] != 37.3349 || p.meta["lon"] != -122.0090 {
+		t.Errorf("%v %v", p.state, p.meta)
+	}
+	if q := fw.photo(2); q.state["locate"] != "done" || q.meta["lat"] != nil || q.meta["lon"] != nil {
+		t.Errorf("a video with no location finishes with none: %v %v", q.state, q.meta)
+	}
+	if fw.photo(3).tries["locate"] != 0 || len(fw.thumbs) != 0 || len(fw.previews) != 0 {
+		t.Errorf("locate must not touch a video it is not asked for, or upload anything")
+	}
+}
+
+func TestLocateFinishesWithoutTheLocationTheWorkerRefuses(t *testing.T) {
+	fw := newFake(t)
+	fw.addLocatedVideo(1, clipWith(t, "-metadata", "location=+37.3349-122.0090/"))
+	fw.mutate(func() { fw.refuseMeta = true })
+	g := newRig(t, fw, nil, Config{Kinds: []string{"locate"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	if p := fw.photo(1); p.state["locate"] != "done" || p.meta["lat"] != nil || len(fw.callsOf("Finish")) != 2 {
+		t.Errorf("%v %v", p.state, p.meta)
+	}
+}
+
+func TestLocateOfAFileThatIsNotAVideoFails(t *testing.T) {
+	fw := newFake(t)
+	fw.addLocatedVideo(1, []byte("this is not a video, it is text"))
+	g := newRig(t, fw, nil, Config{Kinds: []string{"locate"}, StopAfter: 1})
+	if err := g.run(); err != nil {
+		t.Fatal(err)
+	}
+	fails := fw.callsOf("Fail")
+	if len(fails) != 1 || fails[0].args["kind"] != "locate" || strings.Contains(fails[0].args["error"].(string), "secret=abc") {
+		t.Errorf("fails %v", fails)
+	}
+	if fw.photo(1).state["locate"] == "done" {
+		t.Error("done")
+	}
+}
+
+func TestVideoFinishCarriesTheLocation(t *testing.T) {
+	it := item{PhotoID: 1, Attempt: 1, Version: "v"}
+	args := videoFinish(it, video.Info{Width: 2, Height: 3, Location: &video.Location{Lat: 1.5, Lon: -2.5}}, false)
+	if args["lat"] != 1.5 || args["lon"] != -2.5 {
+		t.Errorf("%v", args)
+	}
+	if args = videoFinish(it, video.Info{Width: 2, Height: 3}, false); args["lat"] != nil || args["lon"] != nil {
+		t.Errorf("%v", args)
 	}
 }

@@ -60,7 +60,9 @@ it("starts on a database made by the listing-only version, finishes its crawl an
       );
     add("p1", "/a/p1.jpg", "photo");
     add("v", "/a/clip.mov", "video"); // pending, as the old version left videos
-    add("gone", "/a/gone.jpg", "photo", "2026-12-01T00:00:00Z"); // tombstoned
+    // A tombstone inside the purge window: the alarm's clean-up deletes one deleted more than PURGE_AFTER ago, so a
+    // date written down here goes stale and the row stops existing.
+    add("gone", "/a/gone.jpg", "photo", new Date(Date.now() - 60_000).toISOString());
     for (const [k, v] of [["cursor", "c1"], ["listing_gen", "1"], ["gen", "1"]]) {
       sql.exec("INSERT INTO sync_state (key, value) VALUES (?, ?)", k, v);
     }
@@ -604,3 +606,51 @@ it("replaces the status indexes made before they held trashed_at, which could no
     expect(plan("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1")).toContain("COVERING INDEX photos_source");
   });
 });
+
+it("queues the videos indexed before locations were read, and only those with a poster and no position", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-locate"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    const add = (id: string, kind: string, video: string, extra: Record<string, string | number | null> = {}) => {
+      const cols = { dropbox_id: `id:${id}`, path_lower: `/a/${id}`, path_display: `/a/${id}`, rev: "r", content_hash: `h-${id}`, size: 10,
+        server_modified: "2020-01-02T03:04:05Z", kind, thumb_state: "done", meta_state: "done", video_state: video, ...extra };
+      sql.exec(`INSERT INTO photos (${Object.keys(cols).join(", ")}) VALUES (${Object.keys(cols).map(() => "?").join(", ")})`, ...Object.values(cols));
+    };
+    add("plain", "video", "done");
+    add("placed", "video", "done", { lat: 1, lon: 2 });
+    add("waiting", "video", "pending");
+    add("failed", "video", "failed");
+    add("photo", "photo", "done");
+    add("tombstone", "video", "done", { deleted_at: "2099-01-01T00:00:00Z" });
+    add("bin", "video", "done", { trashed_at: "2024-01-01T00:00:00.000Z" });
+    // The table as the version before the locate columns made it.
+    sql.exec("DROP INDEX IF EXISTS photos_locate_todo");
+    sql.exec("DROP INDEX photos_attention");
+    for (const c of ["locate_state", "locate_tries", "locate_after", "locate_error"]) sql.exec(`ALTER TABLE photos DROP COLUMN ${c}`);
+
+    const lib = new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    expect(rows("SELECT dropbox_id, locate_state, locate_tries, locate_after FROM photos ORDER BY id")).toEqual([
+      { dropbox_id: "id:plain", locate_state: "pending", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:placed", locate_state: "done", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:waiting", locate_state: "done", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:failed", locate_state: "done", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:photo", locate_state: "done", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:tombstone", locate_state: "done", locate_tries: 0, locate_after: 0 },
+      { dropbox_id: "id:bin", locate_state: "pending", locate_tries: 0, locate_after: 0 },
+    ]);
+    expect(rows("SELECT name FROM sqlite_master WHERE name IN ('photos_locate_todo', 'photos_attention', 'photos_place') ORDER BY name").map((r) => r.name)).toEqual(["photos_attention", "photos_locate_todo", "photos_place"]);
+    const claim = (await lib.runnerCall("Claim", { kinds: ["locate"], limit: 10 })) as { result: { items: { dropbox_id: string }[] } };
+    expect(claim.result.items.map((i) => i.dropbox_id)).toEqual(["id:plain"]); // the one in the bin waits for its undo
+    expect(lib.status()).toMatchObject({ queues: { locate: { leased: 1, ready: 0, failed: 0 } } });
+
+    // Starting again changes nothing: the migration ran once.
+    sql.exec("UPDATE photos SET locate_state = 'done' WHERE dropbox_id = 'id:plain'");
+    new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rows("SELECT locate_state FROM photos WHERE dropbox_id = 'id:plain'")).toEqual([{ locate_state: "done" }]);
+  });
+});
+

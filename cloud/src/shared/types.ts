@@ -54,12 +54,12 @@ export type WorkState = "pending" | "done" | "failed" | "unsupported";
 export interface FailedItem {
   id: number;
   path: string;
-  stage: "thumbnail" | "metadata" | "render" | "video" | "faces" | "captions";
+  stage: "thumbnail" | "metadata" | "render" | "video" | "locate" | "faces" | "captions";
   error: string;
 }
 
 // The work the runner claims. `reassign` is library-wide; the others are per photo.
-export type WorkKind = "render" | "video" | "faces" | "reassign";
+export type WorkKind = "render" | "video" | "locate" | "faces" | "reassign";
 
 // Photos of one kind of work: ready to be claimed, leased to the runner, waiting for a retry, and failed for good.
 export interface QueueDepth {
@@ -222,6 +222,30 @@ export interface TrashListResponse {
 export interface PhotosResponse {
   photos: PhotoRow[];
   nextCursor: string | null;
+}
+
+// An area of the map as [west, south, east, north] in degrees (`box=west,south,east,north` in a URL and in the API).
+// West greater than east is a box that crosses the 180th meridian.
+export type Box = [number, number, number, number];
+
+// One square of the map's grid with photos in it: how many, their mean position, and the newest of them as its picture.
+export interface MapCell {
+  lat: number;
+  lon: number;
+  count: number;
+  photoId: number;
+  dropboxId: string;
+  thumbVersion: string;
+}
+
+// GET /api/map: the photos a filter keeps that have a position, gathered into the grid of a zoom level. `total` is how
+// many photos the cells hold; `truncated` says only the fullest cells are listed. `bounds` is the area all of them are
+// in, given only when the request named no box (null when none has a position), so a map can open on it.
+export interface MapResponse {
+  cells: MapCell[];
+  total: number;
+  truncated: boolean;
+  bounds: Box | null;
 }
 
 // Everything about one photo: the row, plus where and when it was taken.

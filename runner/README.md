@@ -82,11 +82,11 @@ there with cgo (a Mac cross-build would need a glibc cross-compiler); the unit a
   reports CUDA 13.5, so CUDA 13.x libraries run.
 - The unit sets `ORT_LIB`, `LD_LIBRARY_PATH` (`ort` and `cuda` directories) and `PHOTOS_RUNNER_DATA`;
   by hand, export the same.
-- Videos (posters, hover previews, lengths and recording times) need `ffmpeg` and `ffprobe` with libx264 on the
+- Videos (posters, hover previews, lengths, recording times and locations) need `ffmpeg` and `ffprobe` with libx264 on the
   `PATH`; they are the system's, not installed under `~/photos-runner`. On Nobara/Fedora: `sudo dnf install ffmpeg`
   (Nobara has the full build; on plain Fedora enable RPM Fusion first, as `ffmpeg-free` has no libx264).
   `linux-setup.sh` checks for them and says so if they are missing. Without them the runner logs the install hint
-  once at start, does not claim `video` work and does everything else.
+  once at start, does not claim `video` or `locate` work and does everything else.
 - Captions need a CUDA `llama-server` (`-DGGML_CUDA=on`, `-llama-server /path`); not installed there.
 
 The runner picks CUDA on Linux and falls back to CPU if the CUDA provider fails to initialise
@@ -134,7 +134,7 @@ go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
-go run . run [-kinds render,video,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
+go run . run [-kinds render,video,locate,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
 ```
 
 All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-json file` writes both).
@@ -322,7 +322,7 @@ the token is never logged or printed). Flags:
 
 | Flag | |
 | --- | --- |
-| `-kinds render,video,faces,reassign` | what to do (the default). `faces` and `reassign` need a face model; `render` alone loads none; `video` needs ffmpeg and ffprobe with libx264 and is left out with a warning when they are missing |
+| `-kinds render,video,locate,faces,reassign` | what to do (the default). `faces` and `reassign` need a face model; `render` alone loads none; `video` needs ffmpeg and ffprobe with libx264 and is left out with a warning when they are missing; `locate` (reads the location of videos indexed before locations were read: tags only, no uploads) needs the same tools and is left out with `video` |
 | `-faces buffalo_l` | the face model set; its name and version (`buffalo_l@insightface-buffalo_l/det_10g+w600k_r50`) is what the Worker records and what the cache is keyed by |
 | `-batch 8`, `-lease 900` | items per `Claim`, and their lease in seconds: the batch must fit in the lease |
 | `-workers 3` | items in flight. Decode and network overlap; detection and embedding are one at a time (one GPU/CoreML session) and decoding or rendering at most two at a time |

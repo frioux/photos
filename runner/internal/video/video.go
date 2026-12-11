@@ -44,6 +44,8 @@ type Info struct {
 	// the wall clock is the camera's; false when it was only UTC (a trailing Z).
 	Recorded     time.Time
 	RecordedZone bool
+	// Location is where it was recorded, from the container's location tag; nil when it has none (or 0,0).
+	Location *Location
 }
 
 // Available reports whether ffmpeg and ffprobe are installed and ffmpeg has libx264.
@@ -82,7 +84,7 @@ type probeJSON struct {
 	} `json:"format"`
 }
 
-// Probe reads the duration, displayed size and recording time of src.
+// Probe reads the duration, displayed size, recording time and location of src.
 func Probe(ctx context.Context, src string) (Info, error) {
 	if err := checkSrc(src); err != nil {
 		return Info{}, err
@@ -133,6 +135,7 @@ func Probe(ctx context.Context, src string) (Info, error) {
 	}
 	tags = append([]map[string]string{p.Format.Tags}, tags...)
 	info.Recorded, info.RecordedZone = recorded(tags)
+	info.Location = location(tags)
 	return info, nil
 }
 

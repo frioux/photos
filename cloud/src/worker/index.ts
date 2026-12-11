@@ -2,6 +2,7 @@ import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
   registerOptions, registerVerify, requireUser,
 } from "./auth";
+import type { Box } from "../shared/types";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
@@ -105,6 +106,14 @@ function peopleParam(value: string | null): number[] {
   return value.split(",").map(Number);
 }
 
+// `box=west,south,east,north` in decimal degrees; the Library checks the ranges.
+function boxParam(value: string | null): Box | null {
+  if (value === null) return null;
+  const parts = value.split(",");
+  if (parts.length !== 4 || !parts.every((p) => /^-?\d{1,3}(\.\d{1,15})?$/.test(p))) throw fail(400, "box must be west,south,east,north in degrees");
+  return parts.map(Number) as Box;
+}
+
 // The filter that photos, faces and people share, from the query string. `prefix` may name up to eight folders.
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const person = q.get("person");
@@ -112,7 +121,7 @@ function photoFilter(q: URLSearchParams): PhotoFilter {
   return {
     prefixes: q.getAll("prefix").filter(Boolean).slice(0, 8), from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
-    person: person === null ? null : Number(person), excluded: q.get("excluded") === "1",
+    person: person === null ? null : Number(person), excluded: q.get("excluded") === "1", box: boxParam(q.get("box")),
   };
 }
 
@@ -127,6 +136,15 @@ route("GET", "/api/photos", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   return json(await library(env).listPhotos({ ...photoFilter(q), ...paging(q, 100) }));
+});
+
+// The photos the filter keeps that have a position, gathered into the grid of a zoom level (0 to 22).
+route("GET", "/api/map", async (request, env) => {
+  await requireUser(request, env);
+  const q = new URL(request.url).searchParams;
+  const zoom = q.get("zoom");
+  if (zoom === null || !/^\d{1,2}$/.test(zoom)) throw fail(400, "zoom must be a whole number from 0 to 22");
+  return json(await library(env).map(photoFilter(q), Number(zoom)));
 });
 
 // The faces on the photos the filter keeps, in the photos' order.

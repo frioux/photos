@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  BulkRebuildResult, Change, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -131,6 +131,9 @@ function outside(prefixes: string[]): { where: string[]; args: SqlStorageValue[]
   };
 }
 
+// The most squares a map response lists.
+const MAP_CELLS = 500;
+
 const SORT_AT = "COALESCE(taken_at, server_modified)";
 
 // The filter every list of photos, faces and people takes (see photoFilter). Each is as it came in the request.
@@ -140,6 +143,9 @@ export interface PhotoFilter {
   q?: string | null; in?: string | null; sort?: string | null; person?: number | null;
   // True shows the photos under the search excludes, which every list leaves out otherwise.
   excluded?: boolean;
+  // [west, south, east, north] in degrees: keeps the photos taken inside it. West greater than east is a box across the
+  // 180th meridian. A photo with no position is never inside one.
+  box?: Box | null;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -237,6 +243,10 @@ export class Library extends DurableObject<Env> {
           video_tries INTEGER NOT NULL DEFAULT 0,
           video_after INTEGER NOT NULL DEFAULT 0,
           video_error TEXT,
+          locate_state TEXT NOT NULL DEFAULT 'done',
+          locate_tries INTEGER NOT NULL DEFAULT 0,
+          locate_after INTEGER NOT NULL DEFAULT 0,
+          locate_error TEXT,
           duration REAL,
           preview INTEGER,
           face_tries INTEGER NOT NULL DEFAULT 0,
@@ -268,6 +278,10 @@ export class Library extends DurableObject<Env> {
         // seconds (unknown is NULL) and 1 when the preview clip is in R2. A row made before is 'pending': videos are queued.
         ["video_state", "TEXT NOT NULL DEFAULT 'pending'"], ["video_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["video_after", "INTEGER NOT NULL DEFAULT 0"], ["video_error", "TEXT"], ["duration", "REAL"], ["preview", "INTEGER"],
+        // Reading where an already indexed video was recorded (the `locate` kind): 'done' unless the migration below queued
+        // it, because a video's own work reports its location.
+        ["locate_state", "TEXT NOT NULL DEFAULT 'done'"], ["locate_tries", "INTEGER NOT NULL DEFAULT 0"],
+        ["locate_after", "INTEGER NOT NULL DEFAULT 0"], ["locate_error", "TEXT"],
         ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
         // The captions (see captions.ts): the same four columns, the model, and what it said (tags are JSON).
         ["caption_state", "TEXT NOT NULL DEFAULT 'pending'"], ["caption_tries", "INTEGER NOT NULL DEFAULT 0"],
@@ -282,6 +296,11 @@ export class Library extends DurableObject<Env> {
         ["trashed_at", "TEXT"], ["trashed_by", "TEXT"], ["trash_tries", "INTEGER NOT NULL DEFAULT 0"], ["trash_after", "INTEGER NOT NULL DEFAULT 0"], ["trash_error", "TEXT"],
       ]) {
         if (!have.has(col)) this.sql.exec(`ALTER TABLE photos ADD COLUMN ${col} ${ddl}`);
+      }
+      // Videos indexed before their location was read have it read once: those with their poster made and no position.
+      if (!have.has("locate_state")) {
+        this.sql.exec("UPDATE photos SET locate_state = 'pending' WHERE kind = 'video' AND video_state = 'done' AND lat IS NULL AND deleted_at IS NULL");
+        if (this.rows("SELECT changes() AS n")[0].n) this.runnerWork = true;
       }
       // Rows made before client_modified, or every source of a date, was kept get their metadata again: it brings the
       // columns and a better date. What is known of the dates is put where it belongs meanwhile.
@@ -313,7 +332,7 @@ export class Library extends DurableObject<Env> {
       }
       // The index of the photos in need of attention was made before captions: it is made again to include them.
       const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
-      if (attention && !String(attention.sql).includes("video_state")) this.sql.exec("DROP INDEX photos_attention");
+      if (attention && !String(attention.sql).includes("locate_state")) this.sql.exec("DROP INDEX photos_attention");
       // The indexes status() counts from were made without trashed_at, so they could not cover its queries: made again.
       for (const name of ["photos_status", "photos_source"]) {
         const index = this.rows("SELECT sql FROM sqlite_master WHERE name = ?", name)[0];
@@ -334,7 +353,9 @@ export class Library extends DurableObject<Env> {
         DROP INDEX IF EXISTS photos_states;
         DROP INDEX IF EXISTS photos_hash;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
-          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
+          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
+        -- What a box on the map reads.
+        CREATE INDEX IF NOT EXISTS photos_place ON photos (lat, lon) WHERE deleted_at IS NULL AND lat IS NOT NULL;
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
         ${DATE_SOURCES.filter((n) => n !== "modified").map((n) => `CREATE INDEX IF NOT EXISTS photos_date_${n} ON photos (${DATE_COLUMN[n]} DESC, id DESC) WHERE deleted_at IS NULL AND ${DATE_COLUMN[n]} IS NOT NULL;`).join("\n")}
         ${WORK_INDEXES}
@@ -647,9 +668,10 @@ export class Library extends DurableObject<Env> {
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
+         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "locate_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
          ${["meta_state", "face_state", "render_state", "video_state", "caption_state"].map(redo).join(", ")},
-         ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
+         locate_state = CASE WHEN ${same} THEN photos.locate_state ELSE 'done' END, -- the video's own work reports its location again
+         ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "locate_tries", "locate_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
@@ -1778,13 +1800,14 @@ export class Library extends DurableObject<Env> {
       queues: this.work.depths({
         render: renderFailed, faces: counts.faces.failed ?? 0,
         video: this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND video_state = 'failed'`)[0].n as number,
+        locate: this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND locate_state = 'failed'`)[0].n as number,
       }),
       people: this.faces.stats(),
       captions: this.captions.status(),
       rates: { thumbs: this.rate("thumb"), meta: this.rate("meta") },
       failed: this.rows(
-        `SELECT id, path_display, thumb_state, meta_state, render_state, video_state, face_state, caption_state, error, meta_error, render_error, video_error, face_error, caption_error FROM photos
-         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
+        `SELECT id, path_display, thumb_state, meta_state, render_state, video_state, locate_state, face_state, caption_state, error, meta_error, render_error, video_error, locate_error, face_error, caption_error FROM photos
+         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
          ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
@@ -1792,6 +1815,7 @@ export class Library extends DurableObject<Env> {
         ...(r.meta_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "metadata" as const, error: (r.meta_error as string | null) ?? "failed" }] : []),
         ...(r.render_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "render" as const, error: (r.render_error as string | null) ?? "failed" }] : []),
         ...(r.video_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "video" as const, error: (r.video_error as string | null) ?? "failed" }] : []),
+        ...(r.locate_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "locate" as const, error: (r.locate_error as string | null) ?? "failed" }] : []),
         ...(r.face_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "faces" as const, error: (r.face_error as string | null) ?? "failed" }] : []),
         ...(r.caption_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "captions" as const, error: (r.caption_error as string | null) ?? "failed" }] : []),
       ]).slice(0, FAILED_LISTED),
@@ -1816,6 +1840,10 @@ export class Library extends DurableObject<Env> {
          video_tries = CASE WHEN video_state = 'failed' THEN 0 ELSE video_tries END,
          video_after = CASE WHEN video_state = 'failed' THEN 0 ELSE video_after END,
          video_state = CASE WHEN video_state = 'failed' THEN 'pending' ELSE video_state END,
+         locate_error = CASE WHEN locate_state = 'failed' THEN NULL ELSE locate_error END,
+         locate_tries = CASE WHEN locate_state = 'failed' THEN 0 ELSE locate_tries END,
+         locate_after = CASE WHEN locate_state = 'failed' THEN 0 ELSE locate_after END,
+         locate_state = CASE WHEN locate_state = 'failed' THEN 'pending' ELSE locate_state END,
          face_error = CASE WHEN face_state = 'failed' THEN NULL ELSE face_error END,
          face_tries = CASE WHEN face_state = 'failed' THEN 0 ELSE face_tries END,
          face_after = CASE WHEN face_state = 'failed' THEN 0 ELSE face_after END,
@@ -1824,7 +1852,7 @@ export class Library extends DurableObject<Env> {
          caption_tries = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_tries END,
          caption_after = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_after END,
          caption_state = CASE WHEN caption_state = 'failed' THEN 'pending' ELSE caption_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
     );
     const changed = this.rows("SELECT changes() AS n")[0].n as number;
     if (changed) this.nudgeRunner();
@@ -1880,6 +1908,13 @@ export class Library extends DurableObject<Env> {
       where.push(`${key} ${op} ?`);
       args.push(value);
     }
+    if (opts.box) {
+      const [west, south, east, north] = opts.box;
+      if (opts.box.length !== 4 || !opts.box.every(Number.isFinite) || south < -90 || north > 90 || south > north || [west, east].some((v) => v < -180 || v > 180)) throw new Error("invalid box");
+      // `lat IS NOT NULL` is what lets SQLite use photos_place.
+      where.push("photos.lat IS NOT NULL AND photos.lat BETWEEN ? AND ?", west <= east ? "photos.lon BETWEEN ? AND ?" : "(photos.lon >= ? OR photos.lon <= ?)");
+      args.push(south, north, west, east);
+    }
     if (opts.prefixes?.length) {
       const paths = opts.prefixes.map(normalizePrefix);
       where.push(`(${paths.map(() => `(path_lower = ? OR (${FOLDER_RANGE}))`).join(" OR ")})`);
@@ -1913,6 +1948,37 @@ export class Library extends DurableObject<Env> {
     const photos = rows.slice(0, opts.limit).map(toPhoto);
     const last = photos[photos.length - 1];
     return { photos, nextCursor: rows.length > opts.limit && last ? `${last.sortAt}~${last.id}` : null };
+  }
+
+  // The photos the filter keeps that have a position, in the grid of a zoom level (squares of 360 / 2^(zoom+2) degrees,
+  // about four across a 256px tile): per square how many, their mean position and the newest as its picture. The fullest
+  // MAP_CELLS squares are listed. Latitude and longitude are shifted to be positive so that truncating is flooring.
+  map(opts: PhotoFilter, zoom: number): MapResponse {
+    if (!Number.isInteger(zoom) || zoom < 0 || zoom > 22) throw new Error("invalid zoom");
+    const f = this.photoFilter(opts);
+    if (!f) return { cells: [], total: 0, truncated: false, bounds: null };
+    const where = `${f.photos.where} AND photos.lat IS NOT NULL AND photos.lon IS NOT NULL`;
+    const size = 360 / 2 ** (zoom + 2);
+    const rows = this.rows(
+      `SELECT * FROM (
+         SELECT photos.id, dropbox_id, content_hash, rev,
+           ROW_NUMBER() OVER w AS rank, COUNT(*) OVER g AS n, AVG(lat) OVER g AS lat, AVG(lon) OVER g AS lon
+         FROM photos WHERE ${where}
+         WINDOW g AS (PARTITION BY CAST((lat + 90) / ? AS INTEGER), CAST((lon + 180) / ? AS INTEGER)),
+                w AS (PARTITION BY CAST((lat + 90) / ? AS INTEGER), CAST((lon + 180) / ? AS INTEGER) ORDER BY ${f.key} DESC, photos.id DESC)
+       ) WHERE rank = 1 ORDER BY n DESC, id LIMIT ?`,
+      ...f.photos.args, size, size, size, size, MAP_CELLS + 1,
+    );
+    const t = this.rows(`SELECT COUNT(*) AS n, MIN(lat) AS s, MIN(lon) AS w, MAX(lat) AS no, MAX(lon) AS e FROM photos WHERE ${where}`, ...f.photos.args)[0];
+    const total = t.n as number;
+    return {
+      cells: rows.slice(0, MAP_CELLS).map((r): MapCell => ({
+        lat: r.lat as number, lon: r.lon as number, count: r.n as number, photoId: r.id as number,
+        dropboxId: r.dropbox_id as string, thumbVersion: thumbVersion(r.content_hash, r.rev),
+      })),
+      total, truncated: rows.length > MAP_CELLS,
+      bounds: opts.box || !total ? null : [t.w as number, t.s as number, t.e as number, t.no as number],
+    };
   }
 
   // The faces on the photos the filter keeps, in the photos' order (as listPhotos gives it), then by face id: only

@@ -19,6 +19,9 @@ and Cloudflare container.
   - Work that the sketch gives to Queues is rows in a `jobs` table, driven by Durable Object alarms for
     Worker-side stages (Dropbox sync, thumbnails, dates) and claimed by the runner for model stages.
   - Frontend: Vite + Preact + TypeScript, hand-rolled router and store, no UI or CSS framework.
+  - The map (`/map`) is the same query drawn on a map: Leaflet, loaded only there, over OpenStreetMap's public tiles, so
+    their servers see which areas are looked at (never a photo). `GET /api/map` gathers the photos with a position into a
+    grid per zoom level; an area is one more filter (`box=west,south,east,north`) on every list.
   - Auth: passkeys only, `@simplewebauthn`. Cookie sessions. Invites carry a role.
 - `runner/`: a process on a home GPU machine (Linux with CUDA, or Apple Silicon) that does all model work:
   face detection and embedding, nearest-face assignment, clustering, image embeddings, captions, and

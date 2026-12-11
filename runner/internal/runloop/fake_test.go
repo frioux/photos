@@ -147,7 +147,7 @@ func (f *fakeWorker) now() int64 { return time.Now().UnixMilli() }
 // ---- seeding ----
 
 func newPhoto(id int64) *fPhoto {
-	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending", "video": "pending"},
+	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending", "video": "pending", "locate": "done"},
 		tries: map[string]int{}, after: map[string]int64{}, errs: map[string]string{}, perm: map[string]bool{}}
 }
 
@@ -181,6 +181,16 @@ func (f *fakeWorker) addVideo(id int64, original []byte) *fPhoto {
 	p.thumb, p.isVideo = "unsupported", true
 	p.original, p.size, p.path = original, int64(len(original)), fmt.Sprintf("/Camera/MOV_%d.mov", id)
 	f.photos[id] = p
+	return p
+}
+
+// addLocatedVideo is a video already indexed, whose poster is done and whose position the Worker wants read.
+func (f *fakeWorker) addLocatedVideo(id int64, original []byte) *fPhoto {
+	p := f.addVideo(id, original)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p.thumb = "done"
+	p.state["video"], p.state["locate"] = "done", "pending"
 	return p
 }
 
@@ -633,6 +643,8 @@ func (f *fakeWorker) queued(p *fPhoto, kind string) bool {
 		return p.thumb == "unsupported" && !p.isVideo
 	case "video":
 		return p.isVideo
+	case "locate":
+		return p.isVideo && p.state["video"] == "done"
 	}
 	return p.thumb == "done" && !p.isVideo
 }
@@ -691,7 +703,7 @@ func (f *fakeWorker) claim(a map[string]any) map[string]any {
 			}
 			p.after[kind] = t + l
 			it := map[string]any{"kind": kind, "photo_id": p.id, "dropbox_id": p.dropbox, "version": p.version, "attempt": p.tries[kind], "lease_until": t + l}
-			if kind == "render" || kind == "video" {
+			if kind == "render" || kind == "video" || kind == "locate" {
 				it["path"], it["size"] = p.path, p.size
 			} else {
 				it["width"], it["height"] = nil, nil
@@ -963,6 +975,17 @@ func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 		}
 		p.meta = a
 		p.thumb, p.state["video"] = "done", "done"
+		return map[string]any{}, nil
+	case "locate":
+		p, e := f.current("locate", a)
+		if e != nil {
+			return nil, e
+		}
+		if _, ok := a["lat"]; ok && f.refuseMeta {
+			return nil, fail("invalid", "lat: not a latitude")
+		}
+		p.meta = a
+		p.state["locate"] = "done"
 		return map[string]any{}, nil
 	case "faces":
 		p, e := f.current("faces", a)

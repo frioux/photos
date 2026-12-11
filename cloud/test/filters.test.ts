@@ -4,7 +4,7 @@ import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPL
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,7 +30,7 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number] };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
@@ -53,6 +53,25 @@ describe("browseUrl", () => {
   it("keeps mode=any only with two or more people", () => {
     expect(browseUrl("/", PHOTOS, { ...noFilters, people: [3], mode: "any" }, false)).toBe("/?people=3");
     expect(browseUrl("/", PHOTOS, { ...noFilters, people: [3, 5], mode: "any" }, false)).toBe("/?people=3%2C5&mode=any");
+  });
+});
+
+describe("the map box", () => {
+  it("is read from the URL, written rounded to five decimals, and sent to the API", () => {
+    expect(parseSearch("?box=-122.5,37.7,-122.3,37.9", PHOTOS).filters.box).toEqual([-122.5, 37.7, -122.3, 37.9]);
+    const f = { ...noFilters, box: [-122.123456789, 37.7, -122.3, 37.9] as [number, number, number, number] };
+    expect(browseUrl("/", PHOTOS, f, false)).toBe("/?box=-122.12346%2C37.7%2C-122.3%2C37.9");
+    expect(new URLSearchParams(apiQuery(f)).get("box")).toBe("-122.12346,37.7,-122.3,37.9");
+    expect(apiQuery(noFilters)).not.toContain("box");
+    expect(hasFilters(f)).toBe(true);
+  });
+  it("keeps a box across the date line, where west is east of east", () => {
+    expect(parseSearch("?box=170,-10,-170,10", PHOTOS).filters.box).toEqual([170, -10, -170, 10]);
+  });
+  it("ignores a box that is not four real coordinates with south below north", () => {
+    for (const b of ["1,2,3", "1,2,3,4,5", "a,2,3,4", "1,2,3,", "181,0,0,1", "0,0,-181,1", "0,-91,1,1", "0,0,1,91", "0,5,1,4", ",,,", "Infinity,0,1,1"]) {
+      expect(parseSearch(`?box=${b}`, PHOTOS).filters.box).toBeNull();
+    }
   });
 });
 

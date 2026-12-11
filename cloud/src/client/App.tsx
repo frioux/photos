@@ -3,6 +3,7 @@ import { Account } from "./Account";
 import { Bin } from "./Bin";
 import { Browser } from "./Browser";
 import { Login, Register } from "./AuthScreens";
+import { MapScreen } from "./MapScreen";
 import { MergeReview } from "./MergeReview";
 import { UndoNotice } from "./merge";
 import { PeopleScreen, PersonScreen } from "./PeopleScreen";
@@ -53,6 +54,7 @@ export function App() {
 
 function Screen({ user, path, search }: { user: User; path: string; search: string }) {
   if (path === "/account") return <Account user={user} search={search} />;
+  if (path === "/map") return <MapScreen user={user} />;
   if (path === "/people") return <PeopleScreen user={user} />;
   if (path === "/people/review") return <MergeReview user={user} />;
   const person = /^\/people\/(\d+)$/.exec(path);

@@ -3,11 +3,12 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import type { FoldersResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { SORTS, shortcut, span } from "./filters";
+import { mapUrl, SORTS, shortcut, span } from "./filters";
 import type { Filters } from "./filters";
 import { personLabel } from "./people";
 import { Crop, PersonList, usePeople } from "./PeoplePicker";
 import { Popover } from "./Popover";
+import { navigate } from "./router";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 // The most of each the API and the server take (see filters.ts and the worker's photoFilter).
@@ -87,12 +88,14 @@ type Editing = "add" | "person" | "folder" | "date" | "sort" | null;
 // The query, as one wrapping row of chips: a date, folders, people, and the sort. Chips of one kind are an OR of
 // each other ("Ada or Ben", "in /trips or /paris"); kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
-// (Faces), at the front; `pinned` is a person the list is already of, who is not offered again.
-export function Chips({ filters, onChange, pinned, sort = false, children }: {
+// (Faces), at the front; `pinned` is a person the list is already of, who is not offered again. `place` offers the map:
+// the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
+export function Chips({ filters, onChange, pinned, sort = false, place = true, children }: {
   filters: Filters;
   onChange: (f: Filters) => void;
   pinned?: number;
   sort?: boolean;
+  place?: boolean;
   children?: ComponentChildren;
 }) {
   const [editing, setEditing] = useState<Editing>(null);
@@ -142,6 +145,11 @@ export function Chips({ filters, onChange, pinned, sort = false, children }: {
           </Fragment>
         );
       })}
+      {place && filters.box && (
+        <Chip onOpen={() => navigate(mapUrl(filters, pinned))} onRemove={() => set({ box: null })} removeLabel="Remove the map area">
+          Map area
+        </Chip>
+      )}
       {filters.excluded && (
         <Chip onOpen={() => setEditing("add")} onRemove={() => set({ excluded: false })} removeLabel="Leave excluded images out again">
           including excluded
@@ -167,6 +175,11 @@ export function Chips({ filters, onChange, pinned, sort = false, children }: {
             <button class="btn" onClick={() => setEditing("date")}>
               Date
             </button>
+            {place && (
+              <button class="btn" onClick={() => navigate(mapUrl(filters, pinned))}>
+                Place
+              </button>
+            )}
             <label class="check">
               <input type="checkbox" checked={filters.excluded} onChange={(e) => set({ excluded: e.currentTarget.checked })} /> Show excluded images
             </label>

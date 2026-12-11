@@ -28,10 +28,13 @@ interface Kind {
   where: string;
 }
 
-export const KINDS: Record<"render" | "faces" | "video", Kind> = {
+export const KINDS: Record<"render" | "faces" | "video" | "locate", Kind> = {
   render: { state: "render_state", tries: "render_tries", after: "render_after", error: "render_error", where: "thumb_state = 'unsupported' AND kind = 'photo'" },
   // A video's poster (it becomes its thumbnails), preview clip and metadata. The runner asks for it only when it has ffmpeg.
   video: { state: "video_state", tries: "video_tries", after: "video_after", error: "video_error", where: "kind = 'video'" },
+  // Reads where a video already indexed was recorded, from its tags: no poster, clip or upload. Rows are never queued
+  // for it but by the migration that added the column, since a video's own work reports its location.
+  locate: { state: "locate_state", tries: "locate_tries", after: "locate_after", error: "locate_error", where: "kind = 'video' AND video_state = 'done'" },
   faces: { state: "face_state", tries: "face_tries", after: "face_after", error: "face_error", where: "thumb_state = 'done' AND kind = 'photo'" },
 };
 
@@ -46,6 +49,15 @@ export const WORK_INDEXES = Object.entries(KINDS)
   .join("\n");
 
 const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
+
+// The position a result reports, when it does: both of lat and lon, in range. 0,0 is what a camera with no fix writes,
+// so it is unknown (null), as everywhere.
+const position = (a: Args): [number, number] | null => {
+  if (a.lat == null && a.lon == null) return null;
+  const lat = num(a.lat, "lat", -90, 90);
+  const lon = num(a.lon, "lon", -180, 180);
+  return lat !== 0 || lon !== 0 ? [lat, lon] : null;
+};
 
 const exifTime = (v: unknown, name: string): string => {
   const s = str(v, name, 40);
@@ -70,7 +82,7 @@ export class Work {
   // Leases up to `limit` items of the given kinds, in the order named. `next_at` is when, with nobody doing anything,
   // something more becomes claimable (a lease runs out, a wait ends); null when nothing is waiting for time.
   claim(a: Args): { items: unknown[]; next_at: number | null } {
-    if (!Array.isArray(a.kinds) || !a.kinds.length) throw invalid("kinds: expected a non-empty array of render, video, faces, reassign");
+    if (!Array.isArray(a.kinds) || !a.kinds.length) throw invalid("kinds: expected a non-empty array of render, video, locate, faces, reassign");
     const kinds = [...new Set(a.kinds.map((k) => str(k, "kinds[]", 20)))];
     for (const k of kinds) if (k !== "reassign" && !isKind(k)) throw invalid(`kinds: unknown kind ${k}`);
     const limit = a.limit === undefined ? 1 : int(a.limit, "limit", 1, MAX_CLAIM);
@@ -110,7 +122,7 @@ export class Work {
           }
           this.db.rows(`UPDATE photos SET ${k.tries} = ?, ${k.after} = ?, ${k.error} = NULL WHERE id = ?`, tries + 1, t + lease, r.id as number);
           const base = { kind, photo_id: r.id, dropbox_id: r.dropbox_id, version: thumbVersion(r.content_hash, r.rev), attempt: tries + 1, lease_until: t + lease };
-          items.push(kind === "render" || kind === "video" ? { ...base, path: r.path_display, size: r.size } : { ...base, width: r.width ?? null, height: r.height ?? null });
+          items.push(kind === "render" || kind === "video" || kind === "locate" ? { ...base, path: r.path_display, size: r.size } : { ...base, width: r.width ?? null, height: r.height ?? null });
         }
       }
       soonest(this.laterAt(k, t));
@@ -128,7 +140,7 @@ export class Work {
     if (this.db.getState("work_stopped")) return null;
     const t = this.now();
     for (const [name, k] of Object.entries(KINDS)) {
-      if (this.db.rows(`SELECT 1 FROM photos WHERE ${queued(k)} AND ${k.after} <= ? LIMIT 1`, t).length) return name === "render" ? "photos wait to be rendered" : name === "video" ? "videos wait for their poster" : "photos wait for their faces";
+      if (this.db.rows(`SELECT 1 FROM photos WHERE ${queued(k)} AND ${k.after} <= ? LIMIT 1`, t).length) return name === "render" ? "photos wait to be rendered" : name === "video" ? "videos wait for their poster" : name === "locate" ? "videos wait for their location" : "photos wait for their faces";
     }
     return this.reassignReady() ? "a face reassign pass is due" : null;
   }
@@ -267,6 +279,7 @@ export class Work {
     if (kind === "reassign") return this.finishReassign(a);
     if (kind === "render") return this.finishRender(a);
     if (kind === "video") return this.finishVideo(a);
+    if (kind === "locate") return this.finishLocate(a);
     if (kind === "faces") return this.finishFaces(a);
     throw invalid(`kind: unknown kind ${kind}`);
   }
@@ -283,12 +296,7 @@ export class Work {
     const dates = [time("exif_original"), time("exif_digitized"), time("exif_modified"), time("gps_time")];
     const zone = a.exif_offset == null ? null : str(a.exif_offset, "exif_offset", 6);
     if (zone !== null && !/^[+-]\d\d:\d\d$/.test(zone)) throw invalid("exif_offset: expected an offset like +02:00");
-    let place: [number, number] | null = null;
-    if (a.lat != null || a.lon != null) {
-      const lat = num(a.lat, "lat", -90, 90);
-      const lon = num(a.lon, "lon", -180, 180);
-      if (lat !== 0 || lon !== 0) place = [lat, lon];
-    }
+    const place = position(a);
     let size: [number, number] | null = null;
     if (a.width != null || a.height != null) size = [int(a.width, "width", 1, 200_000), int(a.height, "height", 1, 200_000)];
     const cur = this.current("render", a); // nothing changed while the thumbnails were being looked at
@@ -332,11 +340,14 @@ export class Work {
     const recorded = a.recorded == null ? null : exifTime(a.recorded, "recorded");
     const zone = a.recorded_offset == null ? null : str(a.recorded_offset, "recorded_offset", 6);
     if (zone !== null && (recorded === null || !/^[+-]\d\d:\d\d$/.test(zone))) throw invalid("recorded_offset: expected an offset like +02:00 with recorded");
+    const place = position(a);
     const cur = this.current("video", a); // nothing changed while the objects were looked at
+    // The file's own location fills only a photo with none: Dropbox's media info, or a person, may have said where.
+    const noPlace = cur.lat === null && cur.lon === null && place !== null;
     this.db.rows(
       `UPDATE photos SET thumb_state = 'done', error = NULL, video_state = 'done', video_error = NULL, video_after = 0,
-         duration = ?, preview = ?, width = ?, height = ? WHERE id = ?`,
-      duration, preview ? 1 : null, width, height, cur.id as number,
+         locate_state = 'done', locate_error = NULL, locate_after = 0, duration = ?, preview = ?, width = ?, height = ?, lat = ?, lon = ? WHERE id = ?`,
+      duration, preview ? 1 : null, width, height, noPlace ? place[0] : (cur.lat as number | null), noPlace ? place[1] : (cur.lon as number | null), cur.id as number,
     );
     if (!preview) await this.bucket.delete(`thumbs/${r.dropbox_id}/preview.mp4`); // a clip of the file before it changed
     if (recorded !== null) {
@@ -352,6 +363,19 @@ export class Work {
       this.faces.touchPhotos(`id = ? AND (taken_at IS NOT ${at} OR taken_source IS NOT ${source})`, cur.id as number);
       this.db.rows(`UPDATE photos SET ${deriveDate(this.db.dateOrder())} WHERE id = ?`, cur.id as number);
     }
+    return {};
+  }
+
+  // The location of a video already indexed, read from its tags: it is stored only for a video with none, and a video
+  // with no location tag is done with nothing stored.
+  private finishLocate(a: Args): Record<string, never> {
+    const place = position(a);
+    const cur = this.current("locate", a);
+    const noPlace = cur.lat === null && cur.lon === null && place !== null;
+    this.db.rows(
+      "UPDATE photos SET locate_state = 'done', locate_error = NULL, locate_after = 0, lat = ?, lon = ? WHERE id = ?",
+      noPlace ? place[0] : (cur.lat as number | null), noPlace ? place[1] : (cur.lon as number | null), cur.id as number,
+    );
     return {};
   }
 
@@ -461,7 +485,7 @@ export class Work {
     return this.db.rows("SELECT 1 FROM faces WHERE id = ? AND gone = 0", id).length > 0;
   }
 
-  depths(failed: { render: number; faces: number; video: number }): Record<WorkKind, QueueDepth> {
+  depths(failed: { render: number; faces: number; video: number; locate: number }): Record<WorkKind, QueueDepth> {
     const t = this.now();
     const count = (kind: keyof typeof KINDS, extra: string) => {
       const k = KINDS[kind];
@@ -480,6 +504,7 @@ export class Work {
     return {
       render: one("render", failed.render),
       video: one("video", failed.video),
+      locate: one("locate", failed.locate),
       faces: one("faces", failed.faces),
       reassign: { ready: wanted && !held && after <= t ? 1 : 0, leased: wanted && held ? 1 : 0, waiting: wanted && !held && after > t ? 1 : 0, failed: 0 },
     };

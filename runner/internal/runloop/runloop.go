@@ -38,7 +38,7 @@ const DefaultMergeThreshold = 0.62
 
 // Config is what the loop is told.
 type Config struct {
-	Kinds        []string // render, video, faces, reassign: the kinds claimed, in this order
+	Kinds        []string // render, video, locate, faces, reassign: the kinds claimed, in this order
 	Batch        int      // items claimed at once (default 8)
 	LeaseSeconds int      // lease of a batch (default 900); it must cover the batch
 	Workers      int      // items in flight (default 3)
@@ -180,13 +180,13 @@ func New(cfg Config, c *cloud.Client, det Detector) (*Runner, error) {
 	}
 	for _, k := range cfg.Kinds {
 		switch k {
-		case "render", "video":
+		case "render", "video", "locate":
 		case "faces", "reassign":
 			if det == nil {
 				return nil, fmt.Errorf("kind %s needs a face model", k)
 			}
 		default:
-			return nil, fmt.Errorf("unknown kind %q (render, video, faces, reassign)", k)
+			return nil, fmt.Errorf("unknown kind %q (render, video, locate, faces, reassign)", k)
 		}
 	}
 	if len(cfg.Kinds) == 0 {

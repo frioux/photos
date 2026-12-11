@@ -76,7 +76,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("run", &c)
 	cloudURL := fs.String("cloud", "", "the Worker's base URL ($PHOTOS_CLOUD)")
-	kinds := fs.String("kinds", "render,video,faces,reassign", "kinds of work to do (video needs ffmpeg and ffprobe with libx264, and is left out with a warning when they are missing)")
+	kinds := fs.String("kinds", "render,video,locate,faces,reassign", "kinds of work to do (video and locate need ffmpeg and ffprobe with libx264, and is left out with a warning when they are missing)")
 	faceModel := fs.String("faces", "buffalo_l", "face model set ("+strings.Join(faces.Names(), ", ")+")")
 	batch := fs.Int("batch", 8, "items claimed at once")
 	lease := fs.Int("lease", 900, "seconds a claimed batch is leased for (60 to 3600); it must cover the batch")
@@ -191,14 +191,15 @@ func cmdRun(ctx context.Context, args []string) error {
 }
 
 // kindsWithTools drops the kinds whose tools are not installed, saying so once, so that the runner never claims
-// work it cannot do and still does everything else. Today that is video, which needs ffmpeg.
+// work it cannot do and still does everything else. Today that is video and locate, which need ffmpeg and ffprobe.
 func kindsWithTools(kinds []string, available func() error, log *slog.Logger) []string {
-	if !slices.Contains(kinds, "video") {
+	needs := func(k string) bool { return k == "video" || k == "locate" }
+	if !slices.ContainsFunc(kinds, needs) {
 		return kinds
 	}
 	if err := available(); err != nil {
-		log.Warn("not doing video work (posters, hover previews, lengths of videos); everything else goes on", "err", err)
-		return slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return k == "video" })
+		log.Warn("not doing video work (posters, hover previews, lengths and locations of videos); everything else goes on", "err", err)
+		return slices.DeleteFunc(slices.Clone(kinds), needs)
 	}
 	return kinds
 }

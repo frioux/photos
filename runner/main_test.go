@@ -78,11 +78,11 @@ func TestFacesEvalEndToEnd(t *testing.T) {
 func TestKindsWithoutFfmpegLeaveVideoOutAndSayWhy(t *testing.T) {
 	var logs strings.Builder
 	log := slog.New(slog.NewTextHandler(&logs, nil))
-	kinds := []string{"render", "video", "faces", "reassign"}
+	kinds := []string{"render", "video", "locate", "faces", "reassign"}
 	if got := kindsWithTools(kinds, func() error { return errors.New("ffmpeg not found on PATH: install it") }, log); !reflect.DeepEqual(got, []string{"render", "faces", "reassign"}) {
 		t.Errorf("without ffmpeg: %v", got)
 	}
-	if !strings.Contains(logs.String(), "install it") || strings.Count(logs.String(), "\n") != 1 || !reflect.DeepEqual(kinds, []string{"render", "video", "faces", "reassign"}) {
+	if !strings.Contains(logs.String(), "install it") || strings.Count(logs.String(), "\n") != 1 || !reflect.DeepEqual(kinds, []string{"render", "video", "locate", "faces", "reassign"}) {
 		t.Errorf("one line was expected, and the caller's list left alone: %q %v", logs.String(), kinds)
 	}
 	if got := kindsWithTools(kinds, func() error { return nil }, log); !reflect.DeepEqual(got, kinds) {

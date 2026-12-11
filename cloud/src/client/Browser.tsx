@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Chips } from "./Chips";
-import { apiQuery, browseUrl, hasFilters, parseSearch, PERSON, PHOTOS } from "./filters";
+import { apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
@@ -405,6 +405,11 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     <div class="screen wide">
       <header class="bar">
         <h1>{title}</h1>
+        {!selecting && (
+          <a class="btn small" href={mapUrl(filters, person)} onClick={go(mapUrl(filters, person))}>
+            Map
+          </a>
+        )}
         {edit && !selecting && (
           <button class="btn small" disabled={(faces ? data.faces : data.photos).length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
             Select

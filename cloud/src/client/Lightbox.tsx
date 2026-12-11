@@ -414,6 +414,11 @@ export function Lightbox(props: {
                   Map
                 </a>
               )}
+              {detail.lat !== null && detail.lon !== null && (
+                <a href={`/map?view=${detail.lat},${detail.lon},15`} onClick={go(`/map?view=${detail.lat},${detail.lon},15`)}>
+                  Show on map
+                </a>
+              )}
               {detail.width && detail.height && <span class="muted">{detail.width} x {detail.height}</span>}
               {detail.faces.length > 0 && (
                 <button class="link" aria-pressed={showFaces} onClick={() => setShowFaces(!showFaces)}>

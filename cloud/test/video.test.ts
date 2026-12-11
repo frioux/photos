@@ -88,6 +88,31 @@ describe("the video kind", () => {
     expect(await times("d")).toMatchObject({ taken_source: "exif_original", taken_at: "2023-05-06T07:08:09Z" });
   });
 
+  it("stores the location the file gave only when the video has no position, and refuses a bad one", async () => {
+    const a = await video("a");
+    const b = await video("b");
+    const c = await video("c");
+    await libraryRows("UPDATE photos SET lat = 10, lon = 20 WHERE id = ?", b);
+    const items = (await ok("Claim", { kinds: ["video"], limit: 3 })).items;
+    const fin = async (name: string, id: number, extra: Record<string, unknown>) => {
+      const item = items.find((i: any) => i.photo_id === id);
+      await upload(name, item.version, false);
+      return { kind: "video", photo_id: id, attempt: 1, version: item.version, width: 10, height: 10, ...extra };
+    };
+    await err("Finish", await fin("a", a, { lat: 91, lon: 0 }), "invalid");
+    await err("Finish", await fin("a", a, { lat: 1 }), "invalid"); // both or neither
+    await ok("Finish", await fin("a", a, { lat: 37.3349, lon: -122.009 }));
+    await ok("Finish", await fin("b", b, { lat: 37.3349, lon: -122.009 }));
+    await ok("Finish", await fin("c", c, { lat: 0, lon: 0 })); // 0,0 is unknown
+    const pos = async (id: number) => (await libraryRows("SELECT lat, lon FROM photos WHERE id = ?", id))[0];
+    expect(await pos(a)).toEqual({ lat: 37.3349, lon: -122.009 });
+    expect(await pos(b)).toEqual({ lat: 10, lon: 20 });
+    expect(await pos(c)).toEqual({ lat: null, lon: null });
+    const { cookie } = await signIn("Vi", "viewer");
+    const near = (await (await call("GET", "/api/map?zoom=0", undefined, cookie)).json()) as { total: number };
+    expect(near.total).toBe(2);
+  });
+
   it("waits and fails like a render, shows in the status, and is retried from it", async () => {
     const id = await video("a");
     const { cookie } = await signIn("Ow", "owner");
@@ -285,5 +310,104 @@ describe("waking the runner for videos", () => {
     await video("a");
     const res = await (await import("../src/worker/index")).default.fetch(new Request("https://photos.test/wake", { headers: { Authorization: "Bearer test-wake-token" } }), workerEnv);
     expect(await res.json()).toEqual({ wake: true, reason: "videos wait for their poster" });
+  });
+});
+
+describe("the locate kind", () => {
+  // A video already indexed (its poster made) whose position the migration queued to be read.
+  const queued = async (name: string, o: Parameters<typeof seed>[1] = {}) => {
+    const id = await video(name, o);
+    await libraryRows("UPDATE photos SET thumb_state = 'done', video_state = 'done', locate_state = 'pending' WHERE id = ?", id);
+    return id;
+  };
+
+  it("is never queued for a new video, a video waiting for its poster, a photo or a video in the bin", async () => {
+    await video("new"); // video_state pending, locate_state its default
+    const fresh = await video("fresh");
+    await libraryRows("UPDATE photos SET video_state = 'done' WHERE id = ?", fresh); // done, but locate never queued
+    const waiting = await video("waiting");
+    await libraryRows("UPDATE photos SET locate_state = 'pending' WHERE id = ?", waiting); // video work still to do
+    const photo = await seed("photo");
+    await libraryRows("UPDATE photos SET locate_state = 'pending' WHERE id = ?", photo);
+    const bin = await queued("bin");
+    await libraryRows("UPDATE photos SET trashed_at = '2024-01-01T00:00:00.000Z' WHERE id = ?", bin);
+    expect((await ok("Claim", { kinds: ["locate"], limit: 10 })).items).toEqual([]);
+    const a = await queued("a");
+    const claim = await ok("Claim", { kinds: ["locate"], limit: 10 });
+    expect(claim.items).toHaveLength(1);
+    expect(claim.items[0]).toMatchObject({ kind: "locate", photo_id: a, dropbox_id: "id:a", path: "/v/a.mov", size: 10, attempt: 1, version: "h-a" });
+  });
+
+  it("stores the position it reads, keeps one that is there, and finishes a video with no tag as done", async () => {
+    const a = await queued("a");
+    const b = await queued("b");
+    const c = await queued("c");
+    const d = await queued("d");
+    await libraryRows("UPDATE photos SET lat = 10, lon = 20 WHERE id = ?", b);
+    const items = (await ok("Claim", { kinds: ["locate"], limit: 10 })).items;
+    const fin = (id: number, extra: Record<string, unknown>) => ({ kind: "locate", photo_id: id, attempt: 1, version: items.find((i: any) => i.photo_id === id).version, ...extra });
+    await err("Finish", fin(a, { lat: 95, lon: 0 }), "invalid");
+    await err("Finish", fin(a, { lon: 5 }), "invalid");
+    await err("Finish", { ...fin(a, {}), attempt: 2 }, "conflict");
+    await ok("Finish", fin(a, { lat: 37.3349, lon: -122.009 }));
+    await ok("Finish", fin(b, { lat: 37.3349, lon: -122.009 }));
+    await ok("Finish", fin(c, {}));
+    await ok("Finish", fin(d, { lat: 0, lon: 0 }));
+    const rows = await libraryRows("SELECT id, lat, lon, locate_state, thumb_state, video_state FROM photos ORDER BY id");
+    expect(rows).toEqual([
+      { id: a, lat: 37.3349, lon: -122.009, locate_state: "done", thumb_state: "done", video_state: "done" },
+      { id: b, lat: 10, lon: 20, locate_state: "done", thumb_state: "done", video_state: "done" },
+      { id: c, lat: null, lon: null, locate_state: "done", thumb_state: "done", video_state: "done" },
+      { id: d, lat: null, lon: null, locate_state: "done", thumb_state: "done", video_state: "done" },
+    ]);
+    await err("Finish", fin(a, {}), "conflict"); // done: a second result is stale
+    expect((await ok("Claim", { kinds: ["locate"], limit: 10 })).items).toEqual([]);
+    expect((await workerEnv.BUCKET.list()).objects).toEqual([]);
+  });
+
+  it("waits and fails like the others, shows in the status, and is retried from it", async () => {
+    const id = await queued("a");
+    const { cookie } = await signIn("Ow", "owner");
+    const status = async () => (await (await call("GET", "/api/status", undefined, cookie)).json()) as Status;
+    expect((await status()).queues.locate).toEqual({ ready: 1, leased: 0, waiting: 0, failed: 0 });
+    expect((await status()).queues.video).toMatchObject({ ready: 0 });
+    let [item] = (await ok("Claim", { kinds: ["locate"] })).items;
+    expect((await status()).queues.locate).toMatchObject({ ready: 0, leased: 1 });
+    expect(await ok("Fail", { kind: "locate", photo_id: id, attempt: 1, version: item.version, error: "ffprobe: boom" })).toMatchObject({ state: "pending" });
+    expect((await status()).queues.locate).toMatchObject({ waiting: 1 });
+    await libraryRows("UPDATE photos SET locate_after = 0");
+    [item] = (await ok("Claim", { kinds: ["locate"] })).items;
+    expect(await ok("Fail", { kind: "locate", photo_id: id, attempt: 2, version: item.version, error: "gone", permanent: true })).toMatchObject({ state: "failed" });
+    const s = await status();
+    expect(s.queues.locate).toMatchObject({ failed: 1 });
+    expect(s.failed).toEqual([{ id, path: "/v/a.mov", stage: "locate", error: "gone" }]);
+    expect((await call("POST", "/api/status/retry", undefined, cookie)).status).toBe(200);
+    expect((await ok("Claim", { kinds: ["locate"] })).items).toHaveLength(1);
+  });
+
+  it("can be released and extended like the other kinds, and wakes the runner", async () => {
+    await queued("a");
+    const [item] = (await ok("Claim", { kinds: ["locate"] })).items;
+    const claim = { kind: "locate", photo_id: item.photo_id, attempt: 1, version: item.version };
+    expect((await ok("Extend", { items: [claim] })).extended).toHaveLength(1);
+    expect(await ok("Release", { items: [claim] })).toMatchObject({ released: 1, stale: [] });
+    const res = await (await import("../src/worker/index")).default.fetch(new Request("https://photos.test/wake", { headers: { Authorization: "Bearer test-wake-token" } }), workerEnv);
+    expect(await res.json()).toEqual({ wake: true, reason: "videos wait for their location" });
+  });
+
+  it("is settled when the file's content changes: the video's own work reports the location then", async () => {
+    await link();
+    const fake = fakeDropbox(page([file("a", "/a.mov", "hash-1")], "c1"));
+    fake.on.thumbs = allThumbs();
+    fake.on.metadata = () => fileInfo();
+    await runInDurableObject(libraryStub(), (l: Library) => l.requestSync());
+    await settle();
+    const id = (await libraryRows<{ id: number }>("SELECT id FROM photos"))[0].id;
+    expect(await photoRow(id)).toMatchObject({ locate_state: "done" }); // a new video is not queued
+    await libraryRows("UPDATE photos SET video_state = 'done', locate_state = 'pending', locate_tries = 2, locate_after = 5, locate_error = 'x', lat = 1, lon = 2 WHERE id = ?", id);
+    fakeDropbox(page([file("a", "/a.mov", "hash-2")], "c2")).on.metadata = () => fileInfo();
+    await runInDurableObject(libraryStub(), (l: Library) => l.requestSync());
+    await settle();
+    expect(await photoRow(id)).toMatchObject({ video_state: "pending", locate_state: "done", locate_tries: 0, locate_after: 0, locate_error: null, lat: null, lon: null });
   });
 });

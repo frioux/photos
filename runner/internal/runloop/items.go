@@ -164,6 +164,8 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 		err = r.render(ctx, it)
 	case "video":
 		err = r.video(ctx, it)
+	case "locate":
+		err = r.locate(ctx, it)
 	case "faces":
 		ids, err = r.faces(ctx, it)
 	default:
@@ -173,7 +175,7 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 	case err == nil:
 		h.settle()
 		return done, ids, nil
-	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render" && it.Kind != "video":
+	case cloud.IsCode(err, "conflict") || cloud.IsCode(err, "not_found") && it.Kind != "render" && it.Kind != "video" && it.Kind != "locate":
 		h.settle()
 		return dropped, nil, err // stale: the Worker has moved on
 	case errors.Is(context.Cause(ctx), errStaleClaim):
@@ -388,12 +390,14 @@ func (r *Runner) video(ctx context.Context, it item) error {
 	}
 	args := videoFinish(it, info, clip != nil)
 	err = r.cloud.Call(ctx, "Finish", args, nil)
-	if cloud.IsCode(err, "invalid") && (args["recorded"] != nil || args["duration"] != nil) {
-		// The files are in place; never lose them over a date or a length.
+	if cloud.IsCode(err, "invalid") && (args["recorded"] != nil || args["duration"] != nil || args["lat"] != nil) {
+		// The files are in place; never lose them over a date, a length or a place.
 		r.log.Warn("the Worker refused the metadata; finishing without it", "photo", it.PhotoID, "err", err)
 		delete(args, "recorded")
 		delete(args, "recorded_offset")
 		delete(args, "duration")
+		delete(args, "lat")
+		delete(args, "lon")
 		err = r.cloud.Call(ctx, "Finish", args, nil)
 	}
 	if err != nil {
@@ -404,13 +408,16 @@ func (r *Runner) video(ctx context.Context, it item) error {
 	return nil
 }
 
-// videoFinish is the Finish call for a video: its length, displayed size and recording time, as the camera's wall clock
-// with its zone when the file gave one, else as UTC with no zone.
+// videoFinish is the Finish call for a video: its length, displayed size, location and recording time, as the camera's
+// wall clock with its zone when the file gave one, else as UTC with no zone.
 func videoFinish(it item, info video.Info, preview bool) map[string]any {
 	args := map[string]any{"kind": "video", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version,
 		"width": info.Width, "height": info.Height, "preview": preview}
 	if info.Duration != nil {
 		args["duration"] = *info.Duration
+	}
+	if info.Location != nil {
+		args["lat"], args["lon"] = info.Location.Lat, info.Location.Lon
 	}
 	if !info.Recorded.IsZero() {
 		at := info.Recorded.UTC()
@@ -425,6 +432,53 @@ func videoFinish(it item, info video.Info, preview bool) map[string]any {
 		}
 	}
 	return args
+}
+
+// locate reads where an already indexed video was recorded, from the tags of the original over its Dropbox link:
+// no poster, no clip, nothing uploaded. A video with no location tag finishes with none, and the Worker marks it done.
+func (r *Runner) locate(ctx context.Context, it item) error {
+	var link struct {
+		URL string `json:"url"`
+	}
+	if err := r.cloud.Call(ctx, "OriginalLink", map[string]any{"photo_id": it.PhotoID}, &link); err != nil {
+		if cloud.IsCode(err, "not_found") {
+			return permanent("the file is gone from Dropbox: %v", err)
+		}
+		return err
+	}
+	select {
+	case r.cpu <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	info, err := func() (video.Info, error) {
+		defer func() { <-r.cpu }()
+		return video.Probe(ctx, link.URL)
+	}()
+	if err != nil {
+		if strings.Contains(err.Error(), "no video stream") {
+			return permanent("not a video: %v", err)
+		}
+		return fmt.Errorf("probe: %w", err)
+	}
+	args := map[string]any{"kind": "locate", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version}
+	if info.Location != nil {
+		args["lat"], args["lon"] = info.Location.Lat, info.Location.Lon
+	}
+	if err := r.cloud.Call(ctx, "Finish", args, nil); err != nil {
+		if !cloud.IsCode(err, "invalid") || info.Location == nil {
+			return err
+		}
+		// A place the Worker will not take is no reason to try again: finish without it.
+		r.log.Warn("the Worker refused the location; finishing without it", "photo", it.PhotoID, "err", err)
+		delete(args, "lat")
+		delete(args, "lon")
+		if err := r.cloud.Call(ctx, "Finish", args, nil); err != nil {
+			return err
+		}
+	}
+	r.log.Info("located", "photo", it.PhotoID, "found", info.Location != nil)
+	return nil
 }
 
 // plausibleTime is what the Worker accepts as an EXIF date: between 1990 and 24 hours from now.

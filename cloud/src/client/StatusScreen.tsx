@@ -222,7 +222,7 @@ export function StatusScreen({ user }: { user: User }) {
     await api("POST", "/api/status/retry");
     await load();
   });
-  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.video.failed ?? 0) + (status?.queues.faces.failed ?? 0) + (status?.captions.counts.failed ?? 0);
+  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.video.failed ?? 0) + (status?.queues.locate.failed ?? 0) + (status?.queues.faces.failed ?? 0) + (status?.captions.counts.failed ?? 0);
 
   return (
     <div class="screen">
@@ -361,6 +361,7 @@ export function StatusScreen({ user }: { user: User }) {
               <ul class="kv">
                 <Queue title="Rendering" q={status.queues.render} />
                 <Queue title="Videos" q={status.queues.video} />
+                <Queue title="Video locations" q={status.queues.locate} />
                 <Queue title="Faces" q={status.queues.faces} />
                 <li>
                   <span>Reassign pass</span>
