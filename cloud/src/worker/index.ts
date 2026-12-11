@@ -1,6 +1,6 @@
 import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
-  registerOptions, registerVerify, requireUser,
+  registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
 import type { Box } from "../shared/types";
 import { tellObjects } from "./build";
@@ -8,6 +8,9 @@ import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library, type PhotoFilter } from "./library";
 import { faceCrop, runnerAuthorized, runnerFacePut, runnerPreviewPut, runnerRpc, runnerSocket, runnerSourceGet, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
+import {
+  tvApprove, tvDeny, tvDeviceDelete, tvDevices, tvMe, tvPair, tvPairingGet, tvPhoto, tvSourcePhotos, tvSources, tvState, tvToken,
+} from "./tv";
 import { dropboxWebhook } from "./webhook";
 
 export { Directory, Library };
@@ -208,7 +211,7 @@ route("GET", "/api/folders", async (request, env) => {
 // its content version (both are in the photo list), so it can be cached for good. R2's copy carries the version it
 // was written for; an older URL after the content changed is a 404.
 route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/(sm|lg)", async (request, env, [dropboxId, version, size]) => {
-  await requireUser(request, env);
+  await requireDeviceOrUser(request, env);
   const etag = `"${version}-${size}"`;
   const headers = { ETag: etag, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" };
   const wanted = request.headers.get("If-None-Match")?.split(",").map((t) => t.trim().replace(/^W\//, ""));
@@ -225,7 +228,7 @@ route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/(sm|lg)", async (request, env, 
 // video in ranges, so `Range` is answered: 206 with Content-Range, 416 when no byte of it exists, and the whole clip when
 // the header is not a single byte range.
 route("GET", "/thumb/(id:[\\w-]+)/([\\w-]{1,64})/preview", async (request, env, [dropboxId, version]) => {
-  await requireUser(request, env);
+  await requireDeviceOrUser(request, env);
   const etag = `"${version}-preview"`;
   const headers = {
     ETag: etag, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
@@ -274,6 +277,20 @@ route("GET", "/face/(\\d{1,15})", async (request, env, params) => {
   await requireUser(request, env);
   return faceCrop(request, env, params);
 });
+
+// ---- TVs: a packaged app pairs by a code (see CLAUDE.md), then holds a bearer device token ----
+route("POST", "/api/tv/pair", tvPair);
+route("POST", "/api/tv/token", tvToken);
+route("GET", "/api/tv/pairings/([^/]+)", tvPairingGet);
+route("POST", "/api/tv/pairings/([^/]+)/approve", tvApprove);
+route("POST", "/api/tv/pairings/([^/]+)/deny", tvDeny);
+route("GET", "/api/tv/devices", tvDevices);
+route("DELETE", "/api/tv/devices/([^/]+)", tvDeviceDelete);
+route("GET", "/api/tv/sources", tvSources);
+route("GET", "/api/tv/sources/([^/]+)/photos", tvSourcePhotos);
+route("GET", "/api/tv/photos/(\\d+)", tvPhoto);
+route("GET", "/api/tv/me", tvMe);
+route("PUT", "/api/tv/state", tvState);
 
 // ---- people and faces: anyone signed in reads, an editor or owner writes ----
 route("GET", "/api/people", async (request, env) => {
@@ -464,42 +481,66 @@ route("GET", "/api/dropbox/callback", async (request, env) => {
 const decode = (s: string) => decodeURIComponent(s); // throws URIError on malformed escapes
 
 // Cookie-authenticated routes are cross-site-request-forgery targets (sibling subdomains are same-site, so
-// SameSite does not help): every mutating /api request must come from our own origin.
+// SameSite does not help): every mutating /api request must come from our own origin. The exceptions are the two calls
+// a TV makes before it has anything (they read no cookie; a packaged app's Origin is "null" or absent) and a request to
+// /api/tv/ with an Authorization header, which is a device's and never uses the cookie (see requireCookieUser).
 function csrfBlocked(request: Request, env: Env, path: string): boolean {
   if (request.method === "GET" || request.method === "HEAD" || !path.startsWith("/api/")) return false;
+  if (path === "/api/tv/pair" || path === "/api/tv/token") return false;
+  if (path.startsWith("/api/tv/") && request.headers.has("Authorization")) return false;
   return request.headers.get("Origin") !== env.ORIGIN;
+}
+
+// The TV app is cross-origin: it may read these paths from anywhere, and holds no cookie, so credentials are never allowed.
+const isTvPath = (path: string) => path.startsWith("/api/tv/") || path.startsWith("/thumb/");
+
+const CORS = { "Access-Control-Allow-Origin": "*" };
+const PREFLIGHT = {
+  ...CORS, "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS", "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Max-Age": "86400",
+};
+
+async function handle(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  // Awaited, so an older object has reset before this request's own calls reach it, not in the middle of them.
+  // Only the first request of an isolate waits: later ones find the objects told, and a failed call is swallowed.
+  await tellObjects(env, ctx);
+  const url = new URL(request.url);
+  try {
+    if (url.pathname === "/webhook/dropbox") return await dropboxWebhook(request, env);
+    // The runner's token, and only it, opens /runner; a cookie never does, and the token opens nothing else.
+    if (url.pathname.startsWith("/runner/") && !(await runnerAuthorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
+    if (csrfBlocked(request, env, url.pathname)) throw fail(403, "cross-origin request refused");
+    for (const [method, pattern, handler] of routes) {
+      const m = request.method === method ? pattern.exec(url.pathname) : null;
+      if (!m) continue;
+      let params: string[];
+      try {
+        params = m.slice(1).map(decode);
+      } catch {
+        return fail(404, "not found");
+      }
+      return await handler(request, env, params);
+    }
+    return fail(404, "not found");
+  } catch (e) {
+    if (e instanceof Response) return e;
+    const mapped = libraryFailure(e);
+    if (mapped instanceof Response) return mapped;
+    console.error(e);
+    return fail(500, "internal error");
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
-    // Awaited, so an older object has reset before this request's own calls reach it, not in the middle of them.
-    // Only the first request of an isolate waits: later ones find the objects told, and a failed call is swallowed.
-    await tellObjects(env, ctx);
-    const url = new URL(request.url);
-    try {
-      if (url.pathname === "/webhook/dropbox") return await dropboxWebhook(request, env);
-      // The runner's token, and only it, opens /runner; a cookie never does, and the token opens nothing else.
-      if (url.pathname.startsWith("/runner/") && !(await runnerAuthorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
-      if (csrfBlocked(request, env, url.pathname)) throw fail(403, "cross-origin request refused");
-      for (const [method, pattern, handler] of routes) {
-        const m = request.method === method ? pattern.exec(url.pathname) : null;
-        if (!m) continue;
-        let params: string[];
-        try {
-          params = m.slice(1).map(decode);
-        } catch {
-          return fail(404, "not found");
-        }
-        return await handler(request, env, params);
-      }
-      return fail(404, "not found");
-    } catch (e) {
-      if (e instanceof Response) return e;
-      const mapped = libraryFailure(e);
-      if (mapped instanceof Response) return mapped;
-      console.error(e);
-      return fail(500, "internal error");
-    }
+    const path = new URL(request.url).pathname;
+    if (!isTvPath(path)) return handle(request, env, ctx);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: PREFLIGHT });
+    // Every answer on these paths, errors included, is readable by the TV.
+    const res = await handle(request, env, ctx);
+    const out = new Response(res.body, res);
+    for (const [name, value] of Object.entries(CORS)) out.headers.set(name, value);
+    return out;
   },
 
   // The safety net for a missed webhook.

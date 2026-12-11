@@ -138,6 +138,9 @@ export function Account({ user, search }: { user: User; search: string }) {
       </header>
       <div class="scroll pad stack">
         <Passkeys />
+        <a class="btn" href="/tv" onClick={go("/tv")}>
+          TVs
+        </a>
         {user.role === "owner" && <Dropbox search={search} />}
         {user.role === "owner" && <Admin me={user} />}
         <button class="btn danger" onClick={() => void signOut()}>

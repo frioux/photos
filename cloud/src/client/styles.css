@@ -266,3 +266,7 @@ select.input { appearance: auto; }
 .leaflet-bottom { padding-bottom: var(--sab); }
 .leaflet-left { padding-left: var(--sal); }
 .leaflet-right { padding-right: var(--sar); }
+
+/* TVs */
+.tv-code { font-size: 40px; font-weight: 700; letter-spacing: 0.08em; text-align: center; font-variant-numeric: tabular-nums; }
+.tv-photo { display: block; width: 100%; max-width: 320px; border-radius: 10px; }

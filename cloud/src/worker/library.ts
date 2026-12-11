@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
 } from "../shared/types";
 import {
@@ -133,6 +133,10 @@ function outside(prefixes: string[]): { where: string[]; args: SqlStorageValue[]
 
 // The most squares a map response lists.
 const MAP_CELLS = 500;
+
+// A TV's source id for a folder is this and the folder's lower-case path; a page of its photos is this many.
+const FOLDER_SOURCE = "folder:";
+const TV_PAGE = 5000;
 
 const SORT_AT = "COALESCE(taken_at, server_modified)";
 
@@ -361,6 +365,8 @@ export class Library extends DurableObject<Env> {
         ${WORK_INDEXES}
         -- What the bin (newest first) and the Dropbox delete read: the photos waiting to be deleted from Dropbox.
         CREATE INDEX IF NOT EXISTS photos_trashed ON photos (trashed_at DESC, id DESC) WHERE trashed_at IS NOT NULL AND deleted_at IS NULL;
+        -- What a TV slideshow pages through: the photos it can show, by id.
+        CREATE INDEX IF NOT EXISTS photos_slideshow ON photos (id) WHERE deleted_at IS NULL AND trashed_at IS NULL AND kind = 'photo' AND thumb_state = 'done';
         ${FACE_SCHEMA}
         ${CAPTION_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
@@ -2020,6 +2026,55 @@ export class Library extends DurableObject<Env> {
       photos: [...photos.values()],
       nextCursor: rows.length > opts.limit && last ? `${last.sort_at}~${last.id}~${last.face_id}` : null,
     };
+  }
+
+  // What a TV can pick: "all", then the folders under `parent` ("folder:<path>"; none for the top) as sources, each saying
+  // whether it has folders of its own. Throws "invalid parent" for an id that is not a folder holding photos.
+  tvSources(parent: string | null): TvSource[] {
+    let base = "";
+    if (parent !== null) {
+      if (!parent.startsWith(FOLDER_SOURCE)) throw new Error("invalid parent");
+      base = normalizePrefix(parent.slice(FOLDER_SOURCE.length));
+    }
+    const listing = this.folders(base || null, false);
+    if (parent !== null && !listing.photos) throw new Error("invalid parent");
+    const folders = listing.folders.map((f): TvSource => ({
+      id: FOLDER_SOURCE + f.path, name: f.name, children: this.folders(f.path, false).folders.length > 0,
+    }));
+    return parent === null ? [{ id: "all", name: "All photos", children: false }, ...folders] : folders;
+  }
+
+  // The photos a slideshow can show of a source ("all" or "folder:<path>", whole subtree): the timeline's visibility
+  // (not removed, not in the bin, not under a search exclude) and only photos whose thumbnail is made. By id, after `cursor`.
+  tvPhotos(source: string, cursor: string | null): TvPhotosResponse {
+    if (source !== "all" && !source.startsWith(FOLDER_SOURCE)) throw new Error("invalid source");
+    const folder = source === "all" ? null : source.slice(FOLDER_SOURCE.length);
+    const where = [SHOWN, "kind = 'photo'", "thumb_state = 'done'"];
+    const args: SqlStorageValue[] = [];
+    if (cursor !== null) {
+      if (!/^[1-9]\d{0,15}$/.test(cursor)) throw new Error("invalid cursor");
+      where.push("id > ?");
+      args.push(Number(cursor));
+    }
+    if (folder !== null) {
+      const path = normalizePrefix(folder);
+      where.push(`(path_lower = ? OR (${FOLDER_RANGE}))`);
+      args.push(path, ...folderRange(path));
+    }
+    const out = outside(this.searchExcludePrefixes());
+    where.push(...out.where);
+    args.push(...out.args);
+    // SQLite would pick photos_status for the whole library and sort; the id index is what walks it in order and stops at the page.
+    const rows = this.rows(
+      `SELECT id, dropbox_id, content_hash, rev, taken_at FROM photos ${folder === null ? "INDEXED BY photos_slideshow" : ""} WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`,
+      ...args, TV_PAGE + 1,
+    );
+    const photos = rows.slice(0, TV_PAGE).map((r): TvPhoto => ({
+      id: String(r.id),
+      thumb: `/thumb/${r.dropbox_id as string}/${thumbVersion(r.content_hash, r.rev)}/lg`,
+      takenAt: (r.taken_at as string | null) ?? null,
+    }));
+    return { photos, nextCursor: rows.length > TV_PAGE ? photos[photos.length - 1].id : null };
   }
 
   // One photo with everything known about it.

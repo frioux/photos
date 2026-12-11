@@ -4,10 +4,10 @@ import { useEffect, useState } from "preact/hooks";
 import type { InviteInfo, MeResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { useAction } from "./hooks";
-import { navigate } from "./router";
+import { navigate, returnPath, signInUrl } from "./router";
 import { needsBootstrap, signedIn } from "./session";
 
-export function Login() {
+export function Login({ search }: { search: string }) {
   const { busy, error, run } = useAction(async () => {
     const { challengeId, options } = await api<{
       challengeId: string;
@@ -15,7 +15,7 @@ export function Login() {
     }>("POST", "/api/auth/login/options", {});
     const response = await startAuthentication({ optionsJSON: options });
     const { user } = await api<MeResponse>("POST", "/api/auth/login/verify", { challengeId, response });
-    signedIn(user);
+    signedIn(user, returnPath(search));
   });
   return (
     <main class="auth">
@@ -46,9 +46,9 @@ export function Register({ search }: { search: string }) {
           setLoadError(errorMessage(e));
         });
     } else {
-      void needsBootstrap().then((b) => (b ? setFirstRun(true) : navigate("/login", true)));
+      void needsBootstrap().then((b) => (b ? setFirstRun(true) : navigate(signInUrl("/login", returnPath(search)), true)));
     }
-  }, [inviteToken]);
+  }, [inviteToken, search]);
 
   const { busy, error, run } = useAction(async () => {
     const trimmed = invite?.name ?? name.trim();
@@ -59,7 +59,7 @@ export function Register({ search }: { search: string }) {
     }>("POST", "/api/auth/register/options", { name: trimmed, inviteToken });
     const response = await startRegistration({ optionsJSON: options });
     const { user } = await api<MeResponse>("POST", "/api/auth/register/verify", { challengeId, response });
-    signedIn(user);
+    signedIn(user, returnPath(search));
   });
 
   if (inviteToken && invite === undefined) return <div class="center">Loading...</div>;

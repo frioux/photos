@@ -427,3 +427,45 @@ export interface SearchExcludesResponse {
 export type RpcErrorCode = "invalid" | "not_found" | "conflict" | "unavailable" | "internal";
 
 export type RpcResponse = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
+
+// ---- TV slideshows (see worker/tv.ts) ----
+
+// What a TV reports it is showing: the source it picked, the seed of the schedule and the seconds per photo.
+export interface TvDeviceState {
+  sourceId: string;
+  sourceName: string;
+  seed: string;
+  intervalSec: number;
+  updatedAt: number;
+}
+
+export interface TvDevice {
+  id: string;
+  name: string;
+  // Who approved it.
+  userName: string;
+  createdAt: number;
+  lastSeenAt: number | null;
+  state: TvDeviceState | null;
+}
+
+// Something a slideshow can be made of: "all", or "folder:<lower-case path>".
+export interface TvSource {
+  id: string;
+  name: string;
+  // Whether `GET /api/tv/sources?parent=<id>` has anything to list.
+  children: boolean;
+}
+
+export interface TvPhoto {
+  // The photo id, as a decimal string.
+  id: string;
+  // The path of the large thumbnail.
+  thumb: string;
+  takenAt: string | null;
+}
+
+export interface TvPhotosResponse {
+  photos: TvPhoto[];
+  nextCursor: string | null;
+}

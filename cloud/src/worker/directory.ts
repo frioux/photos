@@ -1,13 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
 import { checkBuild } from "./build";
 import type { Env } from "./http";
-import type { InviteInfo, InviteSummary, Passkey, Role, User, UserSummary } from "../shared/types";
+import type { InviteInfo, InviteSummary, Passkey, Role, TvDevice, TvDeviceState, User, UserSummary } from "../shared/types";
 
 const CHALLENGE_TTL = 5 * 60_000;
 const DAY = 86_400_000;
 // Sessions slide: each use pushes the expiry out again, at most once a day.
 const SESSION_TTL = 30 * DAY;
 const INVITE_TTL = 7 * DAY;
+// A TV's pairing code lives ten minutes; at most this many are live at once (anyone on the internet may start one).
+export const TV_PAIRING_TTL = 600;
+const TV_PAIRINGS_MAX = 50;
+// A device's last_seen_at is written at most this often, so image requests do not write.
+const TV_SEEN_EVERY = 60 * 60_000;
 
 export interface StoredCredential {
   id: string;
@@ -59,6 +64,12 @@ export class Directory extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions (expires_at);
         CREATE TABLE IF NOT EXISTS invites (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
           role TEXT NOT NULL, user_id TEXT, created_by TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, used_by TEXT);
+        CREATE TABLE IF NOT EXISTS tv_pairings (device_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+          approved_by TEXT, expires_at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS tv_pairings_expiry ON tv_pairings (expires_at);
+        CREATE TABLE IF NOT EXISTS tv_devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+          user_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER, state TEXT);
+        CREATE INDEX IF NOT EXISTS tv_devices_user ON tv_devices (user_id);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       `);
       // Passkeys are bound to the rpID. Never delete auth data because of configuration; just say so.
@@ -100,6 +111,8 @@ export class Directory extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM sessions WHERE user_id = ?", id);
       this.sql.exec("DELETE FROM credentials WHERE user_id = ?", id);
+      this.sql.exec("DELETE FROM tv_devices WHERE user_id = ?", id);
+      this.sql.exec("DELETE FROM tv_pairings WHERE approved_by = ?", id);
       this.sql.exec("DELETE FROM invites WHERE used_at IS NULL AND (user_id = ? OR created_by = ?)", id, id);
       this.sql.exec("DELETE FROM users WHERE id = ?", id);
     });
@@ -276,5 +289,104 @@ export class Directory extends DurableObject<Env> {
 
   deleteInvite(id: number): boolean {
     return this.sql.exec("DELETE FROM invites WHERE id = ? AND used_at IS NULL", id).rowsWritten > 0;
+  }
+
+  // ---- TVs ----
+  // Starts a pairing under a code the TV shows. "taken" means the code is in use (the caller draws another), "full" that
+  // too many are waiting. Expired pairings are deleted first.
+  tvPair(deviceHash: string, userCode: string, name: string): "ok" | "taken" | "full" {
+    return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.sql.exec("DELETE FROM tv_pairings WHERE expires_at < ?", now);
+      if ((this.rows("SELECT COUNT(*) AS n FROM tv_pairings")[0].n as number) >= TV_PAIRINGS_MAX) return "full";
+      if (this.rows("SELECT 1 FROM tv_pairings WHERE user_code = ?", userCode).length) return "taken";
+      this.sql.exec(
+        "INSERT INTO tv_pairings (device_hash, user_code, name, expires_at) VALUES (?, ?, ?, ?)",
+        deviceHash, userCode, name, now + TV_PAIRING_TTL * 1000,
+      );
+      return "ok";
+    });
+  }
+
+  // The name of the TV waiting under `userCode`, or null when there is none (or it expired).
+  tvPairing(userCode: string): { name: string; userCode: string } | null {
+    const r = this.rows("SELECT name FROM tv_pairings WHERE user_code = ? AND expires_at >= ?", userCode, Date.now())[0];
+    return r ? { name: r.name as string, userCode } : null;
+  }
+
+  // The user approves what the TV shows. A pairing someone else approved already stays theirs.
+  tvApprove(userCode: string, userId: string): "ok" | "not found" | "taken" {
+    const r = this.rows("SELECT approved_by FROM tv_pairings WHERE user_code = ? AND expires_at >= ?", userCode, Date.now())[0];
+    if (!r) return "not found";
+    if (r.approved_by !== null && r.approved_by !== userId) return "taken";
+    this.sql.exec("UPDATE tv_pairings SET approved_by = ? WHERE user_code = ?", userId, userCode);
+    return "ok";
+  }
+
+  tvDeny(userCode: string): void {
+    this.sql.exec("DELETE FROM tv_pairings WHERE user_code = ?", userCode);
+  }
+
+  // The TV asks. Once approved, in one step the device is made (holding only the hash of `tokenHash`'s token) and the
+  // pairing deleted, so a token is handed out once. "gone": unknown, expired, denied, or approved by a user who no longer exists.
+  tvClaim(deviceHash: string, tokenHash: string): "pending" | "gone" | { id: string; name: string } {
+    return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const r = this.rows("SELECT name, approved_by, expires_at FROM tv_pairings WHERE device_hash = ?", deviceHash)[0];
+      if (!r) return "gone";
+      if ((r.expires_at as number) < now) {
+        this.sql.exec("DELETE FROM tv_pairings WHERE device_hash = ?", deviceHash);
+        return "gone";
+      }
+      if (r.approved_by === null) return "pending";
+      this.sql.exec("DELETE FROM tv_pairings WHERE device_hash = ?", deviceHash);
+      if (!this.getUser(r.approved_by as string)) return "gone";
+      const id = crypto.randomUUID();
+      this.sql.exec(
+        "INSERT INTO tv_devices (id, token_hash, name, user_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        id, tokenHash, r.name as string, r.approved_by as string, now,
+      );
+      return { id, name: r.name as string };
+    });
+  }
+
+  // The device holding this token, while the user who approved it exists. last_seen_at moves at most once an hour.
+  tvDevice(tokenHash: string): { id: string; name: string; userId: string; userName: string } | null {
+    const r = this.rows(
+      `SELECT d.id, d.name, d.user_id, d.last_seen_at, u.name AS user_name FROM tv_devices d JOIN users u ON u.id = d.user_id
+       WHERE d.token_hash = ?`,
+      tokenHash,
+    )[0];
+    if (!r) return null;
+    const now = Date.now();
+    if (r.last_seen_at === null || (r.last_seen_at as number) < now - TV_SEEN_EVERY) {
+      this.sql.exec("UPDATE tv_devices SET last_seen_at = ? WHERE id = ?", now, r.id as string);
+    }
+    return { id: r.id as string, name: r.name as string, userId: r.user_id as string, userName: r.user_name as string };
+  }
+
+  // An owner sees every device, anyone else the ones they approved.
+  tvDevices(viewer: User): TvDevice[] {
+    return this.rows(
+      `SELECT d.id, d.name, d.created_at, d.last_seen_at, d.state, u.name AS user_name FROM tv_devices d JOIN users u ON u.id = d.user_id
+       WHERE ? OR d.user_id = ? ORDER BY d.created_at, d.id`,
+      viewer.role === "owner" ? 1 : 0, viewer.id,
+    ).map((r) => ({
+      id: r.id as string,
+      name: r.name as string,
+      userName: r.user_name as string,
+      createdAt: r.created_at as number,
+      lastSeenAt: (r.last_seen_at as number | null) ?? null,
+      state: r.state ? (JSON.parse(r.state as string) as TvDeviceState) : null,
+    }));
+  }
+
+  // The owner, or the user who approved the device, removes it; its token stops working at once.
+  tvDeleteDevice(id: string, user: User): boolean {
+    return this.sql.exec("DELETE FROM tv_devices WHERE id = ? AND (? OR user_id = ?)", id, user.role === "owner" ? 1 : 0, user.id).rowsWritten > 0;
+  }
+
+  tvSetState(id: string, state: Omit<TvDeviceState, "updatedAt">): void {
+    this.sql.exec("UPDATE tv_devices SET state = ? WHERE id = ?", JSON.stringify({ ...state, updatedAt: Date.now() }), id);
   }
 }

@@ -37,6 +37,35 @@ export async function requireUser(request: Request, env: Env, min: Role = "viewe
   return user;
 }
 
+export interface Device {
+  id: string;
+  name: string;
+  userId: string;
+  userName: string;
+}
+
+// The TV holding the bearer token. Only the routes a TV may call use this (see tv.ts and the thumbnail routes); every other
+// route calls requireUser, which looks at the cookie alone.
+export async function requireDevice(request: Request, env: Env): Promise<Device> {
+  const m = /^Bearer (\S+)$/i.exec((request.headers.get("Authorization") ?? "").trim());
+  const device = m ? await directory(env).tvDevice(await sha256Hex(m[1])) : null;
+  if (!device) throw fail(401, "unknown or removed device");
+  return device;
+}
+
+// For what both a TV and a signed-in user may read. A request carrying Authorization is a device's and nothing else:
+// a bad token is refused, not retried as the cookie.
+export async function requireDeviceOrUser(request: Request, env: Env): Promise<void> {
+  if (request.headers.has("Authorization")) await requireDevice(request, env);
+  else await requireUser(request, env);
+}
+
+// For the cookie-only routes under /api/tv: a request that carries Authorization is a device's, never a user's.
+export async function requireCookieUser(request: Request, env: Env): Promise<User> {
+  if (request.headers.has("Authorization")) throw fail(401, "not signed in");
+  return requireUser(request, env);
+}
+
 export async function authStatus(env: Env): Promise<Response> {
   return json({ needsBootstrap: (await directory(env).userCount()) === 0 });
 }

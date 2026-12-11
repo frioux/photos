@@ -119,6 +119,11 @@ for now even when it is armed for later (a metadata retry, the caption cap's mid
   streams `thumbs/<dropbox id>/<size>.jpg` from R2 without asking the Library, `Cache-Control: private, max-age=31536000,
   immutable`, ETag from the version, 404 if the object's stored version differs. `GET /api/photos/<id>/original`
   redirects to a fresh Dropbox temporary link (valid four hours), never cached.
+- TV slideshow API (see `CLAUDE.md`): unauthenticated `POST /api/tv/pair {name?}` and `POST /api/tv/token {deviceCode}`; cookie
+  routes `GET /api/tv/pairings/:code`, `POST .../approve|deny`, `GET /api/tv/devices`, `DELETE /api/tv/devices/:id`; device or
+  cookie `GET /api/tv/sources[?parent=]`, `GET /api/tv/sources/:id/photos?cursor=` (5000 per page, by id), `GET /api/tv/photos/:id`
+  and `GET /thumb/*`; device only `GET /api/tv/me` (with `now`, the server's clock in ms) and `PUT /api/tv/state`. A device token
+  is `Authorization: Bearer`; these paths answer CORS `*` without credentials.
 - One file Dropbox always errors on cannot stall the queue: a failing batch is retried photo by photo and the photo that
   fails alone is marked `failed` (same for metadata). If nothing succeeds the error backs off, and after five rounds the
   photos at the head of the queue are marked `failed` so the rest go on.

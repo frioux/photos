@@ -1,6 +1,6 @@
 import type { AuthStatusResponse, MeResponse, User } from "../shared/types";
 import { ApiError, api, setUnauthorizedHandler } from "./api";
-import { navigate } from "./router";
+import { navigate, signInUrl } from "./router";
 import { createStore } from "./store";
 
 interface Session {
@@ -13,7 +13,7 @@ export const session = createStore<Session>({ user: null, ready: false, error: "
 
 setUnauthorizedHandler(() => {
   session.set({ user: null, ready: true, error: "" });
-  navigate("/login", true);
+  navigate(signInUrl("/login", location.pathname + location.search), true);
 });
 
 export async function loadSession(): Promise<void> {
@@ -34,9 +34,9 @@ export async function needsBootstrap(): Promise<boolean> {
   }
 }
 
-export function signedIn(user: User): void {
+export function signedIn(user: User, to = "/"): void {
   session.set({ user, ready: true, error: "" });
-  navigate("/", true);
+  navigate(to, true);
 }
 
 export async function signOut(): Promise<void> {

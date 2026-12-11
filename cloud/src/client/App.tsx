@@ -8,7 +8,8 @@ import { MergeReview } from "./MergeReview";
 import { UndoNotice } from "./merge";
 import { PeopleScreen, PersonScreen } from "./PeopleScreen";
 import { loadSession, needsBootstrap, session } from "./session";
-import { navigate, useLocation } from "./router";
+import { navigate, returnPath, signInUrl, useLocation } from "./router";
+import { Tv } from "./Tv";
 import { StatusScreen } from "./StatusScreen";
 import { useStore } from "./store";
 import type { User } from "../shared/types";
@@ -24,11 +25,11 @@ export function App() {
 
   useEffect(() => {
     if (!ready) return;
-    if (user && publicPath) navigate("/", true);
+    if (user && publicPath) navigate(returnPath(search), true);
     else if (!user && !error && !publicPath) {
-      void needsBootstrap().then((b) => navigate(b ? "/register" : "/login", true));
+      void needsBootstrap().then((b) => navigate(signInUrl(b ? "/register" : "/login", path + search), true));
     }
-  }, [ready, user, error, publicPath]);
+  }, [ready, user, error, publicPath, path, search]);
 
   if (!ready) return <div class="center">Loading...</div>;
   if (error) {
@@ -42,7 +43,7 @@ export function App() {
     );
   }
   if (path === "/register") return <Register search={search} />;
-  if (path === "/login") return <Login />;
+  if (path === "/login") return <Login search={search} />;
   if (!user) return <div class="center">Loading...</div>;
   return (
     <>
@@ -54,6 +55,7 @@ export function App() {
 
 function Screen({ user, path, search }: { user: User; path: string; search: string }) {
   if (path === "/account") return <Account user={user} search={search} />;
+  if (path === "/tv") return <Tv user={user} search={search} />;
   if (path === "/map") return <MapScreen user={user} />;
   if (path === "/people") return <PeopleScreen user={user} />;
   if (path === "/people/review") return <MergeReview user={user} />;

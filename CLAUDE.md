@@ -51,6 +51,18 @@ and Cloudflare container.
 - Text search: a caption and tags per photo are written at index time and searched as text in the Worker,
   so search works while the runner is asleep. Image-embedding search runs on the runner and a query wakes it.
 
+## TV slideshows
+A packaged TV app (another repo, cross-origin, no cookie) shows a slideshow. It pairs by device code (`worker/tv.ts`): `POST
+/api/tv/pair` gives a device code and a short user code; a signed-in user approves it at `/tv` on a phone; the TV polls
+`POST /api/tv/token` and gets a bearer device token once (only its SHA-256 is stored, in the Directory's `tv_devices`, which
+go with the user who approved them). A device token opens only the `/api/tv/*` reads and `GET /thumb/*`; every other route calls
+`requireUser`, which reads the cookie alone. A request with an `Authorization` header is a device's and never falls back to the
+cookie. The Worker answers CORS (`*`, no credentials) on `/api/tv/` and `/thumb/` only, and the Origin check skips only pair, token
+and bearer requests. What is shown is a pure function of seed, interval, the source's photo ids and time
+(`src/shared/schedule.ts`, a port of the TV app's `schedule.js`; the phone page uses it to show what is on screen).
+A TV picks a *source*, an opaque id: `all` or `folder:<lower-case path>`. `Library.tvSources` lists them and `Library.tvPhotos` lists
+a source's photos by id; albums, when they exist, plug in there as more ids.
+
 ## Lessons carried from podpipes
 - Every external fetch has a size cap and a deadline.
 - Sockets hibernate (`ctx.acceptWebSocket`); never poll a Durable Object.
