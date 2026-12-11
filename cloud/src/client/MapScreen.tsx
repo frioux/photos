@@ -151,6 +151,9 @@ export function MapScreen({ user }: { user: User }) {
         }
         live.current = { L, map, pins };
         map.on("moveend", () => {
+          // The map fires a last move as its element leaves the page (its size goes to nothing): by then the URL is another
+          // screen's, and writing the view would bring this one back.
+          if (location.pathname !== "/map") return;
           writeView();
           clearTimeout(timer.current);
           timer.current = window.setTimeout(() => void load(), SETTLE_MS);
