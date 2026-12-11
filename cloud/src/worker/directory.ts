@@ -8,6 +8,9 @@ const DAY = 86_400_000;
 // Sessions slide: each use pushes the expiry out again, at most once a day.
 const SESSION_TTL = 30 * DAY;
 const INVITE_TTL = 7 * DAY;
+// What one address may start in an hour without being signed in (limit.ts); a sign-in from it clears the count.
+const ANON_STARTS = 10;
+const ANON_WINDOW = 3_600_000;
 // A TV's pairing code lives ten minutes; at most this many are live at once (anyone on the internet may start one).
 export const TV_PAIRING_TTL = 600;
 const TV_PAIRINGS_MAX = 50;
@@ -72,6 +75,8 @@ export class Directory extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS tv_devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
           user_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER, state TEXT);
         CREATE INDEX IF NOT EXISTS tv_devices_user ON tv_devices (user_id);
+        CREATE TABLE IF NOT EXISTS anon_starts (caller TEXT PRIMARY KEY, n INTEGER NOT NULL, since INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS anon_starts_since ON anon_starts (since);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       `);
       // Pairings from before they recorded who asked.
@@ -240,9 +245,23 @@ export class Directory extends DurableObject<Env> {
     };
   }
 
-  // ---- sessions ----
-  createSession(userId: string, tokenHash: string): void {
+  // ---- what the signed-out may start ----
+  // Counts one more thing started from an address with no session: null to go on, else when (ms) it may start another.
+  // The hour runs from the first one counted.
+  admit(caller: string): number | null {
     const now = Date.now();
+    this.sql.exec("DELETE FROM anon_starts WHERE since <= ?", now - ANON_WINDOW);
+    const r = this.rows("SELECT n, since FROM anon_starts WHERE caller = ?", caller)[0];
+    if (r && (r.n as number) >= ANON_STARTS) return (r.since as number) + ANON_WINDOW;
+    this.sql.exec("INSERT INTO anon_starts (caller, n, since) VALUES (?, 1, ?) ON CONFLICT (caller) DO UPDATE SET n = n + 1", caller, now);
+    return null;
+  }
+
+  // ---- sessions ----
+  // `caller` (limit.ts, null: unknown) has signed in, so what it started without a session is forgiven.
+  createSession(userId: string, tokenHash: string, caller: string | null): void {
+    const now = Date.now();
+    if (caller) this.sql.exec("DELETE FROM anon_starts WHERE caller = ?", caller);
     this.sql.exec("DELETE FROM sessions WHERE expires_at < ?", now);
     this.sql.exec("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)", tokenHash, userId, now + SESSION_TTL);
   }

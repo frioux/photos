@@ -31,7 +31,7 @@ export function call(method: string, path: string, body?: unknown, cookie: strin
 // Everything is emptied between tests: one object serves a whole file.
 export async function reset(): Promise<void> {
   await runInDurableObject(directoryStub(), (_d: Directory, state) => {
-    for (const t of ["users", "credentials", "challenges", "sessions", "invites", "tv_pairings", "tv_devices"]) state.storage.sql.exec(`DELETE FROM ${t}`);
+    for (const t of ["users", "credentials", "challenges", "sessions", "invites", "tv_pairings", "tv_devices", "anon_starts"]) state.storage.sql.exec(`DELETE FROM ${t}`);
   });
   await runInDurableObject(libraryStub(), async (_l: Library, state) => {
     for (const t of ["photos", "sync_state", "exclude_prefixes", "search_excludes", "r2_trash", "people", "faces", "face_rejections", "face_trash", "person_similarity", "person_different", "change_log", "runner_report", "caption_batches", "caption_batch_photos", "caption_usage", "albums"]) state.storage.sql.exec(`DELETE FROM ${t}`);
@@ -55,7 +55,7 @@ export async function signIn(name: string, role: Role): Promise<{ cookie: string
     const id = crypto.randomUUID();
     state.storage.sql.exec("INSERT INTO users (id, name, role, created_at) VALUES (?, ?, ?, ?)", id, name, role, Date.now());
     dir.addCredential(id, cred(`cred-${name}`), null);
-    dir.createSession(id, await sha256Hex(token));
+    dir.createSession(id, await sha256Hex(token), null);
     return id;
   });
   return { cookie: `session=${token}`, id };

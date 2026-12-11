@@ -35,11 +35,14 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
 
-The calls that need no sign-in are limited per address (`src/worker/limit.ts`, the `ratelimits` binding): nominally 60 a
-minute for `/api/auth/*` and as many for a TV's `POST /api/tv/pair` and `/api/tv/token`; past that the answer is 429 with
-`Retry-After`. Cloudflare counts these per machine and only roughly (tried from one address, some 600 calls in a minute had about one in
-ten refused), so it only damps a flood and the one exact limit is the Directory's: five
-pairings waiting per address, of 50 in all. An IPv6 caller is counted by its /64. Every other route refuses a request with
+The calls that need no sign-in are limited per address (`src/worker/limit.ts`), twice over. First the `ratelimits`
+binding: nominally 60 a minute for `/api/auth/*` and as many for a TV's `POST /api/tv/pair` and `/api/tv/token`, answered
+with 429 and `Retry-After`. Cloudflare counts these per machine and only roughly (tried from one address, some 600 calls
+in a minute had about one in ten refused), so it only damps a flood. Then the Directory counts exactly what an address
+*starts* without a session (`login/options`, `register/options`, a look at an invite, a pairing): ten in an hour, then 429
+until the hour that began with the first is over. A sign-in from the address clears its count. Finishing calls (`verify`,
+a TV's polling) and `/api/auth/status` are not counted. Besides that, an address may have five pairings waiting, of 50 in
+all. An IPv6 caller is counted by its /64. Every other route refuses a request with
 no credential before it reaches a Durable Object. The limits run in the Worker, so they protect the Directory, not the
 request bill: a flood is still for Cloudflare's own protection or a rate limiting rule on the zone.
 

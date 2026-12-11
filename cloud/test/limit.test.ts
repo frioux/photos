@@ -1,7 +1,8 @@
+import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
 import { caller } from "../src/worker/limit";
-import { J, ORIGIN, reset, workerEnv } from "./helpers";
+import { directoryStub, J, ORIGIN, reset, workerEnv } from "./helpers";
 
 beforeEach(reset);
 
@@ -37,7 +38,7 @@ describe("limits on the calls that need no sign-in", () => {
 
   it("stops sign-in calls from one address past 60 a minute, counted apart from a TV's polling", async () => {
     let ok = 0;
-    for (let i = 0; i < 70; i++) if ((await from("203.0.113.3", "POST", "/api/auth/login/options")).status === 200) ok++;
+    for (let i = 0; i < 70; i++) if ((await from("203.0.113.3", "GET", "/api/auth/status")).status === 200) ok++;
     expect(ok).toBe(60);
     const refused = await from("203.0.113.3", "GET", "/api/auth/status");
     expect(refused.status).toBe(429);
@@ -46,5 +47,36 @@ describe("limits on the calls that need no sign-in", () => {
     expect((await from("203.0.113.3", "POST", "/api/tv/token", { deviceCode: "x" })).status).toBe(410);
     // What needs a credential is refused as before, uncounted.
     expect((await from("203.0.113.3", "GET", "/api/me")).status).toBe(401);
+  });
+
+  it("lets one address start ten things an hour without a session, and then refuses it for the rest of the hour", async () => {
+    const ip = "203.0.113.20";
+    const statuses: number[] = [];
+    for (let i = 0; i < 12; i++) statuses.push((await from(ip, "POST", "/api/auth/login/options")).status);
+    expect(statuses).toEqual([...Array<number>(10).fill(200), 429, 429]);
+    const refused = await from(ip, "POST", "/api/tv/pair", {});
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("Retry-After")).toBe("3600");
+    expect(await J(refused)).toEqual({ error: "too many attempts from this network; try again in 60 minutes" });
+    expect((await from(ip, "GET", "/api/auth/invite?token=x")).status).toBe(429);
+    // What finishes a sign-in, and the status read, are not counted or refused; nor is another address.
+    expect((await from(ip, "GET", "/api/auth/status")).status).toBe(200);
+    expect((await from(ip, "POST", "/api/auth/login/verify", { challengeId: "x", response: { id: "x" } })).status).toBe(400);
+    expect((await from("203.0.113.21", "POST", "/api/auth/login/options")).status).toBe(200);
+  });
+
+  it("forgives an address when a sign-in from it succeeds, and when the hour is over", async () => {
+    const dir = directoryStub();
+    for (let i = 0; i < 10; i++) expect(await dir.admit("203.0.113.30")).toBeNull();
+    const until = await dir.admit("203.0.113.30");
+    expect(until).toBeGreaterThan(Date.now() + 3_590_000);
+    await dir.createSession("u1", "hash-1", "203.0.113.31"); // someone else's sign-in changes nothing
+    expect(await dir.admit("203.0.113.30")).toBe(until);
+    await dir.createSession("u1", "hash-2", "203.0.113.30");
+    expect(await dir.admit("203.0.113.30")).toBeNull();
+    // An hour after the first one counted, the count starts again.
+    for (let i = 0; i < 10; i++) await dir.admit("203.0.113.32");
+    await runInDurableObject(dir, (_d, state) => void state.storage.sql.exec("UPDATE anon_starts SET since = since - 3600000 WHERE caller = '203.0.113.32'"));
+    expect(await dir.admit("203.0.113.32")).toBeNull();
   });
 });

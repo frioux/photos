@@ -7,6 +7,7 @@ import {
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 import { ROLES, type Role, type User } from "../shared/types";
 import { directory, fail, json, newToken, oneLine, readJson, sha256Hex, type Env } from "./http";
+import { caller } from "./limit";
 
 // The server slides a session's expiry (30 days); the cookie just has to outlast it.
 const COOKIE_MAX_AGE = 400 * 86_400;
@@ -22,9 +23,9 @@ function cookie(env: Env, value: string, maxAge: number): string {
   return `session=${value}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}${secure}`;
 }
 
-async function startSession(env: Env, user: User): Promise<Response> {
+async function startSession(request: Request, env: Env, user: User): Promise<Response> {
   const token = newToken();
-  await directory(env).createSession(user.id, await sha256Hex(token));
+  await directory(env).createSession(user.id, await sha256Hex(token), caller(request));
   return json({ user }, 200, { "Set-Cookie": cookie(env, token, COOKIE_MAX_AGE) });
 }
 
@@ -146,7 +147,7 @@ export async function registerVerify(request: Request, env: Env): Promise<Respon
     if (message === "invalid invite" || message === "registration closed") throw fail(403, message);
     throw e;
   }
-  return startSession(env, user);
+  return startSession(request, env, user);
 }
 
 // A signed-in user adding a passkey (another device) to their own account.
@@ -223,7 +224,7 @@ export async function loginVerify(request: Request, env: Env): Promise<Response>
   await dir.recordUse(cred.id, verification.authenticationInfo.newCounter);
   const user = await dir.getUser(cred.userId);
   if (!user) throw fail(401, "unknown user");
-  return startSession(env, user);
+  return startSession(request, env, user);
 }
 
 export async function logout(request: Request, env: Env): Promise<Response> {
