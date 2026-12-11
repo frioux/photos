@@ -23,25 +23,26 @@ describe("limits on the calls that need no sign-in", () => {
     expect(caller(new Request(ORIGIN))).toBeNull();
   });
 
-  it("lets one address start only a few pairings a minute, and leaves other addresses alone", async () => {
+  it("lets one address have only five pairings waiting, and leaves other addresses alone", async () => {
     const statuses: number[] = [];
-    for (let i = 0; i < 5; i++) statuses.push((await from("203.0.113.1", "POST", "/api/tv/pair", {})).status);
-    expect(statuses).toEqual([200, 200, 200, 429, 429]);
-    const refused = await from("203.0.113.1", "POST", "/api/tv/pair", {});
-    expect(refused.headers.get("Retry-After")).toBe("60");
-    expect(refused.headers.get("Access-Control-Allow-Origin")).toBe("*"); // the TV can read why
-    expect(await J(refused)).toEqual({ error: "too many requests; try again in a minute" });
+    for (let i = 0; i < 7; i++) statuses.push((await from("203.0.113.1", "POST", "/api/tv/pair", {})).status);
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 429, 429]);
     expect((await from("203.0.113.2", "POST", "/api/tv/pair", {})).status).toBe(200);
     // Same /64, another address in it: the same caller.
-    for (let i = 0; i < 3; i++) await from(`2001:db8:1:2::${i + 1}`, "POST", "/api/tv/pair", {});
-    expect((await from("2001:db8:1:2:9:9:9:9", "POST", "/api/tv/pair", {})).status).toBe(429);
+    for (let i = 0; i < 5; i++) await from(`2001:db8:1:2::${i + 1}`, "POST", "/api/tv/pair", {});
+    const refused = await from("2001:db8:1:2:9:9:9:9", "POST", "/api/tv/pair", {});
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("Access-Control-Allow-Origin")).toBe("*"); // the TV can read why
   });
 
   it("stops sign-in calls from one address past 60 a minute, counted apart from a TV's polling", async () => {
     let ok = 0;
     for (let i = 0; i < 70; i++) if ((await from("203.0.113.3", "POST", "/api/auth/login/options")).status === 200) ok++;
     expect(ok).toBe(60);
-    expect((await from("203.0.113.3", "GET", "/api/auth/status")).status).toBe(429);
+    const refused = await from("203.0.113.3", "GET", "/api/auth/status");
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("Retry-After")).toBe("60");
+    expect(await J(refused)).toEqual({ error: "too many requests; try again in a minute" });
     expect((await from("203.0.113.3", "POST", "/api/tv/token", { deviceCode: "x" })).status).toBe(410);
     // What needs a credential is refused as before, uncounted.
     expect((await from("203.0.113.3", "GET", "/api/me")).status).toBe(401);

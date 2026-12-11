@@ -16,18 +16,15 @@ export function caller(request: Request): string | null {
 }
 
 // The calls anyone may make with no session, token or passkey are the only ones a stranger can have the Directory do
-// work or keep a row for, so each address gets few of them: signing in and registering (/api/auth/), a TV asking whether
-// it has been approved, and, far fewer, a TV starting a pairing (only 50 may wait at once, and one address must not be
-// able to fill them). Every other route refuses a request without a credential before it reaches an object. The answer
-// is the 429 to give, or null to go on.
+// work or keep a row for, so each address gets few of them: signing in and registering (/api/auth/), and a TV pairing
+// and asking whether it has been approved. Every other route refuses a request without a credential before it reaches
+// an object. Cloudflare's counters are kept per machine and only roughly: this holds back a flood from one address and
+// counts nothing exactly (what must be exact, how many pairings one address has waiting, the Directory counts). The
+// answer is the 429 to give, or null to go on.
 export async function limited(request: Request, env: Env, path: string): Promise<Response | null> {
-  let limiter: RateLimit;
-  let kind: string;
-  if (path === "/api/tv/pair") [limiter, kind] = [env.PAIR_LIMIT, "pair"];
-  else if (path === "/api/tv/token") [limiter, kind] = [env.ANON_LIMIT, "tv"];
-  else if (path.startsWith("/api/auth/")) [limiter, kind] = [env.ANON_LIMIT, "auth"];
-  else return null;
+  const kind = path.startsWith("/api/auth/") ? "auth" : path === "/api/tv/pair" || path === "/api/tv/token" ? "tv" : null;
+  if (!kind) return null;
   const who = caller(request);
-  if (!who || (await limiter.limit({ key: `${kind}:${who}` })).success) return null;
+  if (!who || (await env.ANON_LIMIT.limit({ key: `${kind}:${who}` })).success) return null;
   return Response.json({ error: "too many requests; try again in a minute" }, { status: 429, headers: { "Retry-After": "60" } });
 }

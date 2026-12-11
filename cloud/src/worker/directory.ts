@@ -11,6 +11,8 @@ const INVITE_TTL = 7 * DAY;
 // A TV's pairing code lives ten minutes; at most this many are live at once (anyone on the internet may start one).
 export const TV_PAIRING_TTL = 600;
 const TV_PAIRINGS_MAX = 50;
+// And at once from one address (limit.ts caller), so that no one address can fill them.
+const TV_PAIRINGS_PER_CALLER = 5;
 // A device's last_seen_at is written at most this often, so image requests do not write.
 const TV_SEEN_EVERY = 60 * 60_000;
 
@@ -65,13 +67,17 @@ export class Directory extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS invites (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
           role TEXT NOT NULL, user_id TEXT, created_by TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, used_by TEXT);
         CREATE TABLE IF NOT EXISTS tv_pairings (device_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-          approved_by TEXT, expires_at INTEGER NOT NULL);
+          approved_by TEXT, expires_at INTEGER NOT NULL, caller TEXT);
         CREATE INDEX IF NOT EXISTS tv_pairings_expiry ON tv_pairings (expires_at);
         CREATE TABLE IF NOT EXISTS tv_devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
           user_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER, state TEXT);
         CREATE INDEX IF NOT EXISTS tv_devices_user ON tv_devices (user_id);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       `);
+      // Pairings from before they recorded who asked.
+      if (!this.rows("SELECT 1 FROM pragma_table_info('tv_pairings') WHERE name = 'caller'").length) {
+        this.sql.exec("ALTER TABLE tv_pairings ADD COLUMN caller TEXT");
+      }
       // Passkeys are bound to the rpID. Never delete auth data because of configuration; just say so.
       const prev = this.rows("SELECT value FROM meta WHERE key = 'rp_id'")[0];
       if (prev && prev.value !== env.RP_ID) {
@@ -293,16 +299,18 @@ export class Directory extends DurableObject<Env> {
 
   // ---- TVs ----
   // Starts a pairing under a code the TV shows. "taken" means the code is in use (the caller draws another), "full" that
-  // too many are waiting. Expired pairings are deleted first.
-  tvPair(deviceHash: string, userCode: string, name: string): "ok" | "taken" | "full" {
+  // too many are waiting, in all or from this caller's address (null: unknown, not counted). Expired pairings are deleted
+  // first.
+  tvPair(deviceHash: string, userCode: string, name: string, caller: string | null): "ok" | "taken" | "full" {
     return this.ctx.storage.transactionSync(() => {
       const now = Date.now();
       this.sql.exec("DELETE FROM tv_pairings WHERE expires_at < ?", now);
       if ((this.rows("SELECT COUNT(*) AS n FROM tv_pairings")[0].n as number) >= TV_PAIRINGS_MAX) return "full";
+      if (caller && (this.rows("SELECT COUNT(*) AS n FROM tv_pairings WHERE caller = ?", caller)[0].n as number) >= TV_PAIRINGS_PER_CALLER) return "full";
       if (this.rows("SELECT 1 FROM tv_pairings WHERE user_code = ?", userCode).length) return "taken";
       this.sql.exec(
-        "INSERT INTO tv_pairings (device_hash, user_code, name, expires_at) VALUES (?, ?, ?, ?)",
-        deviceHash, userCode, name, now + TV_PAIRING_TTL * 1000,
+        "INSERT INTO tv_pairings (device_hash, user_code, name, expires_at, caller) VALUES (?, ?, ?, ?, ?)",
+        deviceHash, userCode, name, now + TV_PAIRING_TTL * 1000, caller,
       );
       return "ok";
     });

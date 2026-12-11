@@ -1,6 +1,7 @@
 import type { User } from "../shared/types";
 import { requireCookieUser, requireDevice, requireDeviceOrUser } from "./auth";
 import { TV_PAIRING_TTL } from "./directory";
+import { caller } from "./limit";
 import { directory, fail, json, library, newToken, oneLine, readText, sha256Hex, JSON_LIMIT, type Env } from "./http";
 
 // The pairing code a person types: no 0, O, 1, I or L. 32 letters, which divides 256, so a random byte's low five bits are
@@ -42,9 +43,10 @@ export async function tvPair(request: Request, env: Env): Promise<Response> {
   const name = (typeof body.name === "string" ? oneLine(body.name) : "").slice(0, NAME_MAX).trim() || "TV";
   const deviceCode = newToken();
   const hash = await sha256Hex(deviceCode);
+  const who = caller(request);
   for (let attempt = 0; attempt < 10; attempt++) {
     const code = newUserCode();
-    const result = await directory(env).tvPair(hash, code, name);
+    const result = await directory(env).tvPair(hash, code, name, who);
     if (result === "full") throw fail(429, "too many TVs are waiting to be paired; try again in a few minutes");
     if (result === "taken") continue;
     return json({

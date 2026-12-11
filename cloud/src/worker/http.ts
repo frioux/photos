@@ -17,9 +17,8 @@ export interface Env {
   RUNNER_TOKEN?: string;
   // Bearer token of the Raspberry Pi that wakes the runner's machine (/wake). Unset: /wake refuses.
   WAKE_TOKEN?: string;
-  // Per-address limits on the calls that need no sign-in (limit.ts).
+  // Per-address limit on the calls that need no sign-in (limit.ts).
   ANON_LIMIT: RateLimit;
-  PAIR_LIMIT: RateLimit;
   // Anthropic API key for the captions (Claude Haiku through the Batches API). Unset: the caption stage is off.
   ANTHROPIC_API_KEY?: string;
 }
