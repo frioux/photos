@@ -1,13 +1,15 @@
 import { DATE_SOURCES } from "../shared/types";
 import type { Box, DateSource } from "../shared/types";
 
-// A browser's filters live in the URL (`/?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a
+// A browser's filters live in the URL (`/?q=beach&in=tags&tag=dog&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a
 // search can be bookmarked and the back button closes the lightbox. Dates are inclusive days here; the API's `to` is exclusive.
 export interface Filters {
   from: string;
   to: string;
   // Folders; a photo in any of them matches (`prefix` repeats in the URL), as with `people` and "any".
   prefixes: string[];
+  // Exact tags (`tag` repeats in the URL); a photo needs every one. A hidden tag may be one of them.
+  tags: string[];
   // Person ids; `mode` says whether a photo needs all of them or any.
   people: number[];
   mode: "all" | "any";
@@ -52,6 +54,9 @@ const FIELDS = ["caption", "tags", "path", "name"] as const;
 // The most folders one search may be for.
 const MAX_PREFIXES = 8;
 const prefixes = (q: URLSearchParams) => [...new Set(q.getAll("prefix").filter(Boolean))].slice(0, MAX_PREFIXES);
+// The most tags one search may ask for, and the longest tag.
+export const MAX_TAGS = 10;
+const tags = (q: URLSearchParams) => [...new Set(q.getAll("tag").filter((t) => t && t.length <= 80))].slice(0, MAX_TAGS);
 
 // A box is four real coordinates with south not above north; anything else is no box.
 const num = (s: string) => (s.trim() === "" ? NaN : Number(s));
@@ -79,7 +84,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
   const field = q.get("in");
   return {
     filters: {
-      from: day("from"), to: day("to"), prefixes: prefixes(q),
+      from: day("from"), to: day("to"), prefixes: prefixes(q), tags: tags(q),
       people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
@@ -100,6 +105,7 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", f.to);
   for (const p of f.prefixes) q.append("prefix", p);
+  for (const t of f.tags) q.append("tag", t);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1 && f.mode === "any") q.set("mode", "any");
   if (f.q.trim()) {
@@ -114,6 +120,9 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   const s = q.toString();
   return s ? `${base}?${s}` : base;
 }
+
+// The filters with one more tag (all the tags are needed).
+export const withTag = (f: Filters, tag: string): Filters => (f.tags.includes(tag) ? f : { ...f, tags: [...f.tags, tag].slice(0, MAX_TAGS) });
 
 // The map screen on the same query. `pinned` is the person a page is of, who becomes a people filter there. A name search
 // (People screen) is not a text search, so it is left behind. A box in `f` is where the map opens, fitted to it.
@@ -138,6 +147,7 @@ export function filterQuery(f: Filters, person?: number): string {
   if (f.from) q.set("from", f.from);
   if (f.to) q.set("to", nextDay(f.to));
   for (const p of f.prefixes) q.append("prefix", p);
+  for (const t of f.tags) q.append("tag", t);
   if (f.people.length) q.set("people", f.people.join(","));
   if (f.people.length > 1) q.set("mode", f.mode);
   if (f.q.trim() && f.in !== "name") {
@@ -178,5 +188,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 }
 
 // The chips row's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.people.length || f.excluded || f.box);
-export const noFilters: Filters = { from: "", to: "", prefixes: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null };
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box);
+export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null };

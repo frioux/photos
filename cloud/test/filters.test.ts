@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span } from "../src/client/filters";
+import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span, withTag } from "../src/client/filters";
 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
-    const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null });
+    const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&tag=dog&tag=album_3&people=3,5&mode=any&photo=12", PHOTOS);
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,10 +30,20 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number] };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number] };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
+  });
+  it("repeats tag for each exact tag, and keeps ten of them", () => {
+    expect(browseUrl("/", PHOTOS, { ...noFilters, tags: ["dog", "birthday cake"] }, false)).toBe("/?tag=dog&tag=birthday+cake");
+    expect(apiQuery({ ...noFilters, tags: ["dog", "beach"] })).toBe("limit=200&tag=dog&tag=beach");
+    const many = Array.from({ length: 12 }, (_, i) => `t${i}`);
+    expect(parseSearch(`?${many.map((t) => `tag=${t}`).join("&")}&tag=t1&tag=`, PHOTOS).filters.tags).toEqual(many.slice(0, 10));
+    expect(hasFilters({ ...noFilters, tags: ["dog"] })).toBe(true);
+    expect(withTag(noFilters, "dog").tags).toEqual(["dog"]);
+    expect(withTag(withTag(noFilters, "dog"), "dog").tags).toEqual(["dog"]);
+    expect(withTag({ ...noFilters, tags: many.slice(0, 10) }, "new").tags).toHaveLength(10);
   });
   it("keeps the sort in the URL unless it is the default, and ignores one it does not know", () => {
     expect(browseUrl("/", PHOTOS, { ...noFilters, sort: "gps" }, false)).toBe("/?sort=gps");

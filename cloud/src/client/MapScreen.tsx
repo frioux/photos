@@ -3,7 +3,7 @@ import type * as Leaflet from "leaflet";
 import type { Box, MapCell, MapResponse, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Chips } from "./Chips";
-import { browseUrl, filterQuery, parseSearch, PHOTOS } from "./filters";
+import { browseUrl, filterQuery, parseSearch, PHOTOS, withTag } from "./filters";
 import type { Filters } from "./filters";
 import { Lightbox } from "./Lightbox";
 import { thumbUrl } from "./people";
@@ -194,7 +194,7 @@ export function MapScreen({ user }: { user: User }) {
   const open = (id: number) => (
     <Lightbox
       key={id} user={user} id={id} photos={[]} hasMore={false} loadMore={() => {}} onMove={() => {}} from={null} onClose={() => setOpenId(null)}
-      onRemoved={() => void load()} onSearch={(q) => navigate(browseUrl("/", PHOTOS, { ...filters, box: null, q, in: "tags" }, false))}
+      onRemoved={() => void load()} onTag={(tag) => navigate(browseUrl("/", PHOTOS, { ...withTag(filters, tag), box: null }, false))}
     />
   );
 

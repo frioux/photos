@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { CaptionStatus, WorkState } from "../shared/types";
+import { cleanTag } from "../shared/types";
 import { toBase64, type Db } from "./faces";
 import { MAX_TRIES, thumbVersion, waitAfter } from "./work";
 
@@ -79,6 +80,21 @@ export const CAPTION_SCHEMA = `
   CREATE TRIGGER IF NOT EXISTS photo_text_delete AFTER DELETE ON photos BEGIN
     DELETE FROM photo_text WHERE rowid = old.id;
   END;
+  -- The tags of each photo, and the source of truth for them (photos.tags is only their cache, see refreshTags). 'model'
+  -- tags are what the caption stage said; 'user' tags are a person's. A row with removed = 1 is a person's removal of
+  -- a tag, remembered so that a new caption does not bring it back. The partial index is what the exact filter and the
+  -- tag counts read.
+  CREATE TABLE IF NOT EXISTS photo_tags (
+    photo_id INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    source TEXT NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (photo_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags (tag, photo_id) WHERE removed = 0;
+  CREATE TRIGGER IF NOT EXISTS photo_tags_delete AFTER DELETE ON photos BEGIN
+    DELETE FROM photo_tags WHERE photo_id = old.id;
+  END;
 `;
 
 const SYSTEM = `You write captions for a family photo library's search. Look at the photo and describe only what is visibly in it, in one or two plain sentences: the setting, what people and animals are doing, notable objects, and any text you can read on signs, shirts or packaging. Never guess or state anyone's name. Also give 5 to 15 lowercase tags: short nouns and phrases someone might type to find this photo, such as "beach", "birthday cake" or "golden retriever".`;
@@ -102,9 +118,6 @@ type Parsed = { caption: string; tags: string[] } | { error: string; permanent: 
 
 const day = (t: number) => new Date(t).toISOString().slice(0, 10);
 const nextMidnight = (t: number) => Date.parse(day(t)) + 86_400_000;
-
-// "  Beach, Golden  Retriever!" -> "beach golden retriever": what a tag keeps of what the model wrote.
-const cleanTag = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}\s'-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 40);
 
 // What a finished request holds. A refusal or a cut-off answer is not a caption.
 export function parseCaption(message: Anthropic.Messages.Message): Parsed {
@@ -131,6 +144,20 @@ export function parseCaption(message: Anthropic.Messages.Message): Parsed {
   if (!caption || !Array.isArray(o?.tags)) return { error: "the answer had no caption", permanent: false };
   const tags = [...new Set(o.tags.filter((t): t is string => typeof t === "string").map(cleanTag).filter(Boolean))].slice(0, 15);
   return { caption, tags };
+}
+
+// The same test as hiddenTag, for SQL on photo_tags (`tag` unqualified, or the alias before it).
+export const hiddenTagSql = (column = "tag") => `instr(${column}, '_') > 0`;
+
+// Writes photos.tags, the cache that the text index and the readers of a photo use, from the photo_tags rows: the JSON
+// list of the visible tags (not removed, not hidden), NULL when there are none. Every change to a photo's tags ends here.
+export function refreshTags(db: Db, ids: number[]): void {
+  db.rows(
+    `UPDATE photos SET tags = (
+       SELECT NULLIF(json_group_array(tag), '[]') FROM (SELECT tag FROM photo_tags WHERE photo_id = photos.id AND removed = 0 AND NOT (${hiddenTagSql()}) ORDER BY tag)
+     ) WHERE id IN (SELECT value FROM json_each(?))`,
+    JSON.stringify(ids),
+  );
 }
 
 const MAX_QUERY = 200;
@@ -328,12 +355,21 @@ export class Captions {
   }
 
   // The result applies only to the content that was sent: a photo that changed meanwhile is already pending again.
+  // The model's tags replace its earlier ones; a person's tags and removals are not touched, and a tag a person removed
+  // stays removed.
   private store(m: Member, caption: string, tags: string[]): void {
-    this.db.rows(
-      `UPDATE photos SET caption = ?, tags = ?, caption_state = 'done', caption_model = ?, caption_error = NULL, caption_tries = 0, caption_after = 0
-       WHERE id = ? AND content_hash IS ? AND caption_state = 'pending'`,
-      caption, JSON.stringify(tags), CAPTION_MODEL, m.photoId, m.contentHash,
-    );
+    this.db.tx(() => {
+      const done = this.db.rows(
+        `UPDATE photos SET caption = ?, caption_state = 'done', caption_model = ?, caption_error = NULL, caption_tries = 0, caption_after = 0
+         WHERE id = ? AND content_hash IS ? AND caption_state = 'pending' RETURNING id`,
+        caption, CAPTION_MODEL, m.photoId, m.contentHash,
+      );
+      if (!done.length) return;
+      const list = JSON.stringify(tags);
+      this.db.rows("DELETE FROM photo_tags WHERE photo_id = ? AND source = 'model' AND removed = 0 AND tag NOT IN (SELECT value FROM json_each(?))", m.photoId, list);
+      this.db.rows("INSERT OR IGNORE INTO photo_tags (photo_id, tag, source) SELECT ?, value, 'model' FROM json_each(?)", m.photoId, list);
+      refreshTags(this.db, [m.photoId]);
+    });
   }
 
   // A failed try: it waits 1, 5, 25 and 125 minutes, and the fifth failure (or a permanent one) leaves the photo failed

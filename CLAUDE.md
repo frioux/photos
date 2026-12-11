@@ -50,6 +50,11 @@ and Cloudflare container.
   absent and has work it could claim; the Pi sends Wake-on-LAN.
 - Text search: a caption and tags per photo are written at index time and searched as text in the Worker,
   so search works while the runner is asleep. Image-embedding search runs on the runner and a query wakes it.
+- Tags are rows in `photo_tags` (`model` or `user`; a person's removal is a row kept so a new caption does not bring it
+  back), and `photos.tags` is only their cache, written by `refreshTags`. People add and remove them in the lightbox, the
+  chips row and the select bar, and `tag=` (repeating, ANDed) is the exact filter everywhere a filter applies. A tag with
+  an underscore is hidden (`hiddenTag`): left out of lists and suggestions, never typeable, yet filterable; the app's own
+  tags (albums) use it.
 
 ## TV slideshows
 A packaged TV app (another repo, cross-origin, no cookie) shows a slideshow. It pairs by device code (`worker/tv.ts`): `POST

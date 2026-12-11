@@ -1,15 +1,18 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
+import { hiddenTag } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { Chips } from "./Chips";
-import { apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS } from "./filters";
+import { apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS, withTag } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
 import { choosePicture } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList } from "./PeoplePicker";
+import { changeTags } from "./tags";
+import { TagList } from "./TagPicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { clock } from "./format";
 import { Popover } from "./Popover";
@@ -153,6 +156,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [picking, setPicking] = useState(false);
+  const [tagging, setTagging] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
   const [actionError, setActionError] = useState("");
   // The key whose pages are shown, and the offset still to scroll to once the grid has its height.
@@ -239,6 +243,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
 
   // Choosing is of faces or of photos, not both: switching what is listed ends it.
   useEffect(() => setSelecting(false), [faces]);
+  useEffect(() => void (selecting || setTagging(false)), [selecting]);
 
   useEffect(() => {
     if (openId !== null || !corrected.current) return;
@@ -391,6 +396,18 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
     if (error) return setActionError(error);
     setSelecting(false);
   };
+  // Tags are added to the selection from the picker; with one visible tag in the filter, that tag can be taken off it
+  // (the photos then leave the list, which the filter needs it for).
+  const filterTag = filters.tags.filter((t) => !hiddenTag(t)).length === 1 ? filters.tags.find((t) => !hiddenTag(t))! : null;
+  const tagSelected = async (change: { add?: string[]; remove?: string[] }) => {
+    setActionError("");
+    setTagging(false);
+    const { done, error } = await changeTags([...selected], change);
+    if (change.remove) dropPhotos(done);
+    if (error) return setActionError(error);
+    setSelected(new Set());
+    setSelecting(false);
+  };
   const ids = [...selected];
   // Confirm the chosen faces for the pinned person; with none pinned, where they already are (a face nobody has is skipped).
   const confirm = () => {
@@ -451,14 +468,28 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
         <div class="selbar">
           <div class="row wrap center-y">
             <span class="muted grow">{selected.size} selected</span>
+            <button class="btn small" disabled={!selected.size} onClick={() => setTagging(!tagging)} aria-expanded={tagging}>
+              Tag&hellip;
+            </button>
+            {filterTag !== null && (
+              <button class="btn small" disabled={!selected.size} onClick={() => void tagSelected({ remove: [filterTag] })}>
+                Remove tag {filterTag}
+              </button>
+            )}
             <button class="btn small danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
               Delete
             </button>
-            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()))}>
+            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()), setTagging(false))}>
               Cancel
             </button>
           </div>
           {actionError && <p class="error">{actionError}</p>}
+          {tagging && (
+            <section class="stack pickbox">
+              <h2>Tag {selected.size}</h2>
+              <TagList create onPick={(tag) => void tagSelected({ add: [tag] })} />
+            </section>
+          )}
         </div>
       )}
       {selecting && faces && (
@@ -573,7 +604,7 @@ export function Browser({ user, base, facesDefault, person, personName, title, v
           onRemoved={dropPhotos}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
-          onSearch={(q) => (setOpen(false), navigate(url({ ...filters, q, in: "tags" })))}
+          onTag={(tag) => (setOpen(false), navigate(url(withTag(filters, tag))))}
           onClose={() => (open ? (setOpen(false), history.back()) : navigate(url(filters), true))}
         />
       )}

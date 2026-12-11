@@ -267,7 +267,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
   await runInDurableObject(stub, async (_old: Library, state) => {
     const sql = state.storage.sql;
     await state.storage.deleteAlarm();
-    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const t of ["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
     for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
     const add = (id: string, path: string, kind: string, extra: Record<string, string | number | null> = {}) => {
       const cols = { dropbox_id: `id:${id}`, path_lower: path.toLowerCase(), path_display: path, rev: "r", content_hash: `h-${id}`, size: 10,
@@ -293,8 +293,8 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
     expect(names("SELECT name FROM pragma_table_info('photos')")).toEqual(
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage"]));
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
@@ -308,6 +308,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
     // The text index of the old rows is filled in by the alarm that the upgrade arms, with no one asking.
     for (let i = 0; i < 100 && rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'").length; i++) await new Promise((r) => setTimeout(r, 20));
     expect(rows("SELECT 1 FROM sync_state WHERE key = 'fts_backfill'")).toEqual([]);
+    expect(rows("SELECT 1 FROM sync_state WHERE key = 'tags_backfill'")).toEqual([]); // the tags table's too (these rows have no tags)
     expect(rows("SELECT COUNT(*) AS n FROM photo_text")).toEqual([{ n: 6 }]);
     const found = (q: string) => lib.listPhotos({ prefixes: null, cursor: null, limit: 10, q }).photos.map((p) => p.dropboxId);
     expect(found("italy")).toEqual(["id:clip", "id:heic", "id:p1"]); // the deleted one is in the index but not in results
@@ -471,7 +472,7 @@ it("puts the metadata of existing rows back in the queue when client_modified is
   await runInDurableObject(stub, async (_old: Library, state) => {
     const sql = state.storage.sql;
     await state.storage.deleteAlarm();
-    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const t of ["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
     for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
     const add = (id: string, extra: Record<string, string | number | null>) => {
       const cols = { dropbox_id: `id:${id}`, path_lower: `/a/${id}.jpg`, path_display: `/a/${id}.jpg`, rev: "r", content_hash: `h-${id}`, size: 10,
@@ -515,7 +516,7 @@ it("keeps what is known of each date source when the sources get their own colum
   await runInDurableObject(stub, async (_old: Library, state) => {
     const sql = state.storage.sql;
     await state.storage.deleteAlarm();
-    for (const t of ["photo_text", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    for (const t of ["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage", "r2_trash", "photos", "sync_state", "exclude_prefixes"]) sql.exec(`DROP TABLE IF EXISTS ${t}`);
     for (const stmt of FACES_SCHEMA.split(";").map((x) => x.trim()).filter(Boolean)) sql.exec(stmt);
     const add = (id: string, taken: string, source: string, extra: Record<string, string | number | null> = {}) => {
       const cols = { dropbox_id: `id:${id}`, path_lower: `/a/${id}.jpg`, path_display: `/a/${id}.jpg`, rev: "r", content_hash: `h-${id}`, size: 10,

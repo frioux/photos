@@ -3,11 +3,12 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import type { FoldersResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
-import { mapUrl, SORTS, shortcut, span } from "./filters";
+import { mapUrl, MAX_TAGS, SORTS, shortcut, span } from "./filters";
 import type { Filters } from "./filters";
 import { personLabel } from "./people";
 import { Crop, PersonList, usePeople } from "./PeoplePicker";
 import { Popover } from "./Popover";
+import { TagList } from "./TagPicker";
 import { navigate } from "./router";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
@@ -83,10 +84,10 @@ function Folders({ excluded, onAdd }: { excluded: boolean; onAdd: (prefix: strin
   );
 }
 
-type Editing = "add" | "person" | "folder" | "date" | "sort" | null;
+type Editing = "add" | "person" | "folder" | "tag" | "date" | "sort" | null;
 
-// The query, as one wrapping row of chips: a date, folders, people, and the sort. Chips of one kind are an OR of
-// each other ("Ada or Ben", "in /trips or /paris"); kinds are ANDed. An editor drops down under the row and closes
+// The query, as one wrapping row of chips: a date, folders, tags, people, and the sort. Chips of one kind are an OR of
+// each other ("Ada or Ben", "in /trips or /paris"), except tags, which are all needed; kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
 // (Faces), at the front; `pinned` is a person the list is already of, who is not offered again. `place` offers the map:
 // the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
@@ -105,6 +106,10 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
   // A pick is the end of an edit: the editor closes, as a search box does when you press Return.
   const addPrefix = (prefix: string) => {
     if (!filters.prefixes.includes(prefix)) set({ prefixes: [...filters.prefixes, prefix].slice(0, MAX_PREFIXES) });
+    close();
+  };
+  const addTag = (tag: string) => {
+    if (!filters.tags.includes(tag)) set({ tags: [...filters.tags, tag].slice(0, MAX_TAGS) });
     close();
   };
   const addPerson = (id: number) => {
@@ -127,6 +132,11 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
       {filters.prefixes.map((p) => (
         <Chip key={p} onOpen={() => setEditing("folder")} onRemove={() => set({ prefixes: filters.prefixes.filter((x) => x !== p) })} removeLabel={`Remove the folder ${p}`}>
           <span>{p}</span>
+        </Chip>
+      ))}
+      {filters.tags.map((t) => (
+        <Chip key={t} onOpen={() => setEditing("tag")} onRemove={() => set({ tags: filters.tags.filter((x) => x !== t) })} removeLabel={`Remove the tag ${t}`}>
+          <span>#{t}</span>
         </Chip>
       ))}
       {filters.people.map((id, i) => {
@@ -172,6 +182,9 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
             <button class="btn" onClick={() => setEditing("folder")}>
               Folder
             </button>
+            <button class="btn" onClick={() => setEditing("tag")}>
+              Tag
+            </button>
             <button class="btn" onClick={() => setEditing("date")}>
               Date
             </button>
@@ -198,6 +211,11 @@ export function Chips({ filters, onChange, pinned, sort = false, place = true, c
       {editing === "folder" && (
         <Popover onClose={close}>
           <Folders excluded={filters.excluded} onAdd={addPrefix} />
+        </Popover>
+      )}
+      {editing === "tag" && (
+        <Popover onClose={close}>
+          <TagList exclude={filters.tags} onPick={addTag} />
         </Popover>
       )}
       {editing === "date" && (

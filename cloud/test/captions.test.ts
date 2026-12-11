@@ -334,6 +334,44 @@ describe("polling and results", () => {
     expect(await searchIds("sofa")).toEqual([a]);
   });
 
+  it("keeps what people did to the tags when a photo is captioned again, and when its content changes", async () => {
+    await enable();
+    await link();
+    const fake = fakeAnthropic();
+    const [a] = await photos(1);
+    const ed = await signIn("Ed", "editor");
+    const tagRows = () => libraryRows("SELECT tag, source, removed FROM photo_tags WHERE photo_id = ? ORDER BY tag", a);
+    await send();
+    await receive(fake, (rs) => rs.map((r) => result.ok(r.custom_id, { caption: "A dog on a beach", tags: ["dog", "beach", "sand"] })));
+    expect(await tagRows()).toEqual([{ tag: "beach", source: "model", removed: 0 }, { tag: "dog", source: "model", removed: 0 }, { tag: "sand", source: "model", removed: 0 }]);
+    expect((await row(a)).tags).toBe('["beach","dog","sand"]');
+    // A person adds one and takes one off.
+    expect((await call("POST", "/api/photos/tags", { ids: [a], add: ["birthday"], remove: ["sand"] }, ed.cookie)).status).toBe(200);
+    expect((await row(a)).tags).toBe('["beach","birthday","dog"]');
+
+    // A new caption replaces the model's tags only: "sand" stays removed even though it says it again, "sun" is new,
+    // "beach" and "dog" are gone, and the person's tag is as it was.
+    await libraryRows("UPDATE photos SET caption_state = 'pending', caption_after = 0 WHERE id = ?", a);
+    await send();
+    await receive(fake, (rs) => rs.map((r) => result.ok(r.custom_id, { caption: "A sunny day", tags: ["sun", "sand", "birthday"] })));
+    expect(await tagRows()).toEqual([
+      { tag: "birthday", source: "user", removed: 0 }, { tag: "sand", source: "model", removed: 1 }, { tag: "sun", source: "model", removed: 0 },
+    ]);
+    expect((await row(a)).tags).toBe('["birthday","sun"]');
+    expect(await searchIds("sun")).toEqual([a]);
+    expect(await searchIds("dog")).toEqual([]);
+
+    // New content at the path: the model's tags go with its caption, a person's tags and removals stay.
+    await sql("INSERT INTO sync_state (key, value) VALUES ('cursor', 'c0')");
+    fakeDropbox(page([file("p1", "/Trips/p1.jpg", "h-new")], "c1"));
+    await runInDurableObject(libraryStub(), (l: Library) => l.requestSync());
+    await tick();
+    expect(await tagRows()).toEqual([{ tag: "birthday", source: "user", removed: 0 }, { tag: "sand", source: "model", removed: 1 }]);
+    expect(await row(a)).toMatchObject({ caption: null, tags: '["birthday"]', caption_state: "pending" });
+    expect(await searchIds("sun")).toEqual([]);
+    expect(await searchIds("birthday")).toEqual([a]);
+  });
+
   it("discards a result for content that changed while the batch was open, and sends the photo again afterwards", async () => {
     await enable();
     await link();

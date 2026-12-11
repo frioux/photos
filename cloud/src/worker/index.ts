@@ -3,6 +3,7 @@ import {
   registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
 import type { Box } from "../shared/types";
+import { cleanTag } from "../shared/types";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
@@ -117,7 +118,8 @@ function boxParam(value: string | null): Box | null {
   return parts.map(Number) as Box;
 }
 
-// The filter that photos, faces and people share, from the query string. `prefix` may name up to eight folders.
+// The filter that photos, faces and people share, from the query string. `prefix` may name up to eight folders and `tag`
+// up to ten tags (exact, and a photo needs every one).
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const person = q.get("person");
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
@@ -125,6 +127,7 @@ function photoFilter(q: URLSearchParams): PhotoFilter {
     prefixes: q.getAll("prefix").filter(Boolean).slice(0, 8), from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"), sort: q.get("sort"),
     person: person === null ? null : Number(person), excluded: q.get("excluded") === "1", box: boxParam(q.get("box")),
+    tags: [...new Set(q.getAll("tag").filter(Boolean))].slice(0, 10),
   };
 }
 
@@ -169,6 +172,30 @@ route("PUT", "/api/captions/cap", async (request, env) => {
 route("POST", "/api/photos/trash", async (request, env) => {
   const user = await requireUser(request, env, "editor");
   return json(await library(env).trash((await readJson(request)).ids, user.id));
+});
+
+// The tags of photos: any signed-in user lists the visible tags that start with `q` (cleaned as a tag is) with their photo
+// counts, an editor or owner adds and removes them. Body: { ids: [photoIds], add?: [tags], remove?: [tags] }, at most
+// TRASH_IDS_MAX ids; the answer says which ids were changed. A tag is cleaned like the model's, and one with nothing left is refused.
+route("GET", "/api/tags", async (request, env) => {
+  await requireUser(request, env);
+  return json(await library(env).tags(cleanTag(new URL(request.url).searchParams.get("q") ?? "")));
+});
+
+route("POST", "/api/photos/tags", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const body = await readJson(request);
+  const names = (v: unknown, what: string): string[] => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v) || v.some((t) => typeof t !== "string")) throw fail(400, `${what} must be a list of tags`);
+    const tags = (v as string[]).map(cleanTag);
+    if (tags.some((t) => !t)) throw fail(400, `${what} has a tag with no letters or digits`);
+    return [...new Set(tags)];
+  };
+  const add = names(body.add, "add");
+  const remove = names(body.remove, "remove");
+  if (!add.length && !remove.length) throw fail(400, "nothing to add or remove");
+  return json(await library(env).tagPhotos(body.ids, add, remove));
 });
 
 route("POST", "/api/photos/restore", async (request, env) => {
@@ -297,7 +324,7 @@ route("GET", "/api/people", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
-  const filtered = ["prefix", "from", "to", "people", "q", "person"].some((name) => q.has(name));
+  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag"].some((name) => q.has(name));
   return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null, q.get("excluded") === "1"));
 });
 

@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
-  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, WakerStatus, WorkState,
+  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState,
 } from "../shared/types";
+import { hiddenTag } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
   ResponseTooLarge, WriteScopeMissing,
@@ -13,7 +14,7 @@ import { SOURCE_ID } from "./runner-source-id";
 import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
-import { CAPTION_SCHEMA, Captions, ftsQuery, TEXT_COLUMNS } from "./captions";
+import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
@@ -76,6 +77,12 @@ const TRASH_UNIT = 100;
 const FAILED_LISTED = 50;
 const FTS_UNIT = 5000;
 const MAX_FOLDERS = 1000;
+// The most tags one request changes, in each of add and remove; the longest tag (a hidden one may be longer than a typed one);
+// the most an exact filter ANDs; and the most suggestions listed.
+const TAGS_CHANGED_MAX = 20;
+const TAG_MAX = 80;
+const TAG_FILTER_MAX = 10;
+const TAGS_LISTED = 50;
 // A runner with no socket that has not reported for this long (s) is taken to be asleep; one with a socket is live
 // while it has given a sign of life (a ping, or the socket's opening) within LIVE ms.
 const FRESH = 30;
@@ -150,6 +157,8 @@ export interface PhotoFilter {
   // [west, south, east, north] in degrees: keeps the photos taken inside it. West greater than east is a box across the
   // 180th meridian. A photo with no position is never inside one.
   box?: Box | null;
+  // Exact tags (see photo_tags): a photo must have every one, a hidden tag included; a tag removed from it does not count.
+  tags?: string[] | null;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -287,7 +296,7 @@ export class Library extends DurableObject<Env> {
         ["locate_state", "TEXT NOT NULL DEFAULT 'done'"], ["locate_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["locate_after", "INTEGER NOT NULL DEFAULT 0"], ["locate_error", "TEXT"],
         ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
-        // The captions (see captions.ts): the same four columns, the model, and what it said (tags are JSON).
+        // The captions (see captions.ts): the same four columns, the model, and what it said (the tags are the JSON cache of photo_tags).
         ["caption_state", "TEXT NOT NULL DEFAULT 'pending'"], ["caption_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["caption_after", "INTEGER NOT NULL DEFAULT 0"], ["caption_error", "TEXT"], ["caption_model", "TEXT"], ["caption", "TEXT"], ["tags", "TEXT"],
         // The file's modified time on the uploading device: a better date than the upload time.
@@ -344,6 +353,7 @@ export class Library extends DurableObject<Env> {
       }
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
+      const hadTags = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_tags'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
@@ -384,10 +394,10 @@ export class Library extends DurableObject<Env> {
       // The text index of a Library made before it existed is filled in by the alarm, a bounded unit at a time.
       const top = this.rows("SELECT MAX(id) AS id FROM photos")[0].id as number | null;
       if (requeue && this.getState("refresh_token")) await this.wake(); // unlinked, nothing can run; linking arms the alarm
-      if (!hadText && top !== null) {
-        this.setState("fts_backfill", JSON.stringify({ at: 0, max: top }));
-        await this.wake();
-      }
+      // So is the tags table's, from the JSON each photo's tags were kept in: they are the model's.
+      if (!hadText && top !== null) this.setState("fts_backfill", JSON.stringify({ at: 0, max: top }));
+      if (!hadTags && top !== null) this.setState("tags_backfill", JSON.stringify({ at: 0, max: top }));
+      if ((!hadText || !hadTags) && top !== null) await this.wake();
     });
   }
 
@@ -556,6 +566,7 @@ export class Library extends DurableObject<Env> {
     // The text index of old rows, and the captions: neither needs Dropbox, and neither is held up by its limits.
     try {
       this.ftsBackfill();
+      this.tagsBackfill();
       if (this.work.requeueStep(this.requeueUnit)) this.runnerWork = true;
       await this.captions.step();
     } catch (e) {
@@ -593,7 +604,7 @@ export class Library extends DurableObject<Env> {
 
   private indexWorkAt(): number | null {
     const now = Date.now();
-    if (this.getState("fts_backfill") || this.getState("requeue_faces") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
+    if (this.getState("fts_backfill") || this.getState("tags_backfill") || this.getState("requeue_faces") || this.getState("want_sync") || this.rows("SELECT 1 FROM r2_trash LIMIT 1").length || this.rows("SELECT 1 FROM face_trash LIMIT 1").length) return now;
     if (!this.getState("refresh_token") || this.getState("work_stopped")) return null;
     if (this.rows("SELECT 1 FROM photos WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL LIMIT 1").length) return now;
     const meta = this.rows("SELECT meta_after FROM photos WHERE meta_state = 'pending' AND deleted_at IS NULL ORDER BY meta_after LIMIT 1")[0];
@@ -668,13 +679,19 @@ export class Library extends DurableObject<Env> {
          trash_tries = CASE WHEN ${sameFile} THEN photos.trash_tries ELSE 0 END, trash_after = CASE WHEN ${sameFile} THEN photos.trash_after ELSE 0 END,
          trash_error = CASE WHEN photos.rev = excluded.rev THEN photos.trash_error END,`;
     const video = VIDEO.has(ext);
+    // New content clears what the model said of the old: a person's tags and removals stay (and the photo's tags column is theirs then).
+    const changed = this.rows("SELECT id FROM photos WHERE dropbox_id = ? AND COALESCE(content_hash, rev) IS NOT COALESCE(?, ?)", e.id, e.content_hash ?? null, e.rev)[0];
+    if (changed) {
+      this.sql.exec("DELETE FROM photo_tags WHERE photo_id = ? AND source = 'model' AND removed = 0", changed.id as number);
+      refreshTags(this.db(), [changed.id as number]);
+    }
     // New content clears the date (the faces are made again, but until then they say it is unknown).
     this.faces.touchPhotos("dropbox_id = ? AND taken_at IS NOT NULL AND COALESCE(content_hash, rev) IS NOT COALESCE(?, ?)", e.id, e.content_hash ?? null, e.rev);
     this.sql.exec(
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "locate_error", "face_error", "caption_error", "caption_model", "caption", "tags"].map(keep).join(", ")},
+         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "locate_error", "face_error", "caption_error", "caption_model", "caption"].map(keep).join(", ")},
          ${["meta_state", "face_state", "render_state", "video_state", "caption_state"].map(redo).join(", ")},
          locate_state = CASE WHEN ${same} THEN photos.locate_state ELSE 'done' END, -- the video's own work reports its location again
          ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "locate_tries", "locate_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
@@ -1010,28 +1027,96 @@ export class Library extends DurableObject<Env> {
     this.sql.exec(`UPDATE photos SET ${deriveDate(this.dateOrder())} WHERE id = ? AND content_hash IS ? AND rev IS ? AND path_lower = ?`, id, hash, rev, path);
   }
 
-  // ---- the text index of rows that were there before it ----
-  // A bounded unit of photos at a time, up to ~3 s per alarm. New and changed rows are kept by triggers.
-  private ftsBackfill(): void {
-    const state = JSON.parse(this.getState("fts_backfill") ?? "null") as { at: number; max: number } | null;
+  // ---- the text index and the tags table of rows that were there before them ----
+  // A bounded unit of photos at a time, up to ~3 s per alarm: `copy` takes a range of photo ids, after to up to inclusive.
+  // New and changed rows are kept by triggers (the text index) and by the writers (the tags).
+  private backfill(key: string, copy: (after: number, upTo: number) => void): void {
+    const state = JSON.parse(this.getState(key) ?? "null") as { at: number; max: number } | null;
     if (!state) return;
     const deadline = Date.now() + 3000;
     let at = state.at;
     while (Date.now() < deadline) {
       const last = this.rows("SELECT MAX(id) AS id FROM (SELECT id FROM photos WHERE id > ? AND id <= ? ORDER BY id LIMIT ?)", at, state.max, FTS_UNIT)[0].id as number | null;
       if (last === null) {
-        this.setState("fts_backfill", null);
+        this.setState(key, null);
         return;
       }
+      copy(at, last);
+      at = last;
+      this.setState(key, JSON.stringify({ at, max: state.max }));
+    }
+  }
+
+  private ftsBackfill(): void {
+    this.backfill("fts_backfill", (after, upTo) =>
       this.sql.exec(
         `INSERT INTO photo_text (rowid, caption, tags, path)
          SELECT id, COALESCE(caption, ''), COALESCE(tags, ''), path_display FROM photos
          WHERE id > ? AND id <= ? AND NOT EXISTS (SELECT 1 FROM photo_text WHERE rowid = photos.id)`,
-        at, last,
-      );
-      at = last;
-      this.setState("fts_backfill", JSON.stringify({ at, max: state.max }));
+        after, upTo,
+      ));
+  }
+
+  // What the photos' tags column held is what the model said. A row that is already there (a photo captioned or edited
+  // since) is left as it is.
+  private copyTags(where: string, ...args: SqlStorageValue[]): void {
+    this.sql.exec(
+      `INSERT OR IGNORE INTO photo_tags (photo_id, tag, source) SELECT photos.id, j.value, 'model' FROM photos, json_each(photos.tags) j WHERE photos.tags IS NOT NULL AND ${where}`,
+      ...args,
+    );
+  }
+
+  private tagsBackfill(): void {
+    this.backfill("tags_backfill", (after, upTo) => this.copyTags("photos.id > ? AND photos.id <= ?", after, upTo));
+  }
+
+  // ---- tags ----
+  // Adds `add` to and removes `remove` from the tags of photos (not the ones removed from Dropbox; one in the bin is
+  // changed too), and returns the ids of the photos that were there. This is the one way a person's tag changes: a tag
+  // added becomes the person's (also one the model made), a visible tag removed is remembered as removed so a new caption
+  // does not bring it back (a photo without it is left alone), and a hidden tag removed is simply deleted. Any tag may be
+  // given, a hidden one too: the public route cleans the names first (see cleanTag), which no hidden one survives.
+  tagPhotos(ids: unknown, add: string[], remove: string[]): { ids: number[] } {
+    const list = this.photoIds(ids);
+    for (const tags of [add, remove]) {
+      if (!Array.isArray(tags) || tags.length > TAGS_CHANGED_MAX || tags.some((t) => typeof t !== "string" || !t || t.length > TAG_MAX)) {
+        throw new Error(`invalid tags: at most ${TAGS_CHANGED_MAX} of 1 to ${TAG_MAX} characters`);
+      }
     }
+    return this.ctx.storage.transactionSync(() => {
+      // A photo whose tags are not yet in the table would lose them from its tags column below.
+      if (this.getState("tags_backfill")) this.copyTags("photos.id IN (SELECT value FROM json_each(?))", list);
+      const found = this.rows("SELECT id FROM photos WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL ORDER BY id", list).map((r) => r.id as number);
+      const these = JSON.stringify(found);
+      for (const tag of new Set(remove)) {
+        if (hiddenTag(tag)) this.sql.exec("DELETE FROM photo_tags WHERE tag = ? AND photo_id IN (SELECT value FROM json_each(?))", tag, these);
+        else this.sql.exec("UPDATE photo_tags SET removed = 1 WHERE tag = ? AND removed = 0 AND photo_id IN (SELECT value FROM json_each(?))", tag, these);
+      }
+      for (const tag of new Set(add)) {
+        // (`WHERE true` is what lets the parser tell ON CONFLICT from a join.)
+        this.sql.exec(
+          `INSERT INTO photo_tags (photo_id, tag, source) SELECT value, ?, 'user' FROM json_each(?) WHERE true
+           ON CONFLICT (photo_id, tag) DO UPDATE SET source = 'user', removed = 0`,
+          tag, these,
+        );
+      }
+      refreshTags(this.db(), found);
+      return { ids: found };
+    });
+  }
+
+  // The visible tags that start with `prefix` (already cleaned), each with how many shown photos have it, the most used
+  // first. Nothing for an empty prefix: the list of every tag is not what a suggestion is for.
+  tags(prefix: string): TagsResponse {
+    if (typeof prefix !== "string" || prefix.length > TAG_MAX) throw new Error("invalid prefix");
+    if (!prefix) return { tags: [] };
+    const rows = this.rows(
+      `SELECT t.tag, COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id
+       WHERE t.tag >= ? AND t.tag < ? AND t.removed = 0 AND NOT (${hiddenTagSql("t.tag")}) AND photos.deleted_at IS NULL AND photos.trashed_at IS NULL
+       GROUP BY t.tag ORDER BY n DESC, t.tag LIMIT ?`,
+      prefix, `${prefix}\u{10FFFF}`, TAGS_LISTED,
+    );
+    return { tags: rows.map((r) => ({ tag: r.tag as string, photos: r.n as number })) };
   }
 
   // ---- captions ----
@@ -1877,7 +1962,7 @@ export class Library extends DurableObject<Env> {
   // `people` (person ids) keeps the photos with every one of them in it (`mode` "all") or any (`mode` "any").
   // `person` keeps the photos with that person in them, whatever `people` and `mode` say.
   // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix);
-  // `in` limits that to one of them.
+  // `in` limits that to one of them. `tags` keeps the photos that have every one of those exact tags.
   private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string } | null {
     const sort = opts.sort || "taken";
     // The column comes from a fixed table, never from the request.
@@ -1913,6 +1998,14 @@ export class Library extends DurableObject<Env> {
       if (!/^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d)?Z?)?$/.test(value)) throw new Error(`invalid ${name}`);
       where.push(`${key} ${op} ?`);
       args.push(value);
+    }
+    if (opts.tags?.length) {
+      const tags = [...new Set(opts.tags)];
+      if (tags.length > TAG_FILTER_MAX || tags.some((t) => typeof t !== "string" || !t || t.length > TAG_MAX)) throw new Error("invalid tags");
+      for (const t of tags) {
+        where.push("photos.id IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)");
+        args.push(t);
+      }
     }
     if (opts.box) {
       const [west, south, east, north] = opts.box;

@@ -211,6 +211,24 @@ export interface TrashedPhoto extends PhotoRow {
   error: string | null;
 }
 
+// "  Beach, Golden  Retriever!" -> "beach golden retriever": what a tag keeps of what the model wrote or a person typed.
+// Underscores go with the rest of the punctuation, which is what keeps a hidden tag (see hiddenTag) out of anyone's hands.
+export const cleanTag = (s: string): string => s.toLowerCase().replace(/[^\p{L}\p{N}\s'-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+
+// A tag with an underscore is hidden: it is left out of a photo's tags, the tag list and suggestions, and still works in
+// the exact `tag` filter. Neither the model nor a person can write one, so the app's own tags (`album_<id>`) are hidden.
+export const hiddenTag = (tag: string): boolean => tag.includes("_");
+
+// A visible tag and how many shown photos have it.
+export interface TagCount {
+  tag: string;
+  photos: number;
+}
+
+export interface TagsResponse {
+  tags: TagCount[];
+}
+
 export interface TrashListResponse {
   photos: TrashedPhoto[];
   nextCursor: string | null;
@@ -259,7 +277,7 @@ export interface PhotoDetail extends PhotoRow {
   dates: { sources: Record<string, string | null>; exifOffset: string | null };
   thumbError: string | null;
   metaError: string | null;
-  // What the caption stage saw in the photo, and its search tags; null and [] until it has.
+  // What the caption stage saw in the photo, and its visible tags (the model's and people's, none removed); null and [] until it has.
   caption: string | null;
   tags: string[];
   faces: PhotoFace[];

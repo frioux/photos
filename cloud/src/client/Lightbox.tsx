@@ -6,7 +6,9 @@ import { trashPhotos } from "./trash";
 import { fitBox } from "./fit";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople, thumbUrl } from "./people";
-import { browseUrl, DATE_LABELS, noFilters, PHOTOS } from "./filters";
+import { browseUrl, DATE_LABELS, noFilters, PHOTOS, withTag } from "./filters";
+import { changeTags } from "./tags";
+import { TagList } from "./TagPicker";
 import { go, navigate } from "./router";
 
 const SOURCES: Record<string, { label: string; low: boolean }> = {
@@ -212,14 +214,15 @@ export function Lightbox(props: {
   // Told when photos were put in the bin from here, so that the grid behind leaves them out.
   onRemoved?: (ids: number[]) => void;
   onMove: (id: number) => void;
-  onSearch: (q: string) => void;
+  // A tag was tapped: show the photos that have it.
+  onTag: (tag: string) => void;
   // Where the grid tile of the photo that was tapped is, for the picture to grow out of.
   from: DOMRect | null;
   // A face of the photo to open on: the boxes are shown and this one is picked.
   face?: number;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onChanged, onRemoved, onMove, onSearch, from, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onChanged, onRemoved, onMove, onTag, from, onClose } = props;
   const edit = user.role !== "viewer";
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
@@ -230,6 +233,8 @@ export function Lightbox(props: {
   const [showFaces, setShowFaces] = useState(props.face !== undefined);
   const [pickedFace, setPickedFace] = useState<number | null>(props.face ?? null);
   const [reload, setReload] = useState(0);
+  const [tagging, setTagging] = useState(false);
+  const [tagError, setTagError] = useState("");
   const started = useRef(false);
 
   useEffect(() => {
@@ -243,7 +248,16 @@ export function Lightbox(props: {
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
   }, [id, reload]);
-  useEffect(() => setDetail(null), [id]);
+  useEffect(() => (setDetail(null), setTagging(false), setTagError("")), [id]);
+
+  // Adds or removes one tag of this photo, then reads it again; the grid behind is told, for a list that needs the tag.
+  const tag = async (change: { add?: string[]; remove?: string[] }) => {
+    setTagError("");
+    setTagging(false);
+    const { done, error } = await changeTags([id], change);
+    if (error) setTagError(error);
+    if (done.length) (setReload((n) => n + 1), onChanged?.());
+  };
 
   // The grid may have more pages when the last loaded photo is reached.
   useEffect(() => {
@@ -396,15 +410,36 @@ export function Lightbox(props: {
             </ul>
             <div class="path">{detail.path}</div>
             {detail.caption && <p class="caption">{detail.caption}</p>}
-            {detail.tags.length > 0 && (
+            {(detail.tags.length > 0 || edit) && (
               <div class="qtags">
                 {detail.tags.map((t) => (
-                  <button key={t} class="qtag" onClick={() => onSearch(t)}>
-                    {t}
-                  </button>
+                  <span key={t} class="qtag">
+                    <button onClick={() => onTag(t)}>{t}</button>
+                    {edit && (
+                      <button class="x" onClick={() => void tag({ remove: [t] })} aria-label={`Remove the tag ${t}`}>
+                        &times;
+                      </button>
+                    )}
+                  </span>
                 ))}
+                {edit && (
+                  <span class="qtag add">
+                    <button onClick={() => setTagging(!tagging)} aria-expanded={tagging}>
+                      + Tag
+                    </button>
+                  </span>
+                )}
               </div>
             )}
+            {edit && tagging && (
+              <div class="facepanel stack">
+                <TagList create exclude={detail.tags} onPick={(t) => void tag({ add: [t] })} />
+                <button class="btn small" onClick={() => setTagging(false)}>
+                  Cancel
+                </button>
+              </div>
+            )}
+            {tagError && <p class="error">{tagError}</p>}
             <div class="links">
               <a href={`/api/photos/${id}/original`} target="_blank" rel="noopener">
                 Open original
@@ -458,7 +493,7 @@ export function PhotoViewer({ user, face, onClose }: { user: User; face: FaceRef
   return (
     <Lightbox
       key={face.id} user={user} id={face.photoId} face={face.id} photos={[]} hasMore={false} loadMore={nothing} onMove={nothing} from={null} onClose={onClose}
-      onSearch={(q) => navigate(browseUrl("/", PHOTOS, { ...noFilters, q, in: "tags" }, false))}
+      onTag={(tag) => navigate(browseUrl("/", PHOTOS, withTag(noFilters, tag), false))}
     />
   );
 }
