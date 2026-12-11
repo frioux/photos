@@ -40,5 +40,8 @@
   "allowScripts": {
     "workerd@1.20261123.1": true,
     "workerd@1.20261127.1": true
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }
