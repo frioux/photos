@@ -21,6 +21,12 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Directory", "Library"] }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "photos" }],
+  // Per-address limits on the calls that need no sign-in (src/worker/limit.ts). The namespace ids are this account's:
+  // another Worker using the same id would share the counters.
+  "ratelimits": [
+    { "name": "ANON_LIMIT", "namespace_id": "7401", "simple": { "limit": 60, "period": 60 } },
+    { "name": "PAIR_LIMIT", "namespace_id": "7402", "simple": { "limit": 3, "period": 60 } }
+  ],
   "routes": [{ "pattern": "photos.frew.co", "custom_domain": true }],
   // Safety net: asks the Library to sync even if a Dropbox webhook is missed.
   "triggers": { "crons": ["*/15 * * * *"] },

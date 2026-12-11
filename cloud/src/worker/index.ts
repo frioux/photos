@@ -8,6 +8,7 @@ import { tellObjects } from "./build";
 import { Directory } from "./directory";
 import { fail, json, libraryFailure, library, directory, newToken, readJson, sha256Hex, type Env, type Handler } from "./http";
 import { Library, type PhotoFilter } from "./library";
+import { limited } from "./limit";
 import { faceCrop, runnerAuthorized, runnerFacePut, runnerPreviewPut, runnerRpc, runnerSocket, runnerSourceGet, runnerThumbGet, runnerThumbPut, runnerWait, wakeRoute } from "./runner";
 import {
   tvApprove, tvDeny, tvDeviceDelete, tvDevices, tvMe, tvPair, tvPairingGet, tvPhoto, tvSourcePhotos, tvSources, tvState, tvToken,
@@ -566,6 +567,8 @@ async function handle(request: Request, env: Env, ctx?: ExecutionContext): Promi
     // The runner's token, and only it, opens /runner; a cookie never does, and the token opens nothing else.
     if (url.pathname.startsWith("/runner/") && !(await runnerAuthorized(request, env))) return Response.json({ error: "unauthorized" }, { status: 401 });
     if (csrfBlocked(request, env, url.pathname)) throw fail(403, "cross-origin request refused");
+    const refused = await limited(request, env, url.pathname);
+    if (refused) return refused;
     for (const [method, pattern, handler] of routes) {
       const m = request.method === method ? pattern.exec(url.pathname) : null;
       if (!m) continue;

@@ -35,6 +35,12 @@ Set once with `wrangler secret put <NAME>` (locally, in `.dev.vars`). Without th
 Vars `RP_ID` and `ORIGIN` are in `wrangler.jsonc` (`photos.frew.co`). Deploy is `npm run deploy`; the R2 bucket
 `photos` must exist first.
 
+The calls that need no sign-in are limited per address (`src/worker/limit.ts`, the `ratelimits` bindings): 60 a minute for
+`/api/auth/*` and as many for a TV's `POST /api/tv/token` polling, 3 a minute for `POST /api/tv/pair`; past that the answer
+is 429 with `Retry-After`. An IPv6 caller is counted by its /64. Every other route refuses a request with no credential
+before it reaches a Durable Object. The limits run in the Worker, so they protect the Directory, not the request bill: a
+flood is still for Cloudflare's own protection or a rate limiting rule on the zone.
+
 A deploy updates the Worker and the static client at once, but a busy Durable Object (the `Library` during a crawl) can
 go on running the old build for many minutes. So each bundle carries its build time (`__BUILD_ID__`, a Vite `define`;
 `src/worker/build.ts`), and the first request or cron run of every Worker isolate tells both objects its build with
