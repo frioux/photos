@@ -54,8 +54,9 @@ func newAwake(cmd func() *exec.Cmd, linger, retry time.Duration, log *slog.Logge
 	return &awake{cmd: cmd, linger: linger, retry: retry, log: log, poke: make(chan struct{}, 1)}
 }
 
-// set says whether the runner is working: true while it holds items, runs a batch or a
-// library-wide pass, false when it waits for a wake or has nothing it may do (a game).
+// set says whether the runner is working: true while it holds items, runs a library-wide pass, updates
+// itself or waits out a short next_at; false when it waits for a wake or has nothing it may do (a game).
+// Asking the Worker for work is not working: an empty Claim never holds the machine awake.
 func (a *awake) set(busy bool) {
 	a.mu.Lock()
 	changed := a.busy != busy

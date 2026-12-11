@@ -534,8 +534,11 @@ func (c *Client) serveOnce(ctx context.Context) error {
 		case m.Wake:
 			c.notify()
 		case m.Source != "":
-			c.SetSource(m.Source)
-			c.notify() // the loop looks at what is wanted when it wakes
+			// The Worker says it at every cron: only news is worth a round of the loop.
+			if m.Source != c.Source() {
+				c.SetSource(m.Source)
+				c.notify() // the loop looks at what is wanted when it wakes
+			}
 		}
 	}
 }

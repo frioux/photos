@@ -267,11 +267,6 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		if r.updated(soft) {
 			return nil
 		}
-		// Everything from here to the wait is work, or the attempt to find some: the machine stays awake.
-		// Not while the Worker keeps failing, though: retries a minute apart would hold it awake for good.
-		if backoff == time.Second {
-			r.awake.set(true)
-		}
 		if r.mir != nil && !synced {
 			if err := r.syncMirror(hard); err != nil {
 				if !r.retryAfter(soft, &backoff, "syncing faces", err) {
@@ -316,7 +311,6 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			continue
 		}
 		backoff = time.Second
-		r.awake.set(true)
 		r.setHints(res.ReassignReady, res.AutoMerge)
 		r.cloud.SetSource(res.Source)
 		if len(res.Items) > 0 {
@@ -325,6 +319,9 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			r.readyTries = 0
 			r.hintMu.Unlock()
 			r.claimed += len(res.Items)
+			// The machine is kept awake only with work in hand: asking for some (which a wake that turns out to be
+			// about nothing, or a reconnect, also leads to) does not hold it, or an idle runner would never let it sleep.
+			r.awake.set(true)
 			r.runBatch(soft, hard, res.Items)
 			if err := r.afterBatch(soft, hard); err != nil {
 				r.log.Warn("after a batch", "err", err)
@@ -346,9 +343,7 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		}
 		// A next_at that is near (the quiet period of a reassign, a lease) is worked until, awake: the
 		// Worker wakes the machine for new work, not for a time it already told us.
-		if res.NextAt == nil || time.Until(time.UnixMilli(*res.NextAt)) > shortWait {
-			r.awake.set(false)
-		}
+		r.awake.set(res.NextAt != nil && time.Until(time.UnixMilli(*res.NextAt)) <= shortWait)
 		r.waitFor(soft, res.NextAt)
 	}
 	return nil
@@ -494,6 +489,7 @@ func (r *Runner) idle(soft, hard context.Context, nextAt *int64) error {
 	}
 	if r.pendingReassign && (r.mir.Foreign() == 0 || r.drained) {
 		r.log.Info("the faces made by the other model are replaced: assigning everything again")
+		r.awake.set(true)
 		hctx, stop := r.heavyCtx(hard)
 		defer stop()
 		// The flag stays up until a pass has gone through, so a failed or interrupted one is tried again at
@@ -505,6 +501,7 @@ func (r *Runner) idle(soft, hard context.Context, nextAt *int64) error {
 		return r.yielded(err)
 	}
 	if (r.newSinceCluster > 0 && (r.newSinceCluster >= r.cfg.ClusterAfter || nextAt == nil)) || (r.clusterMore && nextAt == nil) {
+		r.awake.set(true)
 		defer r.setPhase(hard, "idle")
 		if err := r.syncMirror(hard); err != nil {
 			return err

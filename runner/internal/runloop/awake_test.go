@@ -172,3 +172,34 @@ func TestAwakeFollowsTheRunner(t *testing.T) {
 		t.Fatal("the inhibitor outlived Run")
 	}
 }
+
+// Asking for work is not working: wakes that turn out to be about nothing (the Worker's cron saying its source,
+// a reconnect) must not hold the machine awake, or a machine that sleeps when idle never does.
+func TestAwakeNotHeldByAnEmptyClaim(t *testing.T) {
+	fw := newFake(t)
+	h := newInhibitors(t)
+	g := newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces", "reassign"}, Workers: 1, Batch: 3,
+		Inhibit: h.make, AwakeLinger: 50 * time.Millisecond, AwakeRetry: 20 * time.Millisecond})
+	g.start()
+	eventually(t, "a first Claim", func() bool { return len(fw.callsOf("Claim")) > 0 })
+	for range 3 {
+		claims := len(fw.callsOf("Claim"))
+		fw.wake()
+		eventually(t, "a Claim after the wake", func() bool { return len(fw.callsOf("Claim")) > claims })
+	}
+	claims := len(fw.callsOf("Claim"))
+	fw.dropSockets()
+	eventually(t, "a Claim after the reconnect", func() bool { return len(fw.callsOf("Claim")) > claims })
+	time.Sleep(100 * time.Millisecond)
+	if h.started() != 0 {
+		t.Fatalf("held %d times with nothing to do", h.started())
+	}
+	// And real work still holds it.
+	fw.addFacesPhoto(1)
+	fw.wake()
+	eventually(t, "the work done", func() bool { return fw.photo(1).state["faces"] == "done" })
+	eventually(t, "the inhibitor held for the work", func() bool { return h.started() == 1 })
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+}

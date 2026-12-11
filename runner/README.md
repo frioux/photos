@@ -377,9 +377,12 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
 - `-keep-awake` (default on; `-keep-awake=false` turns it off), as in podpipes but not tied to `-yield-to-games`:
   while the runner works it holds a systemd sleep inhibitor, a `systemd-inhibit --what=sleep` child process, so
   that a machine that suspends itself when idle does not do so in the middle of a batch or a clustering pass, and
-  it lets go a minute after the work ends. Working is everything between a wake and the wait for the next one:
-  claimed items, a batch, a reassign, clustering, similarity, a mirror sync. It is not held while the runner
-  waits for a wake with nothing due, while the Worker is unreachable, or while a game runs. When the wait is for
+  it lets go a minute after the work ends. Working is having work in hand: a batch of claimed items and what
+  follows it, a reassign, clustering, similarity, an update of itself. Asking for work is not: a wake or a
+  reconnect that ends in an empty `Claim` holds nothing, since on a desktop that restarts its idle timer whenever
+  an inhibitor is let go (KDE does) a runner that held one at every wake would keep the machine up for good. It
+  is not held while the runner waits for a wake with nothing due, while the Worker is unreachable, or while a
+  game runs. When the wait is for
   a `next_at` less than 5 minutes away (the quiet period of a reassign, say) it is held through the wait, since
   a sleeping machine would not wake for a time the Worker has already given out. The child ends with the runner
   (it is killed at exit and also stops by itself if the runner is killed outright) and is started again, after
