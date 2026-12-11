@@ -269,4 +269,10 @@ select.input { appearance: auto; }
 
 /* TVs */
 .tv-code { font-size: 40px; font-weight: 700; letter-spacing: 0.08em; text-align: center; font-variant-numeric: tabular-nums; }
-.tv-photo { display: block; width: 100%; max-width: 320px; border-radius: 10px; }
+.tv-timeline { list-style: none; margin: 0; padding: 0; }
+.tv-timeline li { border-bottom: 1px solid var(--border); }
+.tv-timeline li.on { background: var(--card); }
+.tv-timeline a { display: flex; align-items: center; gap: 12px; padding: 6px 0; color: inherit; text-decoration: none; min-height: 84px; }
+.tv-timeline img { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; flex: none; background: var(--border); }
+.tv-badge { margin-left: 8px; color: var(--accent); }
+details > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }

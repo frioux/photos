@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { createSchedule } from "../shared/schedule";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { TvDevice, TvPhotosResponse, User } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { relativeTime } from "./format";
 import { useAction } from "./hooks";
 import { go, navigate } from "./router";
+import { Timeline } from "./Timeline";
 
 // What a person typed from the TV's screen, as the dashed form the server shows.
 function tidy(typed: string): string {
@@ -116,51 +116,10 @@ async function sourceIds(sourceId: string): Promise<{ id: string; thumb: string 
   }
 }
 
-// "2024-05-06T07:08" in the browser's time zone, what a datetime-local input holds.
-const localInput = (ms: number) => {
-  const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60_000);
-  return d.toISOString().slice(0, 16);
-};
-
-function Shown({ thumb, id, label }: { thumb: string; id: string; label: string }) {
-  return (
-    <a href={`/?photo=${id}`} onClick={go(`/?photo=${id}`)} aria-label={label}>
-      <img class="tv-photo" src={thumb.replace(/\/lg$/, "/sm")} alt={label} />
-    </a>
-  );
-}
-
 function Device({ device, me, photos, onRemoved }: { device: TvDevice; me: User; photos: (sourceId: string) => Promise<{ id: string; thumb: string }[]>; onRemoved: () => void }) {
   const state = device.state;
-  const [list, setList] = useState<{ id: string; thumb: string }[] | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const [now, setNow] = useState(Date.now());
-  const [at, setAt] = useState(localInput(Date.now()));
+  const [opened, setOpened] = useState(false);
   const [error, setError] = useState("");
-  const sourceId = state?.sourceId;
-
-  useEffect(() => {
-    if (!sourceId) return;
-    setList(null);
-    photos(sourceId).then(setList).catch((e) => setLoadError(errorMessage(e)));
-  }, [sourceId]);
-
-  const schedule = useMemo(() => (state && list ? createSchedule(state.seed, state.intervalSec, list.map((p) => p.id)) : null), [state?.seed, state?.intervalSec, list]);
-
-  // Moves on when the current slot ends.
-  useEffect(() => {
-    if (!schedule) return;
-    const t = setTimeout(() => setNow(Date.now()), Math.max(schedule.slotStart(schedule.slotAt(Date.now()) + 1) - Date.now(), 250));
-    return () => clearTimeout(t);
-  }, [schedule, now]);
-
-  const pick = (ms: number) => {
-    const id = schedule?.photoAt(ms);
-    return id === undefined || id === null ? null : list!.find((p) => p.id === id) ?? null;
-  };
-  const current = pick(Date.now());
-  const atMs = new Date(at).getTime();
-  const past = Number.isNaN(atMs) ? null : pick(atMs);
 
   const remove = async () => {
     if (!confirm(`Remove ${device.name}? It will stop showing photos.`)) return;
@@ -190,23 +149,10 @@ function Device({ device, me, photos, onRemoved }: { device: TvDevice; me: User;
       {state && (
         <>
           <div class="muted">Showing: {state.sourceName}, a photo every {state.intervalSec} seconds</div>
-          {loadError && <p class="error">{loadError}</p>}
-          {!loadError && !list && <div class="muted">Working out what is on screen...</div>}
-          {schedule && (
-            <>
-              <div>On screen now</div>
-              {current ? <Shown thumb={current.thumb} id={current.id} label="On screen now" /> : <div class="muted">That source has no photos right now.</div>}
-              <label class="stack">
-                What was on at...
-                <input class="input" type="datetime-local" value={at} onInput={(e) => setAt(e.currentTarget.value)} />
-              </label>
-              {past && <Shown thumb={past.thumb} id={past.id} label={`On screen at ${at}`} />}
-              <p class="muted">
-                For a past time this is only right if the source's photos have not changed since: photos added, removed or finished
-                since then shift the order.
-              </p>
-            </>
-          )}
+          <details onToggle={(e) => e.currentTarget.open && setOpened(true)}>
+            <summary>What was on</summary>
+            {opened && <Timeline state={state} photos={photos} />}
+          </details>
         </>
       )}
     </li>
