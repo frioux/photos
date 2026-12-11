@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoDetail, PhotoRow, PhotosResponse,
+  Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoAlbumRef, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState,
 } from "../shared/types";
 import { hiddenTag } from "../shared/types";
@@ -14,7 +14,7 @@ import { SOURCE_ID } from "./runner-source-id";
 import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
-import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter } from "./albums";
+import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter, suppressTag } from "./albums";
 import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
@@ -1228,26 +1228,31 @@ export class Library extends DurableObject<Env> {
     });
   }
 
-  // Deletes an album, and with a simple one the tag that put photos in it. The photos themselves are never touched.
+  // Deletes an album and the tags that added photos to it and hid them from it. The photos themselves are never touched.
   deleteAlbum(id: number): boolean {
-    const r = this.rows("SELECT filter FROM albums WHERE id = ?", id)[0];
-    if (!r) return false;
+    if (!this.rows("SELECT 1 FROM albums WHERE id = ?", id).length) return false;
     this.ctx.storage.transactionSync(() => {
-      if (r.filter === simpleFilter(id)) this.sql.exec("DELETE FROM photo_tags WHERE tag = ?", albumTag(id));
+      this.sql.exec("DELETE FROM photo_tags WHERE tag IN (?, ?)", albumTag(id), suppressTag(id));
       this.sql.exec("DELETE FROM albums WHERE id = ?", id);
     });
     return true;
   }
 
-  // Puts photos in a simple album and takes some out (ids as for tagPhotos), and returns the ids that were changed.
-  albumPhotos(id: number, add: unknown, remove: unknown): { added: number[]; removed: number[] } {
+  // Puts photos in an album and takes some out (ids as for tagPhotos), and returns the ids that were changed. Adding is the
+  // tag `album_<id>` and no longer the hiding one `suppress_<id>`; taking out removes the tag, and from an album with a filter it
+  // also hides the photo, since the filter may keep matching it (a simple album has nothing else that could bring it back).
+  // `drop` only removes the tag, without hiding: it is the Undo of an add (the photo was in the album by its filter already).
+  albumPhotos(id: number, add: unknown, remove: unknown, drop: unknown = undefined): { added: number[]; removed: number[] } {
     const r = this.rows("SELECT filter FROM albums WHERE id = ?", id)[0];
     if (!r) throw new Error("not found: album");
-    if (r.filter !== simpleFilter(id)) throw new Error("invalid album: photos are added to a simple album only");
-    if (add === undefined && remove === undefined) throw new Error("invalid ids: nothing to add or remove");
+    if (add === undefined && remove === undefined && drop === undefined) throw new Error("invalid ids: nothing to add or remove");
+    const simple = r.filter === simpleFilter(id);
     return this.ctx.storage.transactionSync(() => ({
-      added: add === undefined ? [] : this.tagPhotos(add, [albumTag(id)], []).ids,
-      removed: remove === undefined ? [] : this.tagPhotos(remove, [], [albumTag(id)]).ids,
+      added: add === undefined ? [] : this.tagPhotos(add, [albumTag(id)], [suppressTag(id)]).ids,
+      removed: [
+        ...(remove === undefined ? [] : this.tagPhotos(remove, simple ? [] : [suppressTag(id)], [albumTag(id)]).ids),
+        ...(drop === undefined ? [] : this.tagPhotos(drop, [], [albumTag(id)]).ids),
+      ],
     }));
   }
 
@@ -2095,19 +2100,38 @@ export class Library extends DurableObject<Env> {
   // `person` keeps the photos with that person in them, whatever `people` and `mode` say.
   // `q` keeps the photos whose caption, tags, folders or file name hold all its words (the last one may be a prefix);
   // `in` limits that to one of them. `tags` keeps the photos that have every one of those exact tags.
-  // `album` adds the conditions of the album's stored filter (its dates bound the best date, whatever `sort` is). The photos
-  // under the search excludes are kept out of an album only when its filter says so, or the request asks for them: those
-  // of a simple album were put there by hand. `order` is "asc" for oldest first, and `asc` in the answer says so.
+  // `album` keeps the album's photos: those its stored filter matches (its dates bound the best date, whatever `sort` is) or
+  // that were added by hand (tag `album_<id>`), without those hidden by hand (`suppress_<id>`), and then the other conditions.
+  // The photos under the search excludes are kept out of what the filter matches only when it says so, or the request asks
+  // for them; one added by hand is shown wherever it is. `order` is "asc" for oldest first, and `asc` in the answer says so.
   private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string; asc: boolean } | null {
     if (opts.album !== undefined && opts.album !== null) {
       if (!Number.isInteger(opts.album) || opts.album < 1) throw new Error("invalid album");
       const a = this.rows("SELECT filter FROM albums WHERE id = ?", opts.album)[0];
       if (!a) return null;
-      const stored = filterConditions(new URLSearchParams(a.filter as string));
-      const inner = this.photoFilter({ ...stored, excluded: true });
-      const rest = this.photoFilter({ ...opts, album: null, excluded: opts.excluded || stored.excluded || a.filter === simpleFilter(opts.album) });
-      if (!inner || !rest) return null;
-      return { ...rest, photos: { where: `${inner.photos.where} AND ${rest.photos.where}`, args: [...inner.photos.args, ...rest.photos.args] } };
+      const rest = this.photoFilter({ ...opts, album: null, excluded: true });
+      if (!rest) return null;
+      const tagged = "photos.id IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)";
+      const simple = a.filter === simpleFilter(opts.album);
+      // A simple album is its hand-added photos. Any other is what its filter matches (under the search excludes unless it,
+      // or the request, asks for them) or what was added by hand (wherever it is), less what was hidden by hand.
+      let any = tagged;
+      const args: SqlStorageValue[] = [...rest.photos.args, albumTag(opts.album)];
+      if (!simple) {
+        const stored = filterConditions(new URLSearchParams(a.filter as string));
+        const inner = this.photoFilter({ ...stored, excluded: true });
+        if (inner) {
+          const out = opts.excluded || stored.excluded ? { where: [], args: [] } : outside(this.searchExcludePrefixes());
+          any = `(${tagged} OR (${[inner.photos.where, ...out.where].join(" AND ")}))`;
+          args.push(...inner.photos.args, ...out.args);
+        }
+      }
+      let where = `${rest.photos.where} AND ${any}`;
+      if (!simple) {
+        where += ` AND NOT ${tagged}`;
+        args.push(suppressTag(opts.album));
+      }
+      return { ...rest, photos: { where, args } };
     }
     if (opts.order && opts.order !== "asc" && opts.order !== "desc") throw new Error("invalid order");
     const sort = opts.sort || "taken";
@@ -2334,8 +2358,8 @@ export class Library extends DurableObject<Env> {
     return { photos, nextCursor: rows.length > TV_PAGE ? photos[photos.length - 1].id : null };
   }
 
-  // One photo with everything known about it.
-  photo(id: number): PhotoDetail | null {
+  // One photo with everything known about it. With `album`, `inAlbum` says whether that album shows it (its own screen's list may not have it loaded).
+  photo(id: number, album: number | null = null): PhotoDetail | null {
     const r = this.rows(`SELECT *, ${SORT_AT} AS sort_at FROM photos WHERE id = ? AND ${SHOWN}`, id)[0];
     if (!r) return null;
     return {
@@ -2349,11 +2373,24 @@ export class Library extends DurableObject<Env> {
       metaError: (r.meta_error as string | null) ?? null,
       caption: (r.caption as string | null) ?? null,
       tags: r.tags ? (JSON.parse(r.tags as string) as string[]) : [],
-      albums: this.rows(
-        "SELECT a.id, a.name FROM photo_tags t JOIN albums a ON t.tag = 'album_' || a.id WHERE t.photo_id = ? AND t.removed = 0 ORDER BY a.name COLLATE NOCASE, a.id", id,
-      ).map((a) => ({ id: a.id as number, name: a.name as string })),
+      albums: this.albumRefs("album_", id),
+      hiddenFrom: this.albumRefs("suppress_", id),
+      inAlbum: this.inAlbum(id, album),
       faces: this.faces.photoFaces(id),
     };
+  }
+
+  // The albums whose hidden tag (`album_` or `suppress_` and the id) the photo has, by name.
+  private albumRefs(prefix: string, photo: number): PhotoAlbumRef[] {
+    return this.rows(
+      "SELECT a.id, a.name FROM photo_tags t JOIN albums a ON t.tag = ? || a.id WHERE t.photo_id = ? AND t.removed = 0 ORDER BY a.name COLLATE NOCASE, a.id", prefix, photo,
+    ).map((a) => ({ id: a.id as number, name: a.name as string }));
+  }
+
+  // Whether the album lists the photo; null when no album is asked about or there is none.
+  private inAlbum(photo: number, album: number | null): boolean | null {
+    const f = album === null ? null : this.photoFilter({ album });
+    return f ? this.rows(`SELECT 1 FROM photos WHERE ${f.photos.where} AND photos.id = ?`, ...f.photos.args, photo).length > 0 : null;
   }
 
   // A fresh Dropbox link for the original, for the worker to redirect to.

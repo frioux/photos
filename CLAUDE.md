@@ -58,8 +58,11 @@ and Cloudflare container.
 - Albums (`albums` table in the `Library`; the sketch lists them out of scope, this file wins) are household-wide: a name, a
   stored filter, an optional description and an optional chosen cover. The filter is the canonical query string of the lists'
   own conditions (`worker/albums.ts`, `to` exclusive as the API takes it; never `album`, sort or paging). A simple album is one
-  whose filter is exactly its own hidden tag `album_<id>`, which photos are given by hand; any other is a filter album and
-  live. `album=<id>` is one more filter on every list (photos, faces, map, people): the album's conditions ANDed with the
+  whose filter is exactly its own hidden tag `album_<id>`; any other is a filter album. Every album takes hand changes: its
+  photos are (those its filter matches OR those with the hidden tag `album_<id>`) AND NOT those with the hidden tag
+  `suppress_<id>`. Adding by hand drops `suppress_<id>` and adds `album_<id>`; removing drops `album_<id>` and, but for a simple
+  album, adds `suppress_<id>`; deleting the album clears both. A photo added by hand shows even under a search exclude.
+  `album=<id>` is one more filter on every list (photos, faces, map, people): the album's photos ANDed with the
   request's. An album shows oldest first (`order=asc`, which every list takes). Its cover is the chosen photo while that is
   shown and still in the album, else the album's oldest.
 

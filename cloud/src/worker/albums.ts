@@ -7,7 +7,8 @@ export const DESCRIPTION_MAX = 2000;
 
 // An album is a name and a stored filter: the query parameters the lists take (see filterConditions), canonical (see
 // canonicalFilter), `to` exclusive as the API takes it (the client converts to and from the inclusive day it shows).
-// A simple album is the one whose filter is exactly its own hidden tag, which its photos carry; any other is live.
+// A simple album is the one whose filter is exactly its own hidden tag, which its photos carry; any other is live. Either
+// takes hand changes: a photo with the hidden tag `album_<id>` is in it, one with `suppress_<id>` is not.
 export const ALBUM_SCHEMA = `
   CREATE TABLE IF NOT EXISTS albums (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -21,6 +22,7 @@ export const ALBUM_SCHEMA = `
 `;
 
 export const albumTag = (id: number) => `album_${id}`;
+export const suppressTag = (id: number) => `suppress_${id}`;
 export const simpleFilter = (id: number) => `tag=${albumTag(id)}`;
 
 // `people=3,5`: person ids separated by commas.

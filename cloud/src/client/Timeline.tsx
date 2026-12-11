@@ -21,6 +21,9 @@ export function Timeline({ state, photos }: { state: TvDeviceState; photos: (sou
 
 function Rows({ state, list }: { state: TvDeviceState; list: Photo[] }) {
   const schedule = useMemo(() => createSchedule(state.seed, state.intervalSec, list.map((p) => p.id)), [state.seed, state.intervalSec, list]);
+  // A photo of an album's source opens in that album, where it can be taken out.
+  const album = /^album:([1-9]\d*)$/.exec(state.sourceId)?.[1];
+  const link = (id: string) => (album ? `/albums/${album}?photo=${id}` : `/?photo=${id}`);
   const byId = useMemo(() => new Map(list.map((p) => [p.id, p])), [list]);
   const [now, setNow] = useState(Date.now());
   const nowSlot = schedule.slotAt(now);
@@ -77,7 +80,7 @@ function Rows({ state, list }: { state: TvDeviceState; list: Photo[] }) {
       <ul class="tv-timeline">
         {rows.map((r) => (
           <li key={r.slot} class={r.slot === marked ? "on" : ""}>
-            <a href={`/?photo=${r.id}`} onClick={go(`/?photo=${r.id}`)}>
+            <a href={link(r.id)} onClick={go(link(r.id))}>
               <img src={(byId.get(r.id)?.thumb ?? "").replace(/\/lg$/, "/sm")} loading="lazy" width="96" height="72" alt="" />
               <span class="grow">
                 {slotLabel(r.start, state.intervalSec, now)}

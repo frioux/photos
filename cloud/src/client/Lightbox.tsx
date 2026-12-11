@@ -1,11 +1,12 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
-import { SimpleAlbumList } from "./AlbumPicker";
-import { addToAlbum, forgetAlbums } from "./albums";
+import { ChooseAlbum } from "./AlbumPicker";
+import { addToAlbum, forgetAlbums, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
 import { trashPhotos } from "./trash";
 import { fitBox } from "./fit";
+import { offerRestore } from "./merge";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople, thumbUrl } from "./people";
 import { browseUrl, DATE_LABELS, noFilters, PHOTOS, withTag } from "./filters";
@@ -222,11 +223,13 @@ export function Lightbox(props: {
   from: DOMRect | null;
   // A face of the photo to open on: the boxes are shown and this one is picked.
   face?: number;
-  // The album whose screen this is: editors can make the photo its cover.
-  album?: number;
+  // The album whose screen this is: editors can make the photo its cover, and take it out of the album or put it in.
+  album?: { id: number; name: string };
+  // Told when the photo was put in an album or taken out of one, so that the grid behind is loaded again once this closes.
+  onAlbumChanged?: () => void;
   onClose: () => void;
 }) {
-  const { user, id, photos, hasMore, loadMore, onChanged, onRemoved, onMove, onTag, from, onClose } = props;
+  const { user, id, photos, hasMore, loadMore, onChanged, onAlbumChanged, onRemoved, onMove, onTag, from, onClose } = props;
   const edit = user.role !== "viewer";
   const at = photos.findIndex((p) => p.id === id);
   const prev = at > 0 ? photos[at - 1] : null;
@@ -250,24 +253,40 @@ export function Lightbox(props: {
     if (started.current) setPickedFace(null);
     started.current = true;
     let live = true;
-    api<PhotoDetail>("GET", `/api/photos/${id}`)
+    api<PhotoDetail>("GET", `/api/photos/${id}${props.album ? `?album=${props.album.id}` : ""}`)
       .then((d) => live && setDetail(d))
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
   }, [id, reload]);
   useEffect(() => (setDetail(null), setTagging(false), setTagError(""), setAlbuming(false), setAlbumError(""), setCoverSet(false)), [id]);
 
-  // Puts this photo in a simple album (or a new one), then reads it again for the albums it is in.
+  // Puts this photo in an album (or a new one), or shows it there again, then reads it again for the albums it is in.
   const putInAlbum = async (target: number | string) => {
     setAlbuming(false);
     const { done, error } = await addToAlbum(target, [id]);
     setAlbumError(error);
-    if (done.length) (setReload((n) => n + 1), onChanged?.());
+    if (done.length) (setReload((n) => n + 1), onAlbumChanged?.());
+  };
+  // Takes this photo out of the album whose screen this is (hides it there, if its filter matches it). It stays on screen
+  // so that the Undo has something to bring back; the grid behind loses it when this closes.
+  const takeOut = async () => {
+    const album = props.album!;
+    setAlbumError("");
+    const { done, error } = await removeFromAlbum(album.id, [id]);
+    setAlbumError(error);
+    if (!done.length) return;
+    setReload((n) => n + 1);
+    onAlbumChanged?.();
+    offerRestore(`Removed from ${album.name}`, async () => {
+      await addToAlbum(album.id, done);
+      setReload((n) => n + 1);
+      onAlbumChanged?.();
+    }, 12_000);
   };
   const useAsCover = async () => {
     setAlbumError("");
     try {
-      await api("PATCH", `/api/albums/${props.album}`, { coverPhotoId: id });
+      await api("PATCH", `/api/albums/${props.album!.id}`, { coverPhotoId: id });
       forgetAlbums();
       setCoverSet(true);
     } catch (e) {
@@ -465,7 +484,7 @@ export function Lightbox(props: {
               </div>
             )}
             {tagError && <p class="error">{tagError}</p>}
-            {(detail.albums.length > 0 || edit) && (
+            {(detail.albums.length > 0 || detail.hiddenFrom.length > 0 || edit) && (
               <div class="links">
                 {detail.albums.length > 0 && <span class="muted">In</span>}
                 {detail.albums.map((a) => (
@@ -478,16 +497,42 @@ export function Lightbox(props: {
                     Add to album
                   </button>
                 )}
-                {edit && props.album !== undefined && (
+                {edit && props.album !== undefined && detail.inAlbum === true && (
+                  <button class="link" onClick={() => void takeOut()}>
+                    Remove from album
+                  </button>
+                )}
+                {edit && props.album !== undefined && detail.inAlbum === false && (
+                  <button class="link" onClick={() => void putInAlbum(props.album!.id)}>
+                    {detail.hiddenFrom.some((a) => a.id === props.album!.id) ? "Show in this album" : "Add to this album"}
+                  </button>
+                )}
+                {edit && props.album !== undefined && detail.inAlbum === true && (
                   <button class="link" onClick={() => void useAsCover()}>
                     Use as cover
                   </button>
                 )}
               </div>
             )}
+            {detail.hiddenFrom.filter((a) => a.id !== props.album?.id).map((a) => (
+              <div key={a.id} class="links">
+                <span class="muted">Hidden from</span>
+                <a href={`/albums/${a.id}`} onClick={go(`/albums/${a.id}`)}>
+                  {a.name}
+                </a>
+                {edit && (
+                  <button class="link" onClick={() => void putInAlbum(a.id)}>
+                    Show again
+                  </button>
+                )}
+              </div>
+            ))}
             {edit && albuming && (
               <div class="facepanel stack">
-                <SimpleAlbumList exclude={detail.albums.map((a) => a.id)} onPick={(t) => void putInAlbum(t)} />
+                <ChooseAlbum
+                  exclude={[...detail.albums.map((a) => a.id), ...(detail.inAlbum && props.album ? [props.album.id] : [])]}
+                  onPick={(t) => void putInAlbum(t)}
+                />
                 <button class="btn small" onClick={() => setAlbuming(false)}>
                   Cancel
                 </button>

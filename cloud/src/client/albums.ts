@@ -21,7 +21,7 @@ export const forgetAlbums = () => {
   cached = null;
 };
 
-// Puts photos in a simple album, or in a new one named `target`, a request per CHUNK ids. Never throws: `album` is the
+// Puts photos in an album (showing them there again if they were hidden from it), or in a new one named `target`, a request per CHUNK ids. Never throws: `album` is the
 // album's id (null when none could be made), `done` the ids that are in it (also when a later request failed) and
 // `error` says why the rest are not.
 export async function addToAlbum(target: number | string, ids: number[]): Promise<{ album: number | null; done: number[]; error: string }> {
@@ -45,12 +45,13 @@ export async function addToAlbum(target: number | string, ids: number[]): Promis
   }
 }
 
-// Takes photos out of a simple album, a request per CHUNK ids; the same answer as addToAlbum's.
-export async function removeFromAlbum(album: number, ids: number[]): Promise<{ done: number[]; error: string }> {
+// Takes photos out of an album (an album with a filter hides them, unless `undoAdd`: they were only added by hand, which is
+// forgotten), a request per CHUNK ids; the same answer as addToAlbum's.
+export async function removeFromAlbum(album: number, ids: number[], undoAdd = false): Promise<{ done: number[]; error: string }> {
   const done: number[] = [];
   try {
     for (let i = 0; i < ids.length; i += CHUNK) {
-      done.push(...(await api<{ removed: number[] }>("POST", `/api/albums/${album}/photos`, { remove: ids.slice(i, i + CHUNK) })).removed);
+      done.push(...(await api<{ removed: number[] }>("POST", `/api/albums/${album}/photos`, { [undoAdd ? "drop" : "remove"]: ids.slice(i, i + CHUNK) })).removed);
     }
     return { done, error: "" };
   } catch (e) {

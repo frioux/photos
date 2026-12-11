@@ -2,7 +2,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
 import { hiddenTag } from "../shared/types";
-import { SimpleAlbumList } from "./AlbumPicker";
+import { ChooseAlbum } from "./AlbumPicker";
 import { SaveAsAlbum } from "./AlbumForm";
 import { addToAlbum, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
@@ -185,6 +185,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   // A face was corrected in the lightbox: the list is loaded again once the lightbox is closed, so that the open photo
   // keeps its neighbours, and only when who the faces are decides what is listed.
   const corrected = useRef(false);
+  // Photos were put in this album or taken out of it in the lightbox: the list is loaded again once it is closed.
+  const albumChanged = useRef(false);
 
   // `cover` (a reload after a correction) keeps the list on screen until the new one is in, and loads pages until it
   // is as long as the one it replaces, so that the grid keeps its height and the scroll position.
@@ -257,7 +259,13 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   useEffect(() => void (selecting || (setTagging(false), setAlbuming(false))), [selecting]);
 
   useEffect(() => {
-    if (openId !== null || !corrected.current) return;
+    if (openId !== null) return;
+    if (albumChanged.current) {
+      albumChanged.current = false;
+      onChanged?.();
+      reload();
+    }
+    if (!corrected.current) return;
     corrected.current = false;
     if (!faces && person === undefined && filters.people.length === 0) return;
     onChanged?.();
@@ -432,14 +440,24 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
     setSelecting(false);
     if (typeof target === "string") return navigate(`/albums/${r.album}`);
     const to = r.album;
-    offerRestore(`Added ${r.done.length.toLocaleString()} ${r.done.length === 1 ? "photo" : "photos"} to ${name}`, async () => void (await removeFromAlbum(to, r.done)), NOTICE_MS);
+    offerRestore(`Added ${r.done.length.toLocaleString()} ${r.done.length === 1 ? "photo" : "photos"} to ${name}`, async () => void (await removeFromAlbum(to, r.done, true)), NOTICE_MS);
   };
-  // Takes the selection out of this simple album; they leave the list.
+  // Takes the selection out of this album (an album with a filter hides them); they leave the list. The notice can bring them back.
   const unalbum = async () => {
     setActionError("");
-    const { done, error } = await removeFromAlbum(album!.id, [...selected]);
+    const to = album!.id;
+    const { done, error } = await removeFromAlbum(to, [...selected]);
     dropPhotos(done);
-    if (done.length) onChanged?.();
+    if (done.length) {
+      onChanged?.();
+      offerRestore(
+        `Removed ${done.length.toLocaleString()} ${done.length === 1 ? "photo" : "photos"} from ${title}`,
+        async () => {
+          if ((await addToAlbum(to, done)).done.length) (onChanged?.(), reload());
+        },
+        NOTICE_MS,
+      );
+    }
     if (error) return setActionError(error);
     setSelecting(false);
   };
@@ -535,7 +553,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
             <button class="btn small" disabled={!selected.size} onClick={() => setAlbuming(!albuming)} aria-expanded={albuming}>
               Add to album&hellip;
             </button>
-            {album?.simple && (
+            {album && (
               <button class="btn small" disabled={!selected.size} onClick={() => void unalbum()}>
                 Remove from album
               </button>
@@ -562,7 +580,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
           {albuming && (
             <section class="stack pickbox">
               <h2>Add {selected.size} to an album</h2>
-              <SimpleAlbumList exclude={album?.simple ? [album.id] : []} onPick={(t, name) => void albumSelected(t, name)} />
+              <ChooseAlbum exclude={album ? [album.id] : []} onPick={(t, name) => void albumSelected(t, name)} />
             </section>
           )}
         </div>
@@ -664,7 +682,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
                 : album
                   ? album.simple
                     ? "No photos in this album yet. Select photos on the timeline and add them."
-                    : "No photos match this album's filter."
+                    : "No photos match this album's filter or were added to it."
                 : faces
                   ? "No faces."
                   : "No photos yet. Link Dropbox from the account screen and wait for the first crawl."}
@@ -679,8 +697,9 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
           photos={data.photos}
           hasMore={data.next !== null}
           loadMore={() => data.next && !data.loading && void fetchPage(data.next, false)}
-          album={album?.id}
+          album={album && { id: album.id, name: title }}
           onChanged={() => (corrected.current = true)}
+          onAlbumChanged={() => album && (albumChanged.current = true)}
           onRemoved={dropPhotos}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}

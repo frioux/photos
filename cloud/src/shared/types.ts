@@ -280,8 +280,11 @@ export interface PhotoDetail extends PhotoRow {
   // What the caption stage saw in the photo, and its visible tags (the model's and people's, none removed); null and [] until it has.
   caption: string | null;
   tags: string[];
-  // The simple albums the photo is in, by name.
+  // The albums the photo was added to by hand, and those it was hidden from by hand, by name.
   albums: PhotoAlbumRef[];
+  hiddenFrom: PhotoAlbumRef[];
+  // Whether the album the request named lists the photo (null when it named none, or one that is not there).
+  inAlbum: boolean | null;
   faces: PhotoFace[];
 }
 
@@ -291,7 +294,8 @@ export interface PhotoAlbumRef {
 }
 
 // An album: a name and a stored filter (the lists' query parameters, `to` exclusive). `simple` is one whose filter is its own
-// hidden tag, the photos of which are added and removed by hand; any other is live. `photos` counts the shown ones, and
+// hidden tag, the photos of which are added and removed by hand; any other is live, and takes hand changes too (the photos with
+// its hidden tag `album_<id>` join it, those with `suppress_<id>` leave it). `photos` counts the shown ones, and
 // the cover is the chosen photo while it is shown and in the album, else the album's oldest (null while it is empty).
 export interface Album {
   id: number;

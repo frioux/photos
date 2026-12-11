@@ -186,8 +186,9 @@ route("POST", "/api/photos/tags", async (request, env) => {
 // Albums: anyone signed in reads, an editor or owner writes. An album is a name and a stored filter (see albums.ts); a simple
 // one is its own hidden tag on its photos. POST body: { name, description?, filter?, photoIds? }: with a `filter` a live album,
 // without one a simple album that photoIds (at most TRASH_IDS_MAX) are put in. PATCH body: any of { name, description, filter,
-// coverPhotoId } (the filter of a filter album only; null clears the cover). Photos body: { add?: [ids], remove?: [ids] }, of a
-// simple album only. Deleting an album never touches photos.
+// coverPhotoId } (the filter of a filter album only; null clears the cover). Photos body: { add?: [ids], remove?: [ids], drop?: [ids] }, of
+// any album: adding puts the photo in by hand, removing takes it out (and hides it from an album with a filter); `drop` only forgets an add. Deleting an
+// album never touches photos.
 route("GET", "/api/albums", async (request, env) => {
   await requireUser(request, env);
   return json(await library(env).albums());
@@ -220,8 +221,8 @@ route("DELETE", "/api/albums/(\\d{1,15})", async (request, env, [id]) => {
 
 route("POST", "/api/albums/(\\d{1,15})/photos", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
-  const { add, remove } = await readJson(request);
-  return json(await library(env).albumPhotos(Number(id), add, remove));
+  const { add, remove, drop } = await readJson(request);
+  return json(await library(env).albumPhotos(Number(id), add, remove, drop));
 });
 
 route("POST", "/api/photos/restore", async (request, env) => {
@@ -240,7 +241,9 @@ route("GET", "/api/photos/trash", async (request, env) => {
 
 route("GET", "/api/photos/(\\d+)", async (request, env, [id]) => {
   await requireUser(request, env);
-  const photo = await library(env).photo(Number(id));
+  const album = new URL(request.url).searchParams.get("album");
+  if (album !== null && !/^[1-9]\d{0,14}$/.test(album)) throw fail(400, "album must be an album id");
+  const photo = await library(env).photo(Number(id), album === null ? null : Number(album));
   if (!photo) throw fail(404, "photo not found");
   return json(photo);
 });

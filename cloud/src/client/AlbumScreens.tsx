@@ -119,7 +119,7 @@ export function AlbumScreen({ user, id }: { user: User; id: number }) {
           {album.description && <p class="description">{album.description}</p>}
           <p class="muted">
             {count(album.photos)}, oldest first.
-            {stored && ` A filter album: ${describeFilter(stored, people) || "every photo"}.`}
+            {stored && ` A filter album: ${describeFilter(stored, people) || "every photo"}. Photos can also be added or removed by hand.`}
           </p>
         </>
       )}

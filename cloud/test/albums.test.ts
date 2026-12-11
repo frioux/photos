@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Album, AlbumsResponse, FacesResponse, MapResponse, PeopleResponse, PhotoDetail, PhotosResponse } from "../src/shared/types";
 import { ALBUM, apiQuery, browseUrl, filtersOf, noFilters, parseSearch, PHOTOS, storedFilter } from "../src/client/filters";
-import { call, J, libraryRows, reset, signIn } from "./helpers";
+import { runInDurableObject } from "cloudflare:test";
+import type { Library } from "../src/worker/library";
+import { call, J, libraryRows, libraryStub, reset, signIn } from "./helpers";
 import { face, findFaces, seed } from "./runner-helpers";
 
 let ed: { cookie: string; id: string };
@@ -241,7 +243,7 @@ describe("changing albums", () => {
     expect((await get(live.id)).name).toBe("L");
   });
 
-  it("adds and removes photos of a simple album only, and tells which changed", async () => {
+  it("adds and removes photos of a simple album, and tells which changed", async () => {
     const [a, b, c] = await five();
     const album = await made({ name: "S" });
     const photosOf = (body: Record<string, unknown>, cookie = ed.cookie, id = album.id) => call("POST", `/api/albums/${id}/photos`, body, cookie);
@@ -255,8 +257,11 @@ describe("changing albums", () => {
     expect((await photosOf({ add: Array.from({ length: 201 }, (_, i) => i + 1) })).status).toBe(400);
     expect((await photosOf({ add: [a] }, viewer.cookie)).status).toBe(403);
     expect((await photosOf({ add: [a] }, ed.cookie, 999)).status).toBe(404);
-    const live = await made({ name: "L", filter: "tag=x" });
-    expect((await photosOf({ add: [a] }, ed.cookie, live.id)).status).toBe(400);
+    // A simple album keeps no hiding row.
+    await photosOf({ add: [a] });
+    await photosOf({ remove: [a] });
+    expect(await rows(`suppress_${album.id}`)).toEqual([]);
+    expect(await J(await photosOf({ drop: [a, b] }))).toEqual({ added: [], removed: [a, b] });
   });
 
   it("deletes a simple album with its tag rows and never a photo, and a filter album without touching tags", async () => {
@@ -278,8 +283,141 @@ describe("changing albums", () => {
   });
 });
 
+describe("hand changes to an album with a filter", () => {
+  const photosOf = (id: number, body: Record<string, unknown>, cookie = ed.cookie) => call("POST", `/api/albums/${id}/photos`, body, cookie);
+  const detail = async (id: number, query = "") => (await J(await call("GET", `/api/photos/${id}${query}`, undefined, viewer.cookie))) as PhotoDetail;
+
+  it("shows a photo added by hand and hides a matching one, in the order, and brings it back", async () => {
+    const [a, b, c, d, e] = await five();
+    const live = await made({ name: "Trips", filter: "prefix=/Trips" });
+    expect(await photos(`album=${live.id}`)).toEqual([c, b, a]);
+    // Hand-add a photo the filter does not match.
+    expect(await J(await photosOf(live.id, { add: [e] }))).toEqual({ added: [e], removed: [] });
+    expect(await photos(`album=${live.id}`)).toEqual([e, c, b, a]);
+    expect(await rows(`album_${live.id}`)).toEqual([e]);
+    expect(await rows(`suppress_${live.id}`)).toEqual([]);
+    // Taking it out again leaves a hiding row, which is harmless for a photo the filter never matched.
+    expect(await J(await photosOf(live.id, { remove: [e, b] }))).toEqual({ added: [], removed: [b, e] });
+    expect(await photos(`album=${live.id}`)).toEqual([c, a]);
+    expect(await rows(`album_${live.id}`)).toEqual([]);
+    expect(await rows(`suppress_${live.id}`)).toEqual([b, e]);
+    // Add shows b again, and a photo hidden once and added is in.
+    expect(await J(await photosOf(live.id, { add: [b, d] }))).toEqual({ added: [b, d], removed: [] });
+    expect(await photos(`album=${live.id}`)).toEqual([d, c, b, a]);
+    expect(await rows(`suppress_${live.id}`)).toEqual([e]);
+    expect(await rows(`album_${live.id}`)).toEqual([b, d]);
+    // A drop forgets an add without hiding what the filter matches.
+    await photosOf(live.id, { drop: [b, d] });
+    expect(await photos(`album=${live.id}`)).toEqual([c, b, a]);
+    // The stored filter is untouched.
+    expect((await get(live.id)).filter).toBe("prefix=%2FTrips");
+  });
+
+  it("counts, picks the cover and joins other filters under the same rule", async () => {
+    const [a, b, c, d] = await five();
+    const live = await made({ name: "Trips", filter: "prefix=/Trips" });
+    await photosOf(live.id, { add: [d], remove: [a] });
+    expect(await get(live.id)).toMatchObject({ photos: 3, coverPhotoId: b });
+    expect(await photos(`album=${live.id}&from=2020-01-03`)).toEqual([d, c]);
+    expect(await photos(`album=${live.id}&prefix=/Home`)).toEqual([d]);
+    expect(await photos(`album=${live.id}&tag=suppress_${live.id}`)).toEqual([]);
+    // The cover must be in the album as it now is.
+    const patch = (cover: number) => call("PATCH", `/api/albums/${live.id}`, { coverPhotoId: cover }, ed.cookie);
+    expect((await patch(a)).status).toBe(400);
+    expect((await patch(d)).status).toBe(200);
+    expect((await get(live.id)).coverPhotoId).toBe(d);
+    // Hiding the chosen cover falls back to the oldest shown, and so does the bin.
+    await photosOf(live.id, { remove: [d] });
+    expect((await get(live.id)).coverPhotoId).toBe(b);
+    await photosOf(live.id, { add: [d] });
+    await trash([d]);
+    expect(await get(live.id)).toMatchObject({ photos: 2, coverPhotoId: b });
+    // Every list follows: faces, the map and the people counts.
+    await findFaces(a, [face(0)]);
+    await findFaces(b, [face(1)]);
+    await findFaces(c, [face(2)]);
+    const faces = (await J(await call("GET", `/api/faces?album=${live.id}`, undefined, viewer.cookie))) as FacesResponse;
+    expect(faces.photos.map((p) => p.id)).toEqual([c, b]);
+    await libraryRows("UPDATE photos SET lat = 1, lon = 1");
+    expect(((await J(await call("GET", `/api/map?zoom=2&album=${live.id}`, undefined, viewer.cookie))) as MapResponse).total).toBe(2);
+  });
+
+  it("shows a photo added by hand under a search exclude, and a matching one keeps today's rule", async () => {
+    const [a, b, , d, e] = await five();
+    await libraryRows("INSERT OR IGNORE INTO search_excludes (prefix) VALUES ('/trips')");
+    const live = await made({ name: "L", filter: "from=2020-01-01" });
+    expect((await photos(`album=${live.id}`)).includes(a)).toBe(false);
+    await photosOf(live.id, { add: [a] });
+    expect((await photos(`album=${live.id}`)).includes(a)).toBe(true);
+    expect((await photos(`album=${live.id}`)).includes(b)).toBe(false);
+    expect((await get(live.id)).photos).toBe(3); // d, e and the hand-added a
+    // A hidden one under an exclude stays hidden, and the request's other filters still apply.
+    await photosOf(live.id, { remove: [e] });
+    expect((await photos(`album=${live.id}`)).includes(e)).toBe(false);
+    expect(await photos(`album=${live.id}&prefix=/Home`)).toEqual([d]);
+    expect(await photos(`album=${live.id}&prefix=/Trips`)).toEqual([a]);
+  });
+
+  it("feeds a TV source the same photos", async () => {
+    const [a, b, c, d] = await five();
+    const live = await made({ name: "L", filter: "prefix=/Trips" });
+    await photosOf(live.id, { add: [d], remove: [b] });
+    await libraryRows("UPDATE photos SET thumb_state = 'done'");
+    const res = await call("GET", `/api/tv/sources/${encodeURIComponent(`album:${live.id}`)}/photos`, undefined, viewer.cookie);
+    expect(((await J(res)) as { photos: { id: string }[] }).photos.map((p) => p.id)).toEqual([a, c, d].map(String));
+  });
+
+  it("looks the tags up through the photo_tags index, not by scanning the table per photo", async () => {
+    await five();
+    const live = await made({ name: "L", filter: "prefix=/Trips" });
+    const plan = await runInDurableObject(libraryStub(), (l: Library, state) => {
+      const f = (l as unknown as { photoFilter: (o: unknown) => { photos: { where: string; args: SqlStorageValue[] } } }).photoFilter({ album: live.id });
+      return state.storage.sql.exec(`EXPLAIN QUERY PLAN SELECT photos.id FROM photos WHERE ${f.photos.where}`, ...f.photos.args).toArray().map((r) => String(r.detail));
+    });
+    expect(plan.join("\n")).toContain("photo_tags_tag");
+    expect(plan.some((d) => /^SCAN (photo_tags|t)\b/.test(d))).toBe(false);
+  });
+
+  it("clears both tags when the album is deleted", async () => {
+    const [a, b] = await five();
+    const live = await made({ name: "L", filter: "prefix=/Trips" });
+    const other = await made({ name: "O", filter: "prefix=/Trips" });
+    await photosOf(live.id, { add: [a], remove: [b] });
+    await photosOf(other.id, { remove: [a] });
+    expect(await J(await call("DELETE", `/api/albums/${live.id}`, undefined, ed.cookie))).toEqual({ ok: true });
+    expect(await rows(`album_${live.id}`)).toEqual([]);
+    expect(await rows(`suppress_${live.id}`)).toEqual([]);
+    expect(await rows(`suppress_${other.id}`)).toEqual([a]);
+  });
+
+  it("lists in the photo's detail the albums it was added to and hidden from, and whether one shows it", async () => {
+    const [a, b] = await five();
+    const zed = await made({ name: "Zed", filter: "prefix=/Trips" });
+    const amy = await made({ name: "Amy", filter: "prefix=/Trips" });
+    await photosOf(zed.id, { remove: [a] });
+    await photosOf(amy.id, { remove: [a] });
+    await photosOf(zed.id, { add: [b] });
+    expect(await detail(a)).toMatchObject({ albums: [], hiddenFrom: [{ id: amy.id, name: "Amy" }, { id: zed.id, name: "Zed" }], inAlbum: null });
+    expect(await detail(b)).toMatchObject({ albums: [{ id: zed.id, name: "Zed" }], hiddenFrom: [] });
+    expect((await detail(a, `?album=${zed.id}`)).inAlbum).toBe(false);
+    expect((await detail(b, `?album=${zed.id}`)).inAlbum).toBe(true);
+    expect((await detail(b, "?album=999")).inAlbum).toBeNull();
+    expect((await call("GET", `/api/photos/${a}?album=x`, undefined, viewer.cookie)).status).toBe(400);
+    await photosOf(zed.id, { add: [a] });
+    expect((await detail(a)).hiddenFrom).toEqual([{ id: amy.id, name: "Amy" }]);
+  });
+
+  it("is for editors, and an album that is not there is 404", async () => {
+    const [a] = await five();
+    const live = await made({ name: "L", filter: "prefix=/Trips" });
+    expect((await photosOf(live.id, { remove: [a] }, viewer.cookie)).status).toBe(403);
+    expect((await photosOf(999, { add: [a] })).status).toBe(404);
+    expect(await rows(`suppress_${live.id}`)).toEqual([]);
+  });
+});
+
 describe("a photo's albums", () => {
-  it("are the simple albums it is in, by name, in the detail", async () => {
+  it("are the albums it was added to, by name, in the detail", async () => {
     const [a, b] = await five();
     const x = await made({ name: "Zed", photoIds: [a] });
     const y = await made({ name: "Amy", photoIds: [a, b] });

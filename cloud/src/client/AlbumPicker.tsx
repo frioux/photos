@@ -50,8 +50,8 @@ export function AlbumList({ albums, onPick, onNew, exclude = [] }: { albums: Alb
   );
 }
 
-// The simple albums to put photos in, or a name to make a new one; `onPick` gets the album's id or the new name, and the name.
-export function SimpleAlbumList({ exclude, onPick }: { exclude: number[]; onPick: (target: number | string, name: string) => void }) {
+// The albums to put photos in, or a name to make a new one; `onPick` gets the album's id or the new name, and the name.
+export function ChooseAlbum({ exclude, onPick }: { exclude: number[]; onPick: (target: number | string, name: string) => void }) {
   const albums = useAlbums();
-  return <AlbumList albums={albums && albums.filter((a) => a.simple)} exclude={exclude} onPick={(a) => onPick(a.id, a.name)} onNew={(name) => onPick(name, name)} />;
+  return <AlbumList albums={albums} exclude={exclude} onPick={(a) => onPick(a.id, a.name)} onNew={(name) => onPick(name, name)} />;
 }
