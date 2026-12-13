@@ -218,4 +218,10 @@ for (const s of shown) {
 if (query.has("idle")) idleSelect.value = query.get("idle")!;
 active();
 report();
+// The wall tells the dev server what this browser found, so two browsers can be compared (samples/report-*.json).
+if (view === "grid") {
+  const faces = shown.map((s, i) => ({ file: samples[i].file, faces: s.found.map((f) => ({ skip: f.skip, metrics: f.metrics })) }));
+  const body = JSON.stringify({ agent: navigator.userAgent, dpr: devicePixelRatio, screen: [screen.width, screen.height], loaded, meshTime, faces });
+  fetch("/report", { method: "POST", body }).catch(() => {});
+}
 document.title = "Blink harness: ready";

@@ -117,7 +117,11 @@ export async function eyeFinder(modelPath: string): Promise<EyeFinder> {
       const left = (box.x + box.w / 2) * nw - side / 2, top = (box.y + box.h / 2) * nh - side / 2;
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, CROP, CROP);
-      ctx.drawImage(img, left, top, side, side, 0, 0, CROP, CROP);
+      // Only the part of the square that is on the photo is drawn: older Safari draws nothing at all when asked
+      // for a source rectangle that reaches past the image.
+      const sx = Math.max(0, left), sy = Math.max(0, top), sw = Math.min(nw, left + side) - sx, sh = Math.min(nh, top + side) - sy;
+      const z = CROP / side;
+      ctx.drawImage(img, sx, sy, sw, sh, (sx - left) * z, (sy - top) * z, sw * z, sh * z);
       const result = mesh.detect(canvas);
       const marks = result.faceLandmarks[0];
       if (!marks) return { ...found, skip: "the mesh found no face here" };
