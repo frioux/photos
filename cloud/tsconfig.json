@@ -15,5 +15,5 @@
     "paths": { "@shared/*": ["./src/shared/*"] },
     "baseUrl": "."
   },
-  "include": ["src", "test", "vite.config.ts", "vitest.config.ts"]
+  "include": ["src", "test", "harness", "vite.config.ts", "vitest.config.ts"]
 }

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blink harness</title>
+    <style>
+      body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #111; color: #ddd; }
+      #bar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; padding: 8px 12px; background: #1c1c1c; border-bottom: 1px solid #333; }
+      #bar label { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+      #bar a { color: #9cf; }
+      #status { color: #999; flex-basis: 100%; }
+      button, select { font: inherit; }
+      #grid { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; }
+      .frame { position: relative; display: inline-block; line-height: 0; }
+      #grid .frame img { height: 280px; width: auto; display: block; cursor: zoom-in; }
+      #one { text-align: center; padding: 8px; }
+      #one .frame img { max-width: calc(100vw - 16px); max-height: calc(100vh - 110px); display: block; }
+      .debug { position: absolute; left: 0; top: 0; pointer-events: none; }
+      #sheet { padding: 8px; }
+      .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+      .crop { position: relative; overflow: hidden; width: 190px; height: 190px; flex: none; background: #000; }
+      .crop img { position: absolute; max-width: none; }
+      .note { color: #999; font-size: 12px; max-width: 320px; }
+      .skipped { color: #e9a; }
+    </style>
+  </head>
+  <body>
+    <div id="bar">
+      <span id="views"></span>
+      <label>Start <select id="idle"><option value="0">at once</option><option value="10">after 10 s idle</option><option value="180">after 3 min idle</option></select></label>
+      <label>Rate <select id="rate"><option value="1">human</option><option value="3">3×</option><option value="10">10×</option></select></label>
+      <button id="now">Blink all now</button>
+      <label>Hold shut <input id="hold" type="range" min="0" max="100" value="0" /> <span id="holdv">off</span></label>
+      <label><input id="debug" type="checkbox" /> Show what was found</label>
+      <span id="status">Loading…</span>
+    </div>
+    <div id="grid"></div>
+    <div id="one"></div>
+    <div id="sheet"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

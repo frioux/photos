@@ -14,7 +14,9 @@
     "pretypecheck": "npm run runner-source",
     "typecheck": "tsc -p .",
     "pretest": "npm run runner-source",
-    "test": "vitest run"
+    "test": "vitest run",
+    "preblink": "test -f harness/blink/model/face_landmarker.task || (mkdir -p harness/blink/model && curl -fsS --max-time 120 --max-filesize 20000000 -o harness/blink/model/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)",
+    "blink": "vite serve --config harness/blink/vite.config.ts"
   },
   "license": "ISC",
   "type": "module",
@@ -23,6 +25,7 @@
     "@cloudflare/vite-plugin": "^1.65.0",
     "@cloudflare/vitest-plugin": "^1.10.0",
     "@cloudflare/workers-types": "^5.20261026.1",
+    "@mediapipe/tasks-vision": "^1.4.0",
     "@preact/preset-vite": "^2.10.6",
     "@types/leaflet": "^1.9.23",
     "typescript": "^5.9.3",
