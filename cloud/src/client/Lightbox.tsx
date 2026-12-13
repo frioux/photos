@@ -52,7 +52,10 @@ const ZOOM_MS = 220;
 // has loaded. The component is keyed by photo, so a load that finishes after moving on lands on nothing. `from` is
 // the grid tile's rectangle: the first picture grows out of it. A video is the same box with its player over the
 // posters (which are not there while the runner has not made them); a file the browser cannot play leaves the poster and a note.
-function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string; from: DOMRect | null; children: ComponentChildren }) {
+// `onReady` is told once, when there is something to see: an image loaded and decoded (or failed, or there is none).
+// Until then the lightbox keeps this one invisible (`pending`) over the picture it is moving on from (`held`).
+function Picture(props: { photo: PhotoRow; alt: string; from: DOMRect | null; pending: boolean; held: boolean; onReady: () => void; children: ComponentChildren }) {
+  const { photo, alt, from, pending, held, onReady, children } = props;
   const holder = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const grown = useRef(false);
@@ -75,6 +78,21 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
     },
     [],
   );
+  useEffect(() => {
+    if (held) player.current?.pause();
+  }, [held]);
+
+  const ready = useRef(false);
+  const settle = () => {
+    if (ready.current) return;
+    ready.current = true;
+    onReady();
+  };
+  // Decoded before it is shown, so that the swap paints the picture and not an empty box.
+  const decoded = (img: HTMLImageElement) => void (img.decode ? img.decode().then(settle, settle) : settle());
+  useEffect(() => {
+    if (!poster) settle();
+  }, []);
 
   useLayoutEffect(() => {
     const el = holder.current!;
@@ -106,7 +124,7 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
   }, [size?.w, size?.h]);
 
   return (
-    <div class="pic" ref={holder}>
+    <div class={`pic${pending ? " pending" : ""}`} ref={holder} aria-hidden={held || undefined}>
       {size && (
         <div class="picbox" ref={box} style={{ width: `${size.w}px`, height: `${size.h}px` }}>
           {poster && (
@@ -115,11 +133,15 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
               onLoad={(e) => {
                 const i = e.currentTarget as HTMLImageElement;
                 if (i.naturalWidth && i.naturalHeight) setNatural({ w: i.naturalWidth, h: i.naturalHeight });
+                decoded(i);
               }}
+              onError={settle}
             />
           )}
           {poster && state !== "failed" && (
-            <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} data-photo={photo.id} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
+            <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} data-photo={held ? undefined : photo.id} alt={alt} draggable={false}
+              onLoad={(e) => (setState("loaded"), decoded(e.currentTarget as HTMLImageElement))} onError={() => (setState("failed"), settle())}
+            />
           )}
           {video && !unplayable && (
             <video
@@ -309,9 +331,9 @@ export function Lightbox(props: {
     if (at >= 0 && at >= photos.length - 5 && hasMore) loadMore();
   }, [at, hasMore, photos.length]);
 
-  // Warm the neighbours' large images.
+  // Warm the neighbours' images: the small one too, which the grid may not have loaded yet.
   useEffect(() => {
-    for (const p of [prev, next]) if (p && p.thumbState === "done") new Image().src = thumbUrl(p, "lg");
+    for (const p of [prev, next]) if (p && p.thumbState === "done") for (const size of ["sm", "lg"] as const) new Image().src = thumbUrl(p, size);
   }, [prev?.id, next?.id]);
 
   // Puts this photo in the bin (the notice with Undo is the bin's), then shows the next one, else the previous one, else
@@ -366,6 +388,17 @@ export function Lightbox(props: {
   const showsImage = row && (row.kind === "video" || row.thumbState === "done");
   const source = detail?.takenSource ? SOURCES[detail.takenSource] : null;
 
+  // The picture last seen stays up under the one moved to until that one has something to show, so that moving on
+  // does not flash the black behind them. Not for long: the buttons and the text below are already the new photo's.
+  const [shown, setShown] = useState<PhotoRow | null>(null);
+  const held = shown && shown.id !== id && showsImage ? shown : null;
+  useEffect(() => {
+    if (!row) return;
+    if (!showsImage) return setShown(row);
+    const t = setTimeout(() => setShown(row), 1000);
+    return () => clearTimeout(t);
+  }, [id, row === null]);
+
   // The dialog takes focus when it opens (without scrolling the page behind), and gives it back to what had it.
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -398,8 +431,13 @@ export function Lightbox(props: {
           }
         }}
       >
+        {held && (
+          <Picture key={held.id} photo={held} alt="" from={null} pending={false} held onReady={nothing}>
+            {null}
+          </Picture>
+        )}
         {showsImage ? (
-          <Picture key={id} photo={row} alt={detail?.path ?? ""} from={from}>
+          <Picture key={id} photo={row} alt={detail?.path ?? ""} from={from} pending={held !== null} held={false} onReady={() => setShown(row)}>
             {detail && detail.faces.length > 0 && (
               <div class={`faceboxes${showFaces ? " show" : ""}`}>
                 {detail.faces.map((f) => (
