@@ -1,4 +1,4 @@
-import type { BulkRebuildResult, FaceRef, MixedPerson, PersonPictures, PeopleResponse, PersonSummary, PhotoFace, RebuildResult } from "../shared/types";
+import type { BulkRebuildResult, FaceBoxes, FaceRef, MixedPerson, PersonPictures, PeopleResponse, PersonSummary, PhotoFace, RebuildResult } from "../shared/types";
 import { oneLine } from "./http";
 import { int, invalid, list, num, obj, str, type Args } from "./rpc";
 
@@ -595,6 +595,17 @@ export class FaceStore {
   person(id: number): PersonSummary | null {
     const r = this.db.rows(`SELECT p.id, p.name, p.hidden, ${COVER} AS cover_face_id, ${FaceStore.count(null)} AS n FROM people p WHERE p.id = ?`, id)[0];
     return r ? this.summary(r) : null;
+  }
+
+  // Where the faces are on each of some photos (the blinking eyes read this); photos with no face are left out.
+  boxes(photoIds: number[]): FaceBoxes {
+    const out: FaceBoxes = {};
+    const rows = this.db.rows(
+      "SELECT photo_id, x, y, w, h FROM faces WHERE gone = 0 AND photo_id IN (SELECT value FROM json_each(?)) ORDER BY photo_id, id",
+      JSON.stringify(photoIds),
+    );
+    for (const r of rows) (out[String(r.photo_id)] ??= []).push({ x: r.x as number, y: r.y as number, w: r.w as number, h: r.h as number });
+    return out;
   }
 
   photoFaces(photoId: number): PhotoFace[] {

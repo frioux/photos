@@ -91,7 +91,7 @@ function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
       aria-pressed={choosing ? on : undefined} onMouseEnter={enter} onMouseLeave={off}
     >
       {pic ? (
-        <img src={thumbUrl(photo, "sm")} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
+        <img src={thumbUrl(photo, "sm")} data-photo={photo.id} decoding="async" alt="" draggable={false} onError={(e) => ((e.currentTarget as HTMLElement).style.visibility = "hidden")} />
       ) : (
         <span class="ph">{video ? "" : photo.thumbState === "pending" ? "..." : "no preview"}</span>
       )}

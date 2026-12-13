@@ -66,6 +66,17 @@ and Cloudflare container.
   request's. An album shows oldest first (`order=asc`, which every list takes). Its cover is the chosen photo while that is
   shown and still in the album, else the album's oldest.
 
+## Blinking eyes
+After three minutes with no touch, key, scroll or pointer move, the people in the photos on screen blink now and then, as
+people do, until the first sign of anyone (`src/client/blinkIdle.ts`; never with reduced motion or data saving on). Nothing of
+it loads before that first time: then `blinkPage.ts` takes the photos in the window (`img[data-photo]`, the grid's tiles and
+the lightbox's large picture), asks `GET /api/faces/boxes?photos=` where their faces are, and `blink.ts` runs MediaPipe's face
+mesh on each face box, in the browser (15 MB of WebAssembly from the bundle, and a 3.7 MB model that `scripts/blink-model.mjs`
+fetches into `public/blink/` at build time, checked by SHA-256), to find the lids. A face whose eyes are shut, covered, in deep
+shadow or in profile is left alone. A blink is a small canvas over each eye on which the lid's skin is stretched down; between
+blinks the canvases are empty. `npm run blink` serves a harness (`harness/blink/`, its sample photos not tracked) that shows
+every stage and runs the same code.
+
 ## TV slideshows
 A packaged TV app (another repo, cross-origin, no cookie) shows a slideshow. It pairs by device code (`worker/tv.ts`): `POST
 /api/tv/pair` gives a device code and a short user code; a signed-in user approves it at `/tv` on a phone; the TV polls

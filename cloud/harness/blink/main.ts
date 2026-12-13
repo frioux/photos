@@ -5,7 +5,7 @@
 //                &side=260&tight=0.8 for bigger, closer cut-outs)
 // Also &hold=0.7 (every eye held that far shut), &debug=1, &rate=10.
 
-import { Blinker, eyeFinder, fit, type Box, type Found } from "./blink.ts";
+import { Blinker, eyeFinder, fit, type Box, type Found } from "../../src/client/blink.ts";
 
 interface Sample {
   file: string;
@@ -144,7 +144,7 @@ $("debug").onchange = (e) => {
 addEventListener("resize", () => shown.forEach(outline));
 
 const t0 = performance.now();
-const find = await eyeFinder("/model/face_landmarker.task");
+const find = await eyeFinder("/blink/face_landmarker.task");
 const loaded = performance.now() - t0;
 let meshTime = 0, meshFaces = 0;
 

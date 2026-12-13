@@ -1,8 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoAlbumRef, PhotoDetail, PhotoRow, PhotosResponse,
-  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState,
-} from "../shared/types";
+  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState, FaceBoxes } from "../shared/types";
 import { hiddenTag } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
@@ -2256,6 +2255,10 @@ export class Library extends DurableObject<Env> {
   // The faces on the photos the filter keeps, in the photos' order (as listPhotos gives it), then by face id (up either way): only
   // `person`'s faces when given, else only those of `people` (any of them), else every face. The cursor is
   // "<sort key>~<photo>~<face>". Each photo of the page comes once.
+  faceBoxes(photoIds: number[]): FaceBoxes {
+    return this.faces.boxes(photoIds);
+  }
+
   listFaces(opts: PhotoFilter & { cursor: string | null; limit: number }): FacesResponse {
     const f = this.photoFilter(opts);
     if (!f) return { faces: [], photos: [], nextCursor: null };

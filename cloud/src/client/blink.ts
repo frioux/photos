@@ -1,4 +1,4 @@
-// Blinking eyes on a still photo. Two halves:
+// Blinking eyes on a still photo (loaded by blinkPage.ts, only once the page has sat idle). Two halves:
 //
 //   eyeFinder: given a photo and the face boxes the library already has, runs MediaPipe's face mesh on a crop of
 //   each face (in the browser, nothing leaves it) and returns the outline of each open eye, in the photo's pixels.

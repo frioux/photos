@@ -6,4 +6,4 @@ dist
 src/worker/runner-source.bin
 src/worker/runner-source-id.ts
 harness/blink/samples
-harness/blink/model
+public/blink

@@ -119,7 +119,7 @@ function Picture({ photo, alt, from, children }: { photo: PhotoRow; alt: string;
             />
           )}
           {poster && state !== "failed" && (
-            <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
+            <img class={`lg${state === "loaded" ? " in" : ""}`} src={thumbUrl(photo, "lg")} data-photo={photo.id} alt={alt} draggable={false} onLoad={() => setState("loaded")} onError={() => setState("failed")} />
           )}
           {video && !unplayable && (
             <video

@@ -48,6 +48,23 @@ describe("corrections", () => {
     expect(await libraryRows("SELECT COUNT(*) AS n FROM face_rejections")).toEqual([{ n: 0 }]);
   });
 
+  it("lists where the faces are on the photos asked about", async () => {
+    const { photos } = await library();
+    const vi = await signIn("Vi", "viewer");
+    const want = await libraryRows<{ photo_id: number; x: number; y: number; w: number; h: number }>("SELECT photo_id, x, y, w, h FROM faces WHERE photo_id IN (?, ?) AND gone = 0 ORDER BY photo_id, id", photos.p1, photos.p3);
+    const byPhoto: Record<string, unknown[]> = {};
+    for (const { photo_id, ...box } of want) (byPhoto[photo_id] ??= []).push(box);
+    expect(Object.keys(byPhoto)).toHaveLength(2);
+    expect(await J(await call("GET", `/api/faces/boxes?photos=${photos.p1},${photos.p3},999999`, undefined, vi.cookie))).toEqual(byPhoto);
+    // A face that is gone is not listed, and a photo left with none is left out.
+    await libraryRows("UPDATE faces SET gone = 1 WHERE photo_id = ?", photos.p1);
+    expect(Object.keys(await J(await call("GET", `/api/faces/boxes?photos=${photos.p1},${photos.p3}`, undefined, vi.cookie)))).toEqual([String(photos.p3)]);
+    expect((await call("GET", `/api/faces/boxes?photos=${photos.p1}`)).status).toBe(401);
+    for (const bad of ["", "photos=", "photos=a", "photos=1,", `photos=${Array(301).fill(1).join(",")}`]) {
+      expect((await call("GET", `/api/faces/boxes?${bad}`, undefined, vi.cookie)).status, bad).toBe(400);
+    }
+  });
+
   it("creates no person when none of the faces named is still there", async () => {
     const { faces } = await library();
     const ed = await signIn("Ed", "editor");

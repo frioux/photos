@@ -146,6 +146,14 @@ route("GET", "/api/faces", async (request, env) => {
   return json(await library(env).listFaces({ ...photoFilter(q), ...paging(q, 200) }));
 });
 
+// Where the faces are on up to 300 photos (photos=1,2,3), by photo id.
+route("GET", "/api/faces/boxes", async (request, env) => {
+  await requireUser(request, env);
+  const photos = new URL(request.url).searchParams.get("photos") ?? "";
+  if (!/^\d{1,15}(,\d{1,15}){0,299}$/.test(photos)) throw fail(400, "photos must be 1 to 300 photo ids");
+  return json(await library(env).faceBoxes(photos.split(",").map(Number)));
+});
+
 // The owner sets how many photos per UTC day may be sent to Anthropic to be captioned (0 pauses it). Body: { perDay }.
 route("PUT", "/api/captions/cap", async (request, env) => {
   await requireUser(request, env, "owner");

@@ -201,6 +201,17 @@ export interface PhotoFace {
   assignedBy: "auto" | "user" | null;
 }
 
+// Where a face is on its photo, as fractions of the photo's width and height.
+export interface FaceBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+// GET /api/faces/boxes?photos=1,2,3: the faces of those photos, by photo id; a photo with none is left out.
+export type FaceBoxes = Record<string, FaceBox[]>;
+
 // A photo in the bin: hidden from every list, restorable until `deleteAt` (ms since the epoch), when its file is deleted
 // from Dropbox. `trashedBy` is the user's id and `trashedByName` their name (null once the user is gone).
 export interface TrashedPhoto extends PhotoRow {

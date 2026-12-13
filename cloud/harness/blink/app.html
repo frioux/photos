@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blink harness: as the app does it</title>
+    <style>
+      body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #111; color: #ddd; }
+      p { margin: 0; padding: 8px 12px; background: #1c1c1c; position: sticky; top: 0; z-index: 5; }
+      a { color: #9cf; }
+      #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 4px; padding: 4px; }
+      .tile { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 4px; }
+      .tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    </style>
+  </head>
+  <body>
+    <p><a href="/">Back</a> · The app's own code: tiles cropped as its grid crops them, and after <b id="wait"></b> s with no touch, key, scroll or pointer move the photos in the window (only those) are read and start to blink. <span id="state"></span></p>
+    <div id="grid"></div>
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>
