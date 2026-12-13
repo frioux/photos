@@ -146,6 +146,8 @@ select.input { appearance: auto; }
 /* The section keeps one height whatever it holds, so the picture does not move when the details arrive. Choosing who a
    face is needs more room, and is asked for. */
 .lightbox .info.picking { height: 60vh; }
+/* 16px keeps iOS Safari from zooming the page when a box here is focused: it stays zoomed after, and a zoomed page does not swipe. */
+.lightbox .info .input { font-size: 16px; }
 /* Every date the photo has: small, so the section's fixed height holds them (it scrolls if they do not fit). */
 .lightbox .dates { display: flex; flex-wrap: wrap; gap: 0 14px; font-size: 12px; }
 .lightbox .dates span { color: #7d838e; }

@@ -303,9 +303,10 @@ export function Lightbox(props: {
     if (done.length) (setReload((n) => n + 1), onChanged?.());
   };
 
-  // The grid may have more pages when the last loaded photo is reached.
+  // The grid may have more pages: the next one is asked for a few photos before the last loaded one, so that there is
+  // a next photo to swipe to by the time it is reached.
   useEffect(() => {
-    if (at >= 0 && at === photos.length - 1 && hasMore) loadMore();
+    if (at >= 0 && at >= photos.length - 5 && hasMore) loadMore();
   }, [at, hasMore, photos.length]);
 
   // Warm the neighbours' large images.
@@ -386,8 +387,9 @@ export function Lightbox(props: {
         onTouchEnd={(e) => {
           const t = touch.current;
           touch.current = null;
-          // Zoomed in, a drag pans the picture; it is not a swipe to the next one.
-          if (!t || (window.visualViewport?.scale ?? 1) > 1.01) return;
+          // Zoomed in, a drag pans the picture; it is not a swipe to the next one. A pinch that ended a hair short of
+          // all the way out looks unzoomed, and still swipes.
+          if (!t || (window.visualViewport?.scale ?? 1) > 1.1) return;
           const dx = e.changedTouches[0].clientX - t.x;
           const dy = e.changedTouches[0].clientY - t.y;
           if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) {
