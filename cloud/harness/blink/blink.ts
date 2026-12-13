@@ -211,7 +211,8 @@ interface Face {
   perMinute: number;
   next: number; // when the next blink starts
   start: number; // when the one under way started, or 0
-  length: number; // its length, ms
+  shut: number; // how long the lid takes to come down, ms
+  open: number; // and to go back up
   depth: number; // how far it shuts, 0 to 1
   again: boolean; // a second blink follows at once
 }
@@ -236,7 +237,7 @@ export class Blinker {
       .map((f) => {
         // People at rest blink some 8 to 24 times a minute, each at a pace of their own.
         const perMinute = Math.min(24, Math.max(8, 15 * Math.exp(0.3 * gauss())));
-        const face: Face = { eyes: f.eyes, patches: [], perMinute, next: 0, start: 0, length: 0, depth: 1, again: false };
+        const face: Face = { eyes: f.eyes, patches: [], perMinute, next: 0, start: 0, shut: 0, open: 0, depth: 1, again: false };
         face.next = now + (Math.random() * 60000) / perMinute / this.rate;
         return face;
       });
@@ -316,7 +317,9 @@ export class Blinker {
       for (const f of this.faces) {
         if (f.start || f.next > t) continue;
         f.start = t;
-        f.length = 200 + Math.random() * 130;
+        // Measured lids come down in 75 to 100 ms and take about twice that to go back up.
+        f.shut = 70 + Math.random() * 25;
+        f.open = f.shut * (1.8 + Math.random() * 0.5);
         f.depth = 0.86 + Math.random() * 0.14;
         f.again = !f.again && Math.random() < 0.07;
       }
@@ -330,8 +333,8 @@ export class Blinker {
     let busy = false;
     for (const f of this.faces) {
       if (!f.start) continue;
-      const at = (t - f.start) / f.length;
-      if (at >= 1 || this.hold !== null) {
+      const at = t - f.start;
+      if (at >= f.shut + f.open || this.hold !== null) {
         if (this.hold === null) this.paint(f, 0);
         f.start = 0;
         // The gaps between blinks are skewed: mostly near the pace, now and then a long stare.
@@ -340,9 +343,9 @@ export class Blinker {
         this.plan();
         continue;
       }
-      // Shutting takes about a third of a blink and opening the rest.
-      const shut = 0.36;
-      const c = at < shut ? smooth(at / shut) : 1 - smooth((at - shut) / (1 - shut));
+      // Down is one quick sweep with no rest at the bottom. Up starts as fast and then tails off: the eye is half
+      // open again in under a third of the way, and the last of the lid drifts.
+      const c = at < f.shut ? smooth(at / f.shut) : 1 - smooth(Math.pow((at - f.shut) / f.open, 0.55));
       this.paint(f, c * f.depth);
       busy = true;
     }
