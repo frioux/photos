@@ -74,7 +74,10 @@ the lightbox's large picture), asks `GET /api/faces/boxes?photos=` where their f
 mesh on each face box, in the browser (15 MB of WebAssembly from the bundle, and a 3.7 MB model that `scripts/blink-model.mjs`
 fetches into `public/blink/` at build time, checked by SHA-256), to find the lids. A face whose eyes are shut, covered, in deep
 shadow or in profile is left alone. A blink is a small canvas over each eye on which the lid's skin is stretched down; between
-blinks the canvases are empty. `npm run blink` serves a harness (`harness/blink/`, its sample photos not tracked) that shows
+blinks the canvases are empty. Typing `xyzzy` anywhere opens a debug panel
+(`blinkDebug.ts`; again closes it) that loads all this at once, whatever the wait or the motion setting, keeps up as the page
+scrolls, and has the harness's controls: blink now, rate, every eye held part shut, and the boxes and lids drawn over the photos.
+`npm run blink` serves a harness (`harness/blink/`, its sample photos not tracked) that shows
 every stage and runs the same code.
 
 ## TV slideshows
