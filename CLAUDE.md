@@ -55,6 +55,11 @@ and Cloudflare container.
   chips row and the select bar, and `tag=` (repeating, ANDed) is the exact filter everywhere a filter applies. A tag with
   an underscore is hidden (`hiddenTag`): left out of lists and suggestions, never typeable, yet filterable; the app's own
   tags (albums) use it.
+- A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
+  (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
+  one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder
+  counts leave these out (`Library.unlisted`) unless `excluded=1` or `tag=no_thumbnail` asks for them; one added to an album by
+  hand shows there. The status screen counts them and links to them.
 - Albums (`albums` table in the `Library`; the sketch lists them out of scope, this file wins) are household-wide: a name, a
   stored filter, an optional description and an optional chosen cover. The filter is the canonical query string of the lists'
   own conditions (`worker/albums.ts`, `to` exclusive as the API takes it; never `album`, sort or paging). A simple album is one

@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type {
   Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoAlbumRef, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState, FaceBoxes } from "../shared/types";
-import { hiddenTag } from "../shared/types";
+import { hiddenTag, NO_THUMBNAIL } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
   ResponseTooLarge, WriteScopeMissing,
@@ -14,7 +14,7 @@ import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
 import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter, suppressTag } from "./albums";
-import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS } from "./captions";
+import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS, thumbnailFailed } from "./captions";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
@@ -153,7 +153,7 @@ export interface PhotoFilter {
   // Folders, of which a photo in any one matches.
   prefixes?: string[] | null; from?: string | null; to?: string | null; people?: number[]; mode?: string | null;
   q?: string | null; in?: string | null; sort?: string | null; person?: number | null;
-  // True shows the photos under the search excludes, which every list leaves out otherwise.
+  // True shows the photos under the search excludes and those with no thumbnail, which every list leaves out otherwise.
   excluded?: boolean;
   // [west, south, east, north] in degrees: keeps the photos taken inside it. West greater than east is a box across the
   // 180th meridian. A photo with no position is never inside one.
@@ -359,6 +359,7 @@ export class Library extends DurableObject<Env> {
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       const hadTags = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_tags'").length > 0;
+      const hadNoThumbnail = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_no_thumbnail_on'").length > 0;
       // What each alarm's queries read: the next photos wanting a thumbnail or metadata, the failures, folder counts.
       this.sql.exec(`
         CREATE INDEX IF NOT EXISTS photos_thumb_todo ON photos (id) WHERE thumb_state = 'pending' AND kind = 'photo' AND deleted_at IS NULL;
@@ -387,6 +388,8 @@ export class Library extends DurableObject<Env> {
         ${ALBUM_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
+      // The photos whose thumbnail failed before the triggers were there to tag them.
+      if (!hadNoThumbnail) this.sql.exec(`INSERT OR IGNORE INTO photo_tags (photo_id, tag, source) SELECT id, ?, 'app' FROM photos WHERE ${thumbnailFailed()}`, NO_THUMBNAIL);
       // The log of automatic merges became the log of changes to people: its rows move over, with their ids.
       if (this.rows("SELECT 1 FROM sqlite_master WHERE name = 'auto_merges'").length) {
         this.sql.exec(`
@@ -1496,6 +1499,17 @@ export class Library extends DurableObject<Env> {
     return this.rows("SELECT prefix FROM search_excludes ORDER BY prefix").map((r) => r.prefix as string);
   }
 
+  // The conditions that leave out what no list shows unless asked: the photos under the search excludes, and those with no
+  // thumbnail unless `tags` (what the list is asked for) has that very tag.
+  private unlisted(tags?: string[] | null): { where: string[]; args: SqlStorageValue[] } {
+    const out = outside(this.searchExcludePrefixes());
+    if (tags?.includes(NO_THUMBNAIL)) return out;
+    return {
+      where: [...out.where, "photos.id NOT IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)"],
+      args: [...out.args, NO_THUMBNAIL],
+    };
+  }
+
   searchExcludes(): SearchExcludesResponse {
     const prefixes = this.searchExcludePrefixes();
     const count = (where: string, args: SqlStorageValue[]) =>
@@ -2016,6 +2030,7 @@ export class Library extends DurableObject<Env> {
       deleted: this.rows("SELECT COUNT(*) AS n FROM photos WHERE deleted_at IS NOT NULL")[0].n as number,
       trash: { pending: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError() },
       thumbs: counts.thumbs,
+      noThumbnail: this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, NO_THUMBNAIL)[0].n as number,
       meta: counts.meta,
       dates,
       dateOrder: this.dateOrder(),
@@ -2101,8 +2116,8 @@ export class Library extends DurableObject<Env> {
   // `in` limits that to one of them. `tags` keeps the photos that have every one of those exact tags.
   // `album` keeps the album's photos: those its stored filter matches (its dates bound the best date, whatever `sort` is) or
   // that were added by hand (tag `album_<id>`), without those hidden by hand (`suppress_<id>`), and then the other conditions.
-  // The photos under the search excludes are kept out of what the filter matches only when it says so, or the request asks
-  // for them; one added by hand is shown wherever it is. `order` is "asc" for oldest first, and `asc` in the answer says so.
+  // The photos under the search excludes and those with no thumbnail are left out of what the filter matches unless it, or
+  // the request, asks for them; one added by hand is shown whatever it is. `order` is "asc" for oldest first, and `asc` in the answer says so.
   private photoFilter(opts: PhotoFilter): { photos: PhotoCondition; key: string; asc: boolean } | null {
     if (opts.album !== undefined && opts.album !== null) {
       if (!Number.isInteger(opts.album) || opts.album < 1) throw new Error("invalid album");
@@ -2120,7 +2135,7 @@ export class Library extends DurableObject<Env> {
         const stored = filterConditions(new URLSearchParams(a.filter as string));
         const inner = this.photoFilter({ ...stored, excluded: true });
         if (inner) {
-          const out = opts.excluded || stored.excluded ? { where: [], args: [] } : outside(this.searchExcludePrefixes());
+          const out = opts.excluded || stored.excluded ? { where: [], args: [] } : this.unlisted([...(opts.tags ?? []), ...(stored.tags ?? [])]);
           any = `(${tagged} OR (${[inner.photos.where, ...out.where].join(" AND ")}))`;
           args.push(...inner.photos.args, ...out.args);
         }
@@ -2189,7 +2204,7 @@ export class Library extends DurableObject<Env> {
       for (const p of paths) args.push(p, ...folderRange(p));
     }
     if (!opts.excluded) {
-      const out = outside(this.searchExcludePrefixes());
+      const out = this.unlisted(opts.tags);
       where.push(...out.where);
       args.push(...out.args);
     }
@@ -2428,14 +2443,14 @@ export class Library extends DurableObject<Env> {
   // path, it hops through the live-path index: find the first path in the range, take its next folder name,
   // count that folder's range (index only), then jump past it. The work is one seek per folder plus the walk
   // over the folders' own entries, never a table scan.
-  // Unless `showExcluded`, photos at or under a search exclude are left out of every count, a folder under one is
+  // Unless `showExcluded`, photos at or under a search exclude or with no thumbnail are left out of every count, a folder under one is
   // jumped past without counting, and a folder with nothing left is omitted.
   folders(prefix: string | null, showExcluded: boolean): FoldersResponse {
     const base = prefix ? normalizePrefix(prefix) : "";
     const depth = base ? base.split("/").length - 1 : 0;
     const end = base + "0";
     const prefixes = showExcluded ? [] : this.searchExcludePrefixes();
-    const out = outside(prefixes);
+    const out = showExcluded ? { where: [], args: [] } : this.unlisted();
     const count = (lo: string, hi: string) =>
       this.rows(
         [`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND path_lower >= ? AND path_lower < ?`, ...out.where].join(" AND "),

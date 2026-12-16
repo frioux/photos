@@ -147,6 +147,8 @@ export interface Status {
   // not known, the link is older than the record of it); and why the last delete failed, while any is waiting.
   trash: { pending: number; canDelete: boolean | null; error: string | null };
   thumbs: Partial<Record<WorkState, number>>;
+  // Live photos and videos tagged NO_THUMBNAIL, which the lists leave out.
+  noThumbnail: number;
   meta: Partial<Record<WorkState, number>>;
   // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
   dates: Record<string, number>;
@@ -229,6 +231,10 @@ export const cleanTag = (s: string): string => s.toLowerCase().replace(/[^\p{L}\
 // A tag with an underscore is hidden: it is left out of a photo's tags, the tag list and suggestions, and still works in
 // the exact `tag` filter. Neither the model nor a person can write one, so the app's own tags (`album_<id>`) are hidden.
 export const hiddenTag = (tag: string): boolean => tag.includes("_");
+
+// The app's own tag on a photo or video no thumbnail could be made of (mostly files that are not valid images). Every
+// list leaves these out unless it asks for this tag or for the excluded images.
+export const NO_THUMBNAIL = "no_thumbnail";
 
 // A visible tag and how many shown photos have it.
 export interface TagCount {

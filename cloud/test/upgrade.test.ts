@@ -197,6 +197,9 @@ it("upgrades the deployed schema in place: the runner's columns, people and face
     expect(rows("SELECT value FROM sync_state WHERE key = 'cursor'")).toEqual([{ value: "c9" }]);
     expect(rows("SELECT dropbox_id FROM r2_trash")).toEqual([{ dropbox_id: "id:old" }]);
 
+    // The one whose thumbnail had failed is tagged, and nothing else.
+    expect(rows("SELECT p.dropbox_id, t.tag, t.source FROM photo_tags t JOIN photos p ON p.id = t.photo_id")).toEqual([{ dropbox_id: "id:bad", tag: "no_thumbnail", source: "app" }]);
+
     // The queue works over the old rows: render takes the HEIC only, faces the photo with a thumbnail only.
     const claim = async (kind: string) => ((await lib.runnerCall("Claim", { kinds: [kind], limit: 10 })) as { result: { items: { dropbox_id: string }[] } }).result.items.map((i) => i.dropbox_id);
     expect(await claim("render")).toEqual(["id:heic"]);
@@ -294,7 +297,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");

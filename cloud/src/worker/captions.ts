@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { CaptionStatus, WorkState } from "../shared/types";
-import { cleanTag } from "../shared/types";
+import { cleanTag, NO_THUMBNAIL } from "../shared/types";
 import { toBase64, type Db } from "./faces";
 import { MAX_TRIES, thumbVersion, waitAfter } from "./work";
 
@@ -39,6 +39,11 @@ export const llm = {
   fetch: (url: string | URL | Request, init?: RequestInit): Promise<Response> => fetch(url, init),
   maxRetries: 2,
 };
+
+// Whether a row of `photos` has failed the last stage that could make its thumbnail: Dropbox's own failure, or, for what
+// Dropbox does not convert, the runner's. `row` is the prefix of the columns ("new." in a trigger).
+export const thumbnailFailed = (row = "") =>
+  `(${row}thumb_state = 'failed' OR (${row}thumb_state = 'unsupported' AND CASE ${row}kind WHEN 'video' THEN ${row}video_state ELSE ${row}render_state END = 'failed'))`;
 
 export const CAPTION_SCHEMA = `
   -- A batch sent to Anthropic. batch_id is NULL while the request is being made: a row left like that by a restart
@@ -81,7 +86,7 @@ export const CAPTION_SCHEMA = `
     DELETE FROM photo_text WHERE rowid = old.id;
   END;
   -- The tags of each photo, and the source of truth for them (photos.tags is only their cache, see refreshTags). 'model'
-  -- tags are what the caption stage said; 'user' tags are a person's. A row with removed = 1 is a person's removal of
+  -- tags are what the caption stage said; 'user' tags are a person's, and 'app' is NO_THUMBNAIL's. A row with removed = 1 is a person's removal of
   -- a tag, remembered so that a new caption does not bring it back. The partial index is what the exact filter and the
   -- tag counts read.
   CREATE TABLE IF NOT EXISTS photo_tags (
@@ -94,6 +99,17 @@ export const CAPTION_SCHEMA = `
   CREATE INDEX IF NOT EXISTS photo_tags_tag ON photo_tags (tag, photo_id) WHERE removed = 0;
   CREATE TRIGGER IF NOT EXISTS photo_tags_delete AFTER DELETE ON photos BEGIN
     DELETE FROM photo_tags WHERE photo_id = old.id;
+  END;
+  -- NO_THUMBNAIL goes on when the last stage that could make a photo's thumbnail fails for good, and comes off when there
+  -- is a thumbnail or the file has new content. A retry leaves it on, so the photo does not come and go in the lists.
+  CREATE TRIGGER IF NOT EXISTS photo_no_thumbnail_on AFTER UPDATE OF thumb_state, render_state, video_state ON photos
+  WHEN ${thumbnailFailed("new.")} BEGIN
+    INSERT INTO photo_tags (photo_id, tag, source) SELECT new.id, '${NO_THUMBNAIL}', 'app'
+      WHERE NOT EXISTS (SELECT 1 FROM photo_tags WHERE photo_id = new.id AND tag = '${NO_THUMBNAIL}');
+  END;
+  CREATE TRIGGER IF NOT EXISTS photo_no_thumbnail_off AFTER UPDATE OF thumb_state, content_hash, rev ON photos
+  WHEN new.thumb_state = 'done' OR COALESCE(new.content_hash, new.rev) IS NOT COALESCE(old.content_hash, old.rev) BEGIN
+    DELETE FROM photo_tags WHERE photo_id = new.id AND tag = '${NO_THUMBNAIL}';
   END;
 `;
 

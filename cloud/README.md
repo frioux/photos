@@ -140,6 +140,8 @@ for now even when it is armed for later (a metadata retry, the caption cap's mid
   photos at the head of the queue are marked `failed` so the rest go on.
 - Failed thumbnails and metadata are listed on the status screen; an editor or owner can put them back with
   `POST /api/status/retry`.
+- What ends with no thumbnail (Dropbox failed, or the runner's render or video work did) gets the hidden tag `no_thumbnail`
+  and is left out of every list; `/?tag=no_thumbnail&excluded=1` (linked from the status screen) shows them all.
 - No setup beyond the existing bucket: the scopes `files.metadata.read` and `files.content.read` already cover these calls.
   A Library created by the listing-only version is upgraded when the object starts (columns, indexes, pending videos
   set to `unsupported`, a crawl in progress continues); test/upgrade.test.ts runs that path.

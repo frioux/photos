@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import type { CaptionStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
+import { NO_THUMBNAIL } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -7,6 +8,7 @@ import { DATE_LABELS } from "./filters";
 import { go } from "./router";
 import { SearchExcludes } from "./SearchExcludes";
 
+const NO_THUMBNAIL_URL = `/?tag=${NO_THUMBNAIL}&excluded=1`;
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
 function Counts({ title, counts, rate }: { title: string; counts: Partial<Record<WorkState, number>>; rate?: Rate }) {
@@ -273,6 +275,16 @@ export function StatusScreen({ user }: { user: User }) {
                   <span>Photos and videos</span>
                   <b>{count(status.photos)}</b>
                 </li>
+                {status.noThumbnail > 0 && (
+                  <li>
+                    <span>With no thumbnail, left out of lists</span>
+                    <b>
+                      <a href={NO_THUMBNAIL_URL} onClick={go(NO_THUMBNAIL_URL)}>
+                        {count(status.noThumbnail)}
+                      </a>
+                    </b>
+                  </li>
+                )}
                 <li>
                   <span>Removed, awaiting purge</span>
                   <b>{count(status.deleted)}</b>
