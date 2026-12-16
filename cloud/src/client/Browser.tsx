@@ -21,10 +21,14 @@ import { clock } from "./format";
 import { Popover } from "./Popover";
 import { go, navigate, useLocation } from "./router";
 import { FIELDS, SearchBox } from "./SearchBox";
+import { warm } from "./warm";
 
-// Rows are drawn this far (px) above and below the viewport; the next page is asked for this far from the end.
+// Rows are drawn this far (px) above and below the viewport. The pictures of the rows below those, this many viewports
+// more, are loaded into the browser's cache (a flick on a phone outruns the drawn rows), and the next page of the list is
+// asked for this far (px) before they run out.
 const OVERSCAN = 1200;
-const PREFETCH = 2400;
+const WARM_VIEWS = 3;
+const PREFETCH = 1200;
 const GAP = 4;
 const EPOCH = "1970-01-01T00:00:00Z";
 
@@ -318,7 +322,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
 
   // Where the viewport is in the grid's own coordinates.
   const top = view.top - view.offset;
-  const wantMore = data.next !== null && data.for === shownKey && !data.loading && !data.error && top + view.height + PREFETCH > height;
+  const ahead = OVERSCAN + WARM_VIEWS * view.height;
+  const wantMore = data.next !== null && data.for === shownKey && !data.loading && !data.error && top + view.height + ahead + PREFETCH > height;
   useEffect(() => {
     if (wantMore) void fetchPage(data.next, false);
   }, [wantMore, data.next]);
@@ -326,6 +331,23 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   const from = firstVisible(items, top - OVERSCAN);
   const visible: typeof items = [];
   for (let i = from; i < items.length && items[i].top < top + view.height + OVERSCAN; i++) visible.push(items[i]);
+
+  // Each time a row is drawn at the bottom, the rows to warm are those below it.
+  const below = from + visible.length;
+  useEffect(() => {
+    if (!view.width || (navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+    const urls: string[] = [];
+    for (let i = below; i < items.length && items[i].top < top + view.height + ahead; i++) {
+      const it = items[i];
+      if (it.kind === "header") continue;
+      for (const t of it.tiles) {
+        if (data.faceMode) urls.push(faceUrl(data.faces[t.index].id));
+        else if (data.photos[t.index].thumbState === "done") urls.push(thumbUrl(data.photos[t.index], "sm"));
+      }
+    }
+    warm(urls);
+  }, [items, below, view.width, view.height]);
+  useEffect(() => () => warm([]), []);
 
   // An album's own screen has its album in the path, not the query.
   const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, album ? { ...f, album: null } : f, mode, photo);
