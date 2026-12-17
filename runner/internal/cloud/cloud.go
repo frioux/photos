@@ -118,10 +118,15 @@ func (c *Client) Source() string {
 	return s
 }
 
-// SetSource records the id a Claim or Report answer named; an empty one (an older Worker) changes nothing.
+// SetSource records the id the Worker named, however it came; an empty one (an older Worker) changes nothing. News of
+// another id signals Wake, since the loop looks at what is wanted only at the top of a round: an id that came with an
+// empty Claim would otherwise wait for the next one, and the pushes that repeat it are no news.
 func (c *Client) SetSource(id string) {
-	if id != "" {
-		c.source.Store(id)
+	if id == "" {
+		return
+	}
+	if old, _ := c.source.Swap(id).(string); old != id {
+		c.notify()
 	}
 }
 
@@ -534,11 +539,7 @@ func (c *Client) serveOnce(ctx context.Context) error {
 		case m.Wake:
 			c.notify()
 		case m.Source != "":
-			// The Worker says it at every cron: only news is worth a round of the loop.
-			if m.Source != c.Source() {
-				c.SetSource(m.Source)
-				c.notify() // the loop looks at what is wanted when it wakes
-			}
+			c.SetSource(m.Source)
 		}
 	}
 }

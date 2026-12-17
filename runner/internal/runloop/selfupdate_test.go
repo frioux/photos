@@ -181,6 +181,30 @@ func TestAnIdleRunnerUpdatesAtOnceWhenTheSocketPushesASource(t *testing.T) {
 	}
 }
 
+// A deploy drops the socket, and the push with it: the id then comes with the answer to a Claim that finds nothing to do.
+func TestAnIdleRunnerUpdatesWhenAnEmptyClaimNamesASource(t *testing.T) {
+	fw := newFake(t)
+	fw.source = srcOld
+	up := &updates{}
+	g := newRig(t, fw, &fakeDet{per: 1}, Config{Kinds: []string{"faces"}, Source: srcOld, Update: up.update})
+	g.start()
+	eventually(t, "the socket", func() bool { fw.mu.Lock(); defer fw.mu.Unlock(); return fw.accepts == 1 })
+	time.Sleep(100 * time.Millisecond)
+	fw.mutate(func() { fw.source = srcNew })
+	fw.wake()
+	select {
+	case err := <-g.done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner did not end after the update")
+	}
+	if got := up.got(); len(got) != 1 || got[0] != srcNew {
+		t.Errorf("updates: %v", got)
+	}
+}
+
 func TestABusyRunnerFinishesWhatIsInFlightBeforeUpdating(t *testing.T) {
 	fw := newFake(t)
 	for id := int64(1); id <= 4; id++ {

@@ -263,6 +263,11 @@ func (r *Runner) loop(soft, hard context.Context) error {
 		if r.pauseForGame(soft) {
 			continue
 		}
+		// A wake that came while busy is answered by this round: its look at the source wanted, and its Claim.
+		select {
+		case <-r.cloud.Wake():
+		default:
+		}
 		// After the game: a build is not run beside one.
 		if r.updated(soft) {
 			return nil
@@ -282,11 +287,6 @@ func (r *Runner) loop(soft, hard context.Context) error {
 			}
 			r.warnForeign()
 			r.logPeople()
-		}
-		// A wake that came while busy is answered by this round's Claim.
-		select {
-		case <-r.cloud.Wake():
-		default:
 		}
 		// reassign comes first, so that the pass is not starved by a long queue. Including it in every
 		// Claim is what makes next_at say when its quiet period ends, and costs no call of its own.
