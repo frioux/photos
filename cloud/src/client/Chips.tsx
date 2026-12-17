@@ -1,10 +1,11 @@
 import type { ComponentChildren } from "preact";
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import { MAX_PEOPLE, MAX_PREFIXES, MAX_TAGS } from "../shared/types";
 import type { FoldersResponse } from "../shared/types";
 import { AlbumList, useAlbums } from "./AlbumPicker";
 import { api, errorMessage } from "./api";
-import { mapUrl, MAX_TAGS, SORTS, shortcut, span } from "./filters";
+import { mapUrl, SORTS, shortcut, span } from "./filters";
 import type { Filters } from "./filters";
 import { personLabel } from "./people";
 import { Crop, PersonList, usePeople } from "./PeoplePicker";
@@ -13,9 +14,6 @@ import { TagList } from "./TagPicker";
 import { navigate } from "./router";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
-// The most of each the API and the server take (see filters.ts and the worker's photoFilter).
-const MAX_PEOPLE = 10;
-const MAX_PREFIXES = 8;
 
 // One filter, with the two things you can do to it: open its editor, and drop it.
 function Chip({ children, onOpen, onRemove, removeLabel }: {

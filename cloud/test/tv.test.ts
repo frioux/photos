@@ -398,6 +398,9 @@ describe("sources", () => {
     const { cookie } = await signIn("Owner", "owner");
     await call("PUT", "/api/search-excludes", { prefixes: ["/Family"] }, cookie);
     expect(((await sources(cookie)) as { id: string }[]).map((s) => s.id)).toEqual(["all", "folder:/trips"]);
+    // A folder whose only subfolder is excluded has none to open.
+    await call("PUT", "/api/search-excludes", { prefixes: ["/Trips/2019"] }, cookie);
+    expect(await sources(cookie)).toContainEqual({ id: "folder:/trips", name: "Trips", children: false });
   });
 });
 

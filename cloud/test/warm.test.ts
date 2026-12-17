@@ -39,4 +39,13 @@ describe("warming pictures", () => {
     for (const i of [...FakeImage.all]) i.onload();
     expect(started()).toEqual([...urls(0, 12), ...urls(50, 2)]);
   });
+
+  it("asks again for one that failed, when it is wanted again", () => {
+    warm(["/0", "/1"]);
+    FakeImage.all[0].onerror();
+    FakeImage.all[1].onload();
+    expect(started()).toEqual(["/0", "/1"]);
+    warm(["/0", "/1"]);
+    expect(started()).toEqual(["/0", "/1", "/0"]);
+  });
 });

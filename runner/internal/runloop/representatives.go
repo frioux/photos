@@ -33,36 +33,32 @@ func (r *Runner) sendRepresentatives(ctx context.Context) {
 		return
 	}
 	t0 := time.Now()
-	assigned, _ := r.mir.Snapshot()
-	by := map[int64]*repPerson{}
+	assigned := r.mir.Assigned()
+	people, _ := peopleOf(assigned)
+	placed := map[int64]bool{}
 	for _, a := range assigned {
-		p := by[a.Person]
-		if p == nil {
-			p = &repPerson{DatedPerson: cluster.DatedPerson{Person: cluster.Person{ID: a.Person}}}
-			by[a.Person] = p
+		if a.Confirmed {
+			placed[a.ID] = true
 		}
-		p.IDs = append(p.IDs, a.ID)
-		p.Vecs = append(p.Vecs, a.Vec)
-		p.Meta = append(p.Meta, a.Meta)
-		p.placed = append(p.placed, a.Confirmed)
 	}
 	var todo []*repPerson
-	for id, p := range by {
-		if r.mir.Hidden(id) {
+	for _, dated := range people {
+		if r.mir.Hidden(dated.ID) {
 			continue
 		}
+		p := &repPerson{DatedPerson: dated, placed: make([]bool, len(dated.IDs))}
 		h := fnv.New64a()
 		var b [9]byte
 		for i, face := range p.IDs { // the faces come in id order
 			binary.LittleEndian.PutUint64(b[:8], uint64(face))
 			b[8] = 0
-			if p.placed[i] {
-				b[8] = 1
+			if placed[face] {
+				p.placed[i], b[8] = true, 1
 			}
 			h.Write(b[:])
 		}
 		p.print = h.Sum64() ^ uint64(len(p.IDs))<<48
-		if old, ok := r.repSent[id]; !ok || old != p.print {
+		if old, ok := r.repSent[p.ID]; !ok || old != p.print {
 			todo = append(todo, p)
 		}
 	}

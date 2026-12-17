@@ -1,3 +1,4 @@
+import { MAX_PREFIXES, MAX_TAGS } from "../shared/types";
 import type { Box } from "../shared/types";
 import type { PhotoFilter } from "./library";
 
@@ -44,10 +45,10 @@ function boxParam(value: string | null): Box | null {
 // folders and `tag` up to ten tags (exact, and a photo needs every one).
 export function filterConditions(q: URLSearchParams): PhotoFilter {
   return {
-    prefixes: q.getAll("prefix").filter(Boolean).slice(0, 8), from: q.get("from") || null, to: q.get("to") || null,
+    prefixes: q.getAll("prefix").filter(Boolean).slice(0, MAX_PREFIXES), from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"),
     excluded: q.get("excluded") === "1", box: boxParam(q.get("box")),
-    tags: [...new Set(q.getAll("tag").filter(Boolean))].slice(0, 10),
+    tags: [...new Set(q.getAll("tag").filter(Boolean))].slice(0, MAX_TAGS),
   };
 }
 

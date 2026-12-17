@@ -354,12 +354,14 @@ export function Lightbox(props: {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // The arrows of a focused player seek in the video.
-      const inPlayer = e.target instanceof HTMLVideoElement;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const typing = !!target?.closest("input, textarea, select, [contenteditable]");
+      // The arrows of a focused player seek in the video, and those of a text box move in its text.
+      const ownArrows = typing || target instanceof HTMLVideoElement;
       if (e.key === "ArrowLeft" && prev) {
-        if (!inPlayer) onMove(prev.id);
+        if (!ownArrows) onMove(prev.id);
       } else if (e.key === "ArrowRight" && next) {
-        if (!inPlayer) onMove(next.id);
+        if (!ownArrows) onMove(next.id);
       }
       else if (e.key === "Escape") onClose();
       else if (e.key === "Tab" && dialog.current) {
@@ -374,8 +376,7 @@ export function Lightbox(props: {
       }
       else if (edit && ["d", "Delete", "Backspace"].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat) {
         // Not while typing, or on a control that the key means something to.
-        const target = e.target instanceof HTMLElement ? e.target : null;
-        if (target?.closest("input, textarea, select, [contenteditable]")) return;
+        if (typing) return;
         e.preventDefault();
         void remove();
       }

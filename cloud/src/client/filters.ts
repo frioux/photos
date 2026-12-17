@@ -1,4 +1,4 @@
-import { DATE_SOURCES } from "../shared/types";
+import { DATE_SOURCES, MAX_PEOPLE, MAX_PREFIXES, MAX_TAGS } from "../shared/types";
 import type { Box, DateSource } from "../shared/types";
 
 // A browser's filters live in the URL (`/?q=beach&in=tags&tag=dog&from=2019-01-01&to=2019-12-31&prefix=/trips&people=3,5&mode=any&photo=12`), so a
@@ -60,11 +60,8 @@ export const ALBUM: Defaults = { faces: false, in: "", oldest: true };
 
 const FIELDS = ["caption", "tags", "path", "name"] as const;
 
-// The most folders one search may be for.
-const MAX_PREFIXES = 8;
 const prefixes = (q: URLSearchParams) => [...new Set(q.getAll("prefix").filter(Boolean))].slice(0, MAX_PREFIXES);
-// The most tags one search may ask for, and the longest tag.
-export const MAX_TAGS = 10;
+// A tag is at most 80 characters.
 const tags = (q: URLSearchParams) => [...new Set(q.getAll("tag").filter((t) => t && t.length <= 80))].slice(0, MAX_TAGS);
 
 // A box is four real coordinates with south not above north; anything else is no box.
@@ -95,7 +92,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
   return {
     filters: {
       from: day("from"), to: day("to"), prefixes: prefixes(q), tags: tags(q),
-      people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, 10) : [],
+      people: /^\d+(,\d+)*$/.test(q.get("people") ?? "") ? [...new Set(q.get("people")!.split(",").map(Number))].slice(0, MAX_PEOPLE) : [],
       mode: q.get("mode") === "any" ? "any" : "all",
       q: (q.get("q") ?? "").slice(0, 200),
       in: field === "all" ? "" : FIELDS.find((k) => k === field) ?? d.in,
@@ -142,7 +139,7 @@ export const withTag = (f: Filters, tag: string): Filters => (f.tags.includes(ta
 // (People screen) is not a text search, so it is left behind. A box in `f` is where the map opens, fitted to it.
 export function mapUrl(f: Filters, pinned?: number): string {
   const g = f.in === "name" ? { ...f, q: "", in: "" as const } : f;
-  const people = pinned === undefined || g.people.includes(pinned) ? g.people : [pinned, ...g.people].slice(0, 10);
+  const people = pinned === undefined || g.people.includes(pinned) ? g.people : [pinned, ...g.people].slice(0, MAX_PEOPLE);
   return browseUrl("/map", PHOTOS, { ...g, people, oldest: false }, false);
 }
 
@@ -189,10 +186,15 @@ export function filtersOf(stored: string): Filters {
 }
 
 // The query string for /api/photos and /api/faces (without the cursor).
-export function apiQuery(f: Filters, person?: number): string {
+export function apiQuery(f: Filters, person?: number, limit = 200): string {
   const rest = filterQuery(f, person);
-  return rest ? `limit=200&${rest}` : "limit=200";
+  return `limit=${limit}${rest && `&${rest}`}`;
 }
+
+// Whether changing who a photo's faces are, or its tags, can change what a list with this filter holds. An album may
+// rest on either.
+export const restsOnPeopleOrTags = (f: Filters): boolean =>
+  f.people.length > 0 || f.tags.length > 0 || f.album !== null || (!!f.q.trim() && (f.in === "" || f.in === "tags"));
 
 // The day before `day` (YYYY-MM-DD), in UTC.
 function previousDay(day: string): string {

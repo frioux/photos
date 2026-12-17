@@ -31,14 +31,45 @@ export const CAP_MAX = 10_000_000;
 // The answer is about 100 tokens; the rest is room for the thinking that `effort: low` leaves.
 const MAX_TOKENS = 1024;
 const SCHEMA_ERROR_MAX = 300;
-const REQUEST_TIMEOUT = 120_000;
+// The most of one answer that is read: a batch's results are at most BATCH_MAX answers of a few KB each.
+const MAX_RESPONSE = 8 * 1024 * 1024;
 const BACKOFF_MAX = 30 * 60_000;
 
 // Where the SDK's HTTP goes (tests replace it, as they do Dropbox's).
 export const llm = {
   fetch: (url: string | URL | Request, init?: RequestInit): Promise<Response> => fetch(url, init),
   maxRetries: 2,
+  timeout: 120_000,
 };
+
+// One request with its whole answer under a deadline and a size cap: the SDK's own timeout ends at the headers, and a
+// body that stalled after them would hold the Library's alarm for ever.
+async function boundedFetch(url: string | URL | Request, init?: RequestInit): Promise<Response> {
+  const signal = AbortSignal.timeout(llm.timeout);
+  const res = await llm.fetch(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+  if (!res.body) return res;
+  // Each read races the deadline itself (a pipe with the signal does not end a stalled read in workerd).
+  const reader = res.body.getReader();
+  const late = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  late.catch(() => {});
+  let left = MAX_RESPONSE;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(out) {
+      try {
+        const { done, value } = await Promise.race([reader.read(), late]);
+        if (done) return out.close();
+        left -= value.byteLength;
+        if (left < 0) throw new Error("Anthropic's answer is too large");
+        out.enqueue(value);
+      } catch (e) {
+        out.error(e);
+        reader.cancel(e).catch(() => {});
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+  return new Response(body, res);
+}
 
 // Whether a row of `photos` has failed the last stage that could make its thumbnail: Dropbox's own failure, or, for what
 // Dropbox does not convert, the runner's. `row` is the prefix of the columns ("new." in a trigger).
@@ -242,7 +273,7 @@ export class Captions {
     if (this.num("caption_next_at") > t) return;
     this.releaseUnsent();
     const client = new Anthropic({
-      apiKey: this.apiKey(), fetch: (u, i) => llm.fetch(u, i), maxRetries: llm.maxRetries, timeout: REQUEST_TIMEOUT,
+      apiKey: this.apiKey(), fetch: boundedFetch, maxRetries: llm.maxRetries, timeout: llm.timeout,
     });
     try {
       await this.poll(client, t);

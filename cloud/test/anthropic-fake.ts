@@ -61,7 +61,7 @@ let counter = 0;
 export function fakeAnthropic() {
   const batches = new Map<string, Batch>();
   const log: { method: string; path: string; headers: Headers }[] = [];
-  const on: { create?: (requests: BatchRequest[]) => Response | undefined; retrieve?: (id: string) => Response | undefined } = {};
+  const on: { create?: (requests: BatchRequest[]) => Response | undefined; retrieve?: (id: string) => Response | undefined; results?: (lines: string[]) => Response } = {};
   const view = (b: Batch) => ({
     id: b.id, type: "message_batch", processing_status: b.ended ? "ended" : "in_progress", created_at: "2026-12-05T10:00:00Z",
     expires_at: "2026-12-06T10:00:00Z", ended_at: b.ended ? "2026-12-05T10:30:00Z" : null, cancel_initiated_at: null, archived_at: null,
@@ -86,7 +86,9 @@ export function fakeAnthropic() {
     if (!m[2]) return on.retrieve?.(b.id) ?? json(view(b));
     // The results are JSON lines, in no order that matters: here, the reverse of the order they were asked for.
     const items = b.items ? b.items(b.requests) : b.requests.map((r) => result.ok(r.custom_id));
-    return new Response(items.reverse().map((i) => JSON.stringify(i)).join("\n") + "\n", { headers: { "content-type": "application/binary" } });
+    const lines = items.reverse().map((i) => JSON.stringify(i) + "\n");
+    if (on.results) return on.results(lines);
+    return new Response(lines.join(""), { headers: { "content-type": "application/binary" } });
   };
   return {
     batches, log, on,

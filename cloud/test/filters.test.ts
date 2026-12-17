@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, shortcut, span, withTag } from "../src/client/filters";
+import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, restsOnPeopleOrTags, shortcut, span, withTag } from "../src/client/filters";
 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
@@ -141,7 +141,21 @@ describe("nextDay", () => {
   });
 });
 
+describe("restsOnPeopleOrTags", () => {
+  it("is true of people, tags, an album and a search that reads tags, and of nothing else", () => {
+    const yes = [{ people: [3] }, { tags: ["dog"] }, { album: 4 }, { q: "dog" }, { q: "dog", in: "tags" as const }];
+    const no = [{}, { q: " " }, { q: "dog", in: "caption" as const }, { in: "tags" as const }, { from: "2019-01-01" }, { prefixes: ["/trips"] }];
+    for (const f of yes) expect(restsOnPeopleOrTags({ ...noFilters, ...f }), JSON.stringify(f)).toBe(true);
+    for (const f of no) expect(restsOnPeopleOrTags({ ...noFilters, ...f }), JSON.stringify(f)).toBe(false);
+  });
+});
+
 describe("apiQuery", () => {
+  it("takes a page size", () => {
+    expect(apiQuery(noFilters, undefined, 500)).toBe("limit=500");
+    expect(apiQuery({ ...noFilters, tags: ["dog"] }, undefined, 500)).toBe("limit=500&tag=dog");
+  });
+
   it("makes the inclusive to day exclusive", () => {
     const q = new URLSearchParams(apiQuery({ ...noFilters, from: "2019-01-01", to: "2019-12-31" }));
     expect(q.get("from")).toBe("2019-01-01");

@@ -40,6 +40,7 @@ describe("the schedule", () => {
   it("gives null for an empty source, and maps times to slots", () => {
     const s = createSchedule("x", 10, []);
     expect(s.photoAt(123456)).toBeNull();
+    expect(createSchedule("x", 10, ["1", "2", "3"]).photoOfSlot(-1)).toBeNull(); // before 1970
     expect(s.slotAt(25_000)).toBe(2);
     expect(s.slotStart(3)).toBe(30_000);
   });

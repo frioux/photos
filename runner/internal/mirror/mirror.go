@@ -18,6 +18,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -291,13 +292,11 @@ func (m *Mirror) SetAuto(faceID, person int64) {
 
 func (m *Mirror) touch() { m.dirty, m.assignedOK = true, false }
 
-// Snapshot returns the assigned faces of the mirror's model (those with a person,
+// Assigned returns the assigned faces of the mirror's model (those with a person,
 // auto or user) as the neighbour corpus, each marked as an anchor or not (see
-// cluster.Assigned), and every such face that is not decided by a user
-// (unassigned or auto-assigned), in id order. The slices are copies of
-// references; the vectors are shared and never written. Faces of other models
-// are in neither.
-func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
+// cluster.Assigned), in id order. The slice is kept until a face or person changes and
+// shared between callers: it is read, never written, as the vectors are.
+func (m *Mirror) Assigned() []cluster.Assigned {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.assignedOK {
@@ -312,32 +311,38 @@ func (m *Mirror) Snapshot() (assigned []cluster.Assigned, movable []Face) {
 				anchored[id] = true
 			}
 		}
-		m.assigned = m.assigned[:0]
+		// A new slice each time: callers may still hold the last one.
+		assigned := make([]cluster.Assigned, 0, len(m.assigned))
 		for _, f := range m.faces {
 			if f.Person != 0 && f.Model == m.model {
-				m.assigned = append(m.assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person], Confirmed: f.Decided(), Meta: f.Meta()})
+				assigned = append(assigned, cluster.Assigned{ID: f.ID, Vec: f.Vec, Person: f.Person, Anchor: anchored[f.Person], Confirmed: f.Decided(), Meta: f.Meta()})
 			}
 		}
-		sort.Slice(m.assigned, func(i, j int) bool { return m.assigned[i].ID < m.assigned[j].ID })
-		m.assignedOK = true
+		sort.Slice(assigned, func(i, j int) bool { return assigned[i].ID < assigned[j].ID })
+		m.assigned, m.assignedOK = slices.Clip(assigned), true
 	}
-	assigned = append([]cluster.Assigned(nil), m.assigned...)
-	for _, f := range m.faces {
-		if !f.Decided() && f.Model == m.model {
-			movable = append(movable, *f)
-		}
-	}
-	sort.Slice(movable, func(i, j int) bool { return movable[i].ID < movable[j].ID })
-	return assigned, movable
+	return m.assigned
+}
+
+// Movable returns every face of the mirror's model that no user decided about (unassigned or
+// auto-assigned), in id order.
+func (m *Mirror) Movable() []Face {
+	return m.where(func(f *Face) bool { return !f.Decided() })
 }
 
 // Unassigned returns the faces of the mirror's model that nobody has placed, in id order.
 func (m *Mirror) Unassigned() []Face {
+	return m.where((*Face).Unassigned)
+}
+
+// where returns a copy of the record of every face of the mirror's model that keep wants, in id order
+// (the vectors are shared, never written).
+func (m *Mirror) where(keep func(f *Face) bool) []Face {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Face
 	for _, f := range m.faces {
-		if f.Unassigned() && f.Model == m.model {
+		if f.Model == m.model && keep(f) {
 			out = append(out, *f)
 		}
 	}

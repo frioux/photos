@@ -86,7 +86,7 @@ export function createSchedule(seed: string, intervalSec: number, ids: readonly 
     size: n,
     slotAt: (timeMs) => Math.floor(timeMs / intervalMs),
     slotStart: (slot) => slot * intervalMs,
-    photoOfSlot: (slot) => (n === 0 ? null : order(Math.floor(slot / n))[slot % n]),
+    photoOfSlot: (slot) => (n === 0 || slot < 0 ? null : order(Math.floor(slot / n))[slot % n]),
     photoAt: (timeMs) => schedule.photoOfSlot(schedule.slotAt(timeMs)),
   };
   return schedule;

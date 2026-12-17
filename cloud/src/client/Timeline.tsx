@@ -11,10 +11,12 @@ type Photo = { id: string; thumb: string };
 export function Timeline({ state, photos }: { state: TvDeviceState; photos: (sourceId: string) => Promise<Photo[]> }) {
   const [list, setList] = useState<Photo[] | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => {
+  const load = () => {
+    setError("");
     photos(state.sourceId).then(setList).catch((e) => setError(errorMessage(e)));
-  }, [state.sourceId]);
-  if (error) return <p class="error">{error}</p>;
+  };
+  useEffect(load, [state.sourceId]);
+  if (error) return <p class="error">{error} <button onClick={load}>Retry</button></p>;
   if (!list) return <div class="muted">Loading the photo list...</div>;
   return <Rows state={state} list={list} />;
 }

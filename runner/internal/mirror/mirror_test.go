@@ -112,7 +112,7 @@ func TestFacesOfOtherModelsAreNotHandedOut(t *testing.T) {
 	if err := m.Sync(context.Background(), pull); err != nil {
 		t.Fatal(err)
 	}
-	assigned, movable := m.Snapshot()
+	assigned, movable := m.Assigned(), m.Movable()
 	var got []int64
 	for _, a := range assigned {
 		got = append(got, a.ID)
@@ -167,13 +167,13 @@ func TestAFaceWithoutAVectorMeansPullingEverythingAgain(t *testing.T) {
 	}
 }
 
-func TestSnapshotLeavesOutUsersDecisions(t *testing.T) {
+func TestMovableLeavesOutUsersDecisions(t *testing.T) {
 	m, _ := Open(filepath.Join(t.TempDir(), "m.bin"), "m@1")
 	m.Put(Face{ID: 1, Person: 3, By: "user", Vec: unitVec(1)})
 	m.Put(Face{ID: 2, Person: 3, By: "auto", Vec: unitVec(2)})
 	m.Put(Face{ID: 3, Vec: unitVec(3)})
 	m.Put(Face{ID: 4, By: "user", Rejected: []int64{3}, Vec: unitVec(4)})
-	assigned, movable := m.Snapshot()
+	assigned, movable := m.Assigned(), m.Movable()
 	if len(assigned) != 2 || len(movable) != 2 || movable[0].ID != 2 || movable[1].ID != 3 {
 		t.Fatalf("%v %v", assigned, movable)
 	}
@@ -195,7 +195,7 @@ func TestPeopleAreKeptAndNamedPeopleAnchor(t *testing.T) {
 	m, _ := Open(path, "m@1")
 	m.Put(Face{ID: 1, Person: 3, By: "auto", Vec: unitVec(1)})
 	m.Put(Face{ID: 2, Person: 4, By: "auto", Vec: unitVec(2)})
-	if a, _ := m.Snapshot(); a[0].Anchor || a[1].Anchor {
+	if a := m.Assigned(); a[0].Anchor || a[1].Anchor {
 		t.Fatal("nobody has said who is named")
 	}
 	page := func(_ context.Context, since string, _ int) (PeoplePage, error) {
@@ -219,7 +219,7 @@ func TestPeopleAreKeptAndNamedPeopleAnchor(t *testing.T) {
 	if err := m.SyncPeople(context.Background(), page); err != nil {
 		t.Fatal(err)
 	}
-	a, _ := m.Snapshot()
+	a := m.Assigned()
 	if !a[0].Anchor || a[1].Anchor || !m.Hidden(4) || m.Hidden(3) {
 		t.Fatalf("%+v hidden(4)=%v", a, m.Hidden(4))
 	}

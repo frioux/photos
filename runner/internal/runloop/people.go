@@ -112,7 +112,7 @@ func (r *Runner) similarityPass(ctx context.Context, why string) (err error) {
 // scorePeople scores the people of the mirror and leaves out the pairs a user said are
 // different.
 func (r *Runner) scorePeople(ctx context.Context) ([]cluster.PairScore, []cluster.DatedPerson, map[int64]bool, error) {
-	assigned, _ := r.mir.Snapshot()
+	assigned := r.mir.Assigned()
 	people, anchored := peopleOf(assigned)
 	people = slices.DeleteFunc(people, func(p cluster.DatedPerson) bool { return r.mir.Hidden(p.ID) }) // never shown, never merged
 	opts := r.cfg.Similarity

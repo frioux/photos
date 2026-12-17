@@ -164,8 +164,11 @@ export function Tv({ user, search }: { user: User; search: string }) {
   const [error, setError] = useState("");
   const cache = useRef(new Map<string, Promise<{ id: string; thumb: string }[]>>());
   const photos = (sourceId: string) => {
-    let p = cache.current.get(sourceId);
-    if (!p) cache.current.set(sourceId, (p = sourceIds(sourceId)));
+    const known = cache.current.get(sourceId);
+    if (known) return known;
+    const p = sourceIds(sourceId);
+    cache.current.set(sourceId, p);
+    p.catch(() => cache.current.delete(sourceId));
     return p;
   };
   const load = () =>

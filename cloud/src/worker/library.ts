@@ -2313,6 +2313,14 @@ export class Library extends DurableObject<Env> {
     };
   }
 
+  // Whether `folders(path, false)` lists any folder, without counting them.
+  private hasFolders(path: string): boolean {
+    const out = this.unlisted();
+    const [lo, hi] = folderRange(path);
+    const where = [SHOWN, "path_lower >= ?", "path_lower < ?", `instr(substr(path_lower, ${[...path].length + 2}), '/') > 0`, ...out.where];
+    return this.rows(`SELECT 1 FROM photos WHERE ${where.join(" AND ")} LIMIT 1`, lo, hi, ...out.args).length > 0;
+  }
+
   // What a TV can pick: at the top the albums ("album:<id>", by name) and "all", then the folders under `parent`
   // ("folder:<path>"; none for the top) as sources, each saying whether it has folders of its own. Throws "invalid parent" for an id that is not a folder holding photos.
   tvSources(parent: string | null): TvSource[] {
@@ -2324,7 +2332,7 @@ export class Library extends DurableObject<Env> {
     const listing = this.folders(base || null, false);
     if (parent !== null && !listing.photos) throw new Error("invalid parent");
     const folders = listing.folders.map((f): TvSource => ({
-      id: FOLDER_SOURCE + f.path, name: f.name, children: this.folders(f.path, false).folders.length > 0,
+      id: FOLDER_SOURCE + f.path, name: f.name, children: this.hasFolders(f.path),
     }));
     if (parent !== null) return folders;
     const albums = this.rows("SELECT id, name FROM albums ORDER BY name COLLATE NOCASE, id").map((a): TvSource => ({

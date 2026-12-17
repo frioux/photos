@@ -143,7 +143,7 @@ type proposal struct {
 // faces (leaving out the people it was rejected from) must agree on one person, and the nearest
 // must reach the threshold.
 func (r *Runner) assignNew(ctx context.Context, ids []int64) error {
-	assigned, _ := r.mir.Snapshot()
+	assigned := r.mir.Assigned()
 	idx := cluster.NewMatcher(assigned)
 	c := r.constraints()
 	occ := cluster.NewOccupancy(assigned)
@@ -247,7 +247,7 @@ func (r *Runner) reassignAll(ctx context.Context) error {
 		return err
 	}
 	t0 := time.Now()
-	assigned, movable := r.mir.Snapshot()
+	assigned, movable := r.mir.Assigned(), r.mir.Movable()
 	idx := cluster.NewMatcher(assigned)
 	c := r.constraints()
 	occ := cluster.NewOccupancy(assigned)
@@ -411,7 +411,7 @@ func (r *Runner) clusterUnassigned(ctx context.Context) (err error) {
 		}
 	}
 	if len(seedPeople) > 0 || len(found) > 0 {
-		assigned, _ := r.mir.Snapshot()
+		assigned := r.mir.Assigned()
 		props := r.accept(cluster.NewOccupancy(assigned), found)
 		r.log.Info("seed people", "people", len(seedPeople), "user_placed_seeds", userSeeds, "clusters_to_a_person", len(placed), "faces", len(props), "clusters_with_disagreeing_seeds", disagree)
 		if len(props) > 0 {

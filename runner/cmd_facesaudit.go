@@ -57,7 +57,7 @@ func cmdFacesAudit(ctx context.Context, args []string) error {
 // printRepresentatives times cluster.Typical over every person that is not hidden, and prints for the biggest n:
 // the suggested faces with the year of each, and the core with the smallest cosine between two of its faces.
 func printRepresentatives(w io.Writer, m *mirror.Mirror, n int) {
-	assigned, _ := m.Snapshot()
+	assigned := m.Assigned()
 	by := map[int64]*cluster.DatedPerson{}
 	placed := map[int64][]bool{}
 	for _, a := range assigned {

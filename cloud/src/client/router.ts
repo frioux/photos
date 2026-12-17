@@ -14,8 +14,9 @@ export function useLocation() {
   return useStore(loc);
 }
 
-// An onClick for an <a href> that navigates without a page load.
-export const go = (to: string) => (e: Event) => {
+// An onClick for an <a href> that navigates without a page load. A click that asks for a new tab or window is the browser's.
+export const go = (to: string) => (e: MouseEvent) => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
   navigate(to);
 };

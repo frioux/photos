@@ -3,6 +3,11 @@
 export type Role = "owner" | "editor" | "viewer";
 export const ROLES: Role[] = ["owner", "editor", "viewer"];
 
+// The most folders, people and tags one filter may name.
+export const MAX_PREFIXES = 8;
+export const MAX_PEOPLE = 10;
+export const MAX_TAGS = 10;
+
 // Every source a photo's date can come from, in the default order of trust (see worker/capture.ts). A name here is a
 // `taken_source` and a `sort` value.
 export const DATE_SOURCES = ["media_info", "exif_original", "exif_digitized", "exif_modified", "gps", "filename", "client_modified", "modified"] as const;

@@ -42,6 +42,7 @@ export async function reset(): Promise<void> {
   http.fetch = () => Promise.reject(new Error("unexpected Dropbox call"));
   llm.fetch = () => Promise.reject(new Error("unexpected Anthropic call"));
   llm.maxRetries = 0;
+  llm.timeout = 120_000;
   // The caption stage is off unless a test turns it on.
   await runInDurableObject(libraryStub(), (l: Library) => void delete (l as unknown as { env: Env }).env.ANTHROPIC_API_KEY);
 }

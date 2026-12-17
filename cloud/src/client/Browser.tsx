@@ -7,7 +7,7 @@ import { SaveAsAlbum } from "./AlbumForm";
 import { addToAlbum, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
 import { Chips } from "./Chips";
-import { ALBUM, apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS, withTag } from "./filters";
+import { ALBUM, apiQuery, browseUrl, hasFilters, mapUrl, parseSearch, PERSON, PHOTOS, restsOnPeopleOrTags, withTag } from "./filters";
 import type { Filters } from "./filters";
 import { firstVisible, layout, ratio } from "./layout";
 import { Lightbox } from "./Lightbox";
@@ -45,8 +45,8 @@ interface Loaded {
 }
 
 // The pages and scroll offset of the last list shown, so People and back lands where you were. Dropped after
-// KEEP_MS (photos change under it) and when the screen, mode or filters differ. The last KEPT_LISTS are kept, by key, so
-// that a person's page opened from the timeline does not push the timeline out.
+// KEEP_MS (photos change under it, and a long list is a lot of memory) and when the screen, mode or filters differ. The
+// last KEPT_LISTS are kept, by key, so that a person's page opened from the timeline does not push the timeline out.
 const KEEP_MS = 5 * 60_000;
 // The most face ids one correction request takes (the server's limit).
 const CORRECTION_IDS = 500;
@@ -186,8 +186,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   // The tile the open photo was tapped in: only the picture opened from it grows out of it.
   const origin = useRef<{ id: number; rect: DOMRect } | null>(null);
   const hasHead = children != null;
-  // A face was corrected in the lightbox: the list is loaded again once the lightbox is closed, so that the open photo
-  // keeps its neighbours, and only when who the faces are decides what is listed.
+  // A face or a tag was changed in the lightbox: the list is loaded again once the lightbox is closed, so that the open
+  // photo keeps its neighbours, and only when faces or tags decide what is listed.
   const corrected = useRef(false);
   // Photos were put in this album or taken out of it in the lightbox: the list is loaded again once it is closed.
   const albumChanged = useRef(false);
@@ -203,7 +203,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
     setData((d) => ({ ...(replace && !cover ? { faceMode: faces, for: shownKey, photos: [], faces: [], next: null } : d), loading: true, error: "" }));
     try {
       const get = async (c: string | null) => {
-        const url = `/api/${faces ? "faces" : "photos"}?${query}${cover ? `&limit=${Math.min(cover, 500)}` : ""}${c ? `&cursor=${encodeURIComponent(c)}` : ""}`;
+        const url = `/api/${faces ? "faces" : "photos"}?${cover ? apiQuery(filters, person, Math.min(Math.max(cover, 200), 500)) : query}${c ? `&cursor=${encodeURIComponent(c)}` : ""}`;
         return faces ? await api<FacesResponse>("GET", url) : { ...(await api<PhotosResponse>("GET", url)), faces: [] };
       };
       let r = await get(cursor);
@@ -264,14 +264,9 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
 
   useEffect(() => {
     if (openId !== null) return;
-    if (albumChanged.current) {
-      albumChanged.current = false;
-      onChanged?.();
-      reload();
-    }
-    if (!corrected.current) return;
-    corrected.current = false;
-    if (!faces && person === undefined && filters.people.length === 0) return;
+    const stale = albumChanged.current || (corrected.current && (faces || person !== undefined || restsOnPeopleOrTags(filters)));
+    albumChanged.current = corrected.current = false;
+    if (!stale) return;
     onChanged?.();
     reload();
   }, [openId]);
@@ -282,7 +277,9 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
       const l = latest.current;
       kept.delete(l.key);
       if (!l.data.photos.length) return;
-      kept.set(l.key, { data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() });
+      const entry = { data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() };
+      kept.set(l.key, entry);
+      setTimeout(() => kept.get(l.key) === entry && kept.delete(l.key), KEEP_MS);
       if (kept.size > KEPT_LISTS) kept.delete(kept.keys().next().value!);
     },
     [],

@@ -591,7 +591,7 @@ func (r *Runner) syncMirror(ctx context.Context) error {
 // logPeople says what the mirror holds, once at start: how many people, and how many of them have a face a
 // user placed (the anchors, see cluster.Assigned).
 func (r *Runner) logPeople() {
-	assigned, movable := r.mir.Snapshot()
+	assigned, movable := r.mir.Assigned(), r.mir.Movable()
 	people, anchored := peopleOf(assigned)
 	user := 0
 	for _, a := range assigned {

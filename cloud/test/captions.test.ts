@@ -6,7 +6,7 @@ import {
 } from "../src/worker/captions";
 import type { Env } from "../src/worker/http";
 import { Library } from "../src/worker/library";
-import { ftsQuery } from "../src/worker/captions";
+import { ftsQuery, llm } from "../src/worker/captions";
 import { waitAfter } from "../src/worker/work";
 import { fakeAnthropic, result, sentImage, USAGE } from "./anthropic-fake";
 import type { BatchRequest } from "./anthropic-fake";
@@ -189,6 +189,49 @@ describe("sending a batch", () => {
 });
 
 describe("polling and results", () => {
+  // A body that sends `text` and then nothing more, and never ends.
+  const stalled = (text: string) => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(text)) }), { headers: { "content-type": "application/json" } });
+
+  it("gives up on results that stall after the headers, keeps what came and reads the rest next time", async () => {
+    const fake = fakeAnthropic();
+    await enable();
+    const [a, b] = await photos(2);
+    await send();
+    llm.timeout = 100;
+    fake.on.results = (lines) => stalled(lines[0]);
+    await receive(fake);
+    expect([(await row(a)).caption_state, (await row(b)).caption_state].sort()).toEqual(["done", "pending"]);
+    expect((await caps()).error).toBeTruthy();
+    expect(await alarmAt()).not.toBeNull();
+    fake.on.results = undefined;
+    await age();
+    await tick();
+    expect([(await row(a)).caption_state, (await row(b)).caption_state]).toEqual(["done", "done"]);
+  });
+
+  it("gives up on a look at a batch that stalls after the headers", async () => {
+    const fake = fakeAnthropic();
+    await enable();
+    await photos(1);
+    await send();
+    llm.timeout = 100;
+    fake.on.retrieve = () => stalled('{"id":');
+    await age();
+    await tick();
+    expect((await caps()).error).toBeTruthy();
+  });
+
+  it("stops reading results that are too large", async () => {
+    const fake = fakeAnthropic();
+    await enable();
+    const [a] = await photos(1);
+    await send();
+    fake.on.results = () => new Response(`${JSON.stringify({ custom_id: "99999", pad: "x".repeat(10_000) })}\n`.repeat(900));
+    await receive(fake);
+    expect((await caps()).error).toContain("too large");
+    expect((await row(a)).caption_state).toBe("pending");
+  });
+
   it("looks at an open batch at an interval, not in a loop, and applies the captions when it has ended", async () => {
     await enable();
     const fake = fakeAnthropic();
