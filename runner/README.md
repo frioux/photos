@@ -55,7 +55,8 @@ runner's source, wakes the machine through the Pi when its runner is on another 
 installs the new code itself and exits so that systemd starts it (`internal/selfupdate`; the wire is in
 `../cloud/RUNNER.md`, "Updating itself"). It unpacks to `~/photos-runner/src.new`, runs the unpacked `service/linux-setup.sh`
 and `go build` there with the environment `deploy-linux.sh` uses, smoke-tests `runner.new models`, swaps `src` and `runner`
-in, and reinstalls the unit if it changed. A failure leaves the old binary and source, is logged, and goes to the status
+in, and reinstalls the unit if it changed. A download that fails, or brings the old source because the deploy is still
+rolling out, is tried seven times over about two minutes. Any other failure, or the last of those, leaves the old binary and source, is logged, and goes to the status
 screen ("update failed: ..."); it is not tried again for that deploy. `~/.config/photos/env` is never touched. Only files git
 tracks are in the source, so commit new files before deploying. `runner version` prints the source id a binary was built from
 (`unknown` for a plain `go build`, which never updates). An update waits while a Steam game runs, as claims do. The

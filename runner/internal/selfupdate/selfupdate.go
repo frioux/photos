@@ -27,7 +27,13 @@ const (
 	MaxDownload = 32 << 20
 	maxUnpacked = 128 << 20
 	maxFiles    = 5000
+	// downloadTries is how often the source is asked for, waiting firstWait and then twice as long each time: about
+	// two minutes in all.
+	downloadTries = 7
 )
+
+// firstWait is the wait after the first failed download (a variable so that tests can shorten it).
+var firstWait = 2 * time.Second
 
 // Wanted says whether to update: the binary knows its own source (a dev build has none and never updates), the Worker
 // wants another, and that one has not already failed in this process.
@@ -63,13 +69,8 @@ func (u *Updater) Update(ctx context.Context, id string) (err error) {
 		}
 	}()
 
-	dctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	data, err := u.Fetch(dctx, MaxDownload)
-	cancel()
+	data, err := u.download(ctx, id)
 	if err != nil {
-		return fmt.Errorf("download: %w", err)
-	}
-	if err := verify(data, id); err != nil {
 		return err
 	}
 	if err := Extract(data, newSrc); err != nil {
@@ -115,6 +116,38 @@ func (u *Updater) Update(ctx context.Context, id string) (err error) {
 		u.Log.Warn("the new runner is installed, but its systemd unit is not", "err", err)
 	}
 	return nil
+}
+
+// download fetches the source with this id. Just after a deploy the new id can arrive while the Worker that answers the
+// download is still the old one, with the old source, so a wrong source is asked for again, as a failed download is.
+func (u *Updater) download(ctx context.Context, id string) ([]byte, error) {
+	wait := firstWait
+	for try := 1; ; try++ {
+		data, err := u.fetch(ctx, id)
+		if err == nil {
+			return data, nil
+		}
+		if try == downloadTries || ctx.Err() != nil {
+			return nil, err
+		}
+		u.Log.Warn("the runner's source could not be had; trying again", "err", err, "try", try, "wait", wait)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait *= 2
+	}
+}
+
+func (u *Updater) fetch(ctx context.Context, id string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	data, err := u.Fetch(ctx, MaxDownload)
+	if err != nil {
+		return nil, fmt.Errorf("download: %w", err)
+	}
+	return data, verify(data, id)
 }
 
 // swap puts src.new and runner.new in place of src and runner. The binary is replaced by one rename, so it is never

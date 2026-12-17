@@ -468,8 +468,10 @@ step. The runner only dials out and holds no secret for it: the code comes over 
   in flight finish, downloads the tarball (at most 32 MB), verifies the hash, unpacks it to `src.new` (plain files only),
   runs the unpacked `service/linux-setup.sh`, builds with `-ldflags "-X main.sourceID=<id>"`, smoke-tests with
   `runner models`, swaps `src.new` and `runner.new` in, installs the unit file if it changed, and exits so that systemd
-  starts the new binary. On any failure the old binary and source stay, the leftovers are removed, the failure is reported
-  once and that id is not tried again until the process restarts.
+  starts the new binary. A download that fails or is not the wanted source (a deploy still rolling out) is tried seven times,
+  2 seconds apart and then twice as long each time. On any other failure, or the last of those,
+  the old binary and source stay, the leftovers are removed, the failure is reported once and that id is not tried again
+  until the process restarts.
 
 A deploy restarts the `Library` object on the new code (it aborts when a Worker with a newer build calls it, see the README),
 which drops the runner's WebSocket; the runner reconnects on its own.

@@ -14,7 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestMain(m *testing.M) {
+	firstWait = time.Millisecond
+	os.Exit(m.Run())
+}
 
 type entry struct {
 	name, body string
@@ -255,6 +261,49 @@ func TestUpdateFailureLeavesTheOldInstall(t *testing.T) {
 			}
 			leftovers(t, root)
 		})
+	}
+}
+
+func TestUpdateAsksAgainForTheSource(t *testing.T) {
+	_, u, _ := install(t)
+	data := newSource(t)
+	tries := 0
+	u.Fetch = func(context.Context, int64) ([]byte, error) {
+		tries++
+		switch tries {
+		case 1:
+			return []byte("the old Worker's source"), nil
+		case 2:
+			return nil, errors.New("connection reset")
+		}
+		return data, nil
+	}
+	if err := u.Update(context.Background(), idOf(data)); err != nil || tries != 3 {
+		t.Fatalf("%d tries: %v", tries, err)
+	}
+}
+
+func TestUpdateStopsAskingForTheSource(t *testing.T) {
+	_, u, calls := install(t)
+	tries := 0
+	u.Fetch = func(context.Context, int64) ([]byte, error) {
+		tries++
+		return []byte("the old Worker's source"), nil
+	}
+	if err := u.Update(context.Background(), idOf(newSource(t))); err == nil || tries != downloadTries || len(*calls) != 0 {
+		t.Fatalf("%d tries, ran %v: %v", tries, *calls, err)
+	}
+
+	// Being told to stop ends the wait between tries.
+	defer func(d time.Duration) { firstWait = d }(firstWait)
+	firstWait = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	u.Fetch = func(context.Context, int64) ([]byte, error) {
+		time.AfterFunc(10*time.Millisecond, cancel)
+		return nil, errors.New("connection reset")
+	}
+	if err := u.Update(ctx, idOf(newSource(t))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
 	}
 }
 
