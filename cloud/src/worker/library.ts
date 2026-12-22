@@ -16,6 +16,7 @@ import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, d
 import { type Chunk, type ExifDates, exifDates } from "./exif";
 import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter, suppressTag } from "./albums";
 import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS, thumbnailFailed } from "./captions";
+import { Clutter, CLUTTER_SCHEMA, UNMARKED } from "./clutter";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
@@ -165,6 +166,9 @@ export interface PhotoFilter {
   album?: number | null;
   // "asc" lists oldest first, by the sort key and then the id; anything else, newest first.
   order?: string | null;
+  // Only the photos the classifier suggests as clutter and nobody has marked (see clutter.ts). The photo list is then
+  // ordered by score, likeliest first, whatever `sort` and `order` say (`from` and `to` still bound the sort's date).
+  clutter?: boolean;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -201,6 +205,7 @@ export class Library extends DurableObject<Env> {
   private faces = new FaceStore(this.db());
   private work = new Work(this.db(), this.env.BUCKET, this.faces);
   private merging = new Merging(this.db(), this.faces);
+  private clutter = new Clutter(this.db(), () => this.unlisted());
   private captions = new Captions(this.db(), this.env.BUCKET, () => this.env.ANTHROPIC_API_KEY);
   // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
   private runnerWork = false;
@@ -362,6 +367,7 @@ export class Library extends DurableObject<Env> {
         const index = this.rows("SELECT sql FROM sqlite_master WHERE name = ?", name)[0];
         if (index && !String(index.sql).includes(column)) this.sql.exec(`DROP INDEX ${name}`);
       }
+      const hadClutter = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'clutter_model'").length > 0;
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       const hadTags = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_tags'").length > 0;
@@ -393,6 +399,7 @@ export class Library extends DurableObject<Env> {
         ${CAPTION_SCHEMA}
         ${ALBUM_SCHEMA}
         ${EMBED_SCHEMA}
+        ${CLUTTER_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
       // The photos whose thumbnail failed before the triggers were there to tag them.
@@ -414,6 +421,11 @@ export class Library extends DurableObject<Env> {
       if (!hadText && top !== null) this.setState("fts_backfill", JSON.stringify({ at: 0, max: top }));
       if (!hadTags && top !== null) this.setState("tags_backfill", JSON.stringify({ at: 0, max: top }));
       if ((!hadText || !hadTags) && top !== null) await this.wake();
+      // Marks made before there was a classifier train its first model.
+      if (!hadClutter && this.rows("SELECT 1 FROM photo_tags WHERE tag IN (?, ?) AND removed = 0 LIMIT 1", CLUTTER_YES, CLUTTER_NO).length) {
+        this.clutter.touch();
+        await this.wake();
+      }
     });
   }
 
@@ -589,6 +601,12 @@ export class Library extends DurableObject<Env> {
       console.error(e);
       delay = Math.max(delay, 60_000);
     }
+    try {
+      this.clutter.step();
+    } catch (e) {
+      console.error(e);
+      delay = Math.max(delay, 60_000);
+    }
     this.flushWake();
     this.pushWake();
     // An alarm handler that throws is retried a few times and then dropped: always finish by arming it.
@@ -599,7 +617,7 @@ export class Library extends DurableObject<Env> {
   // (Retry-After, back-off) is remembered so `wake` leaves it alone, and holds back the work but not the look.
   private async arm(delay: number): Promise<void> {
     const times: number[] = [];
-    const wanted = [this.nextWorkAt(), this.captions.nextAt()].filter((x): x is number => x !== null);
+    const wanted = [this.nextWorkAt(), this.captions.nextAt(), this.clutter.nextAt()].filter((x): x is number => x !== null);
     if (wanted.length) {
       if (delay > 0) this.setState("wait_until", Date.now() + delay);
       times.push(Math.max(Math.min(...wanted), Date.now() + delay, Number(this.getState("wait_until")) || 0));
@@ -1100,7 +1118,7 @@ export class Library extends DurableObject<Env> {
         throw new Error(`invalid tags: at most ${TAGS_CHANGED_MAX} of 1 to ${TAG_MAX} characters`);
       }
     }
-    return this.ctx.storage.transactionSync(() => {
+    const done = this.ctx.storage.transactionSync(() => {
       // A photo whose tags are not yet in the table would lose them from its tags column below.
       if (this.getState("tags_backfill")) this.copyTags("photos.id IN (SELECT value FROM json_each(?))", list);
       const found = this.rows("SELECT id FROM photos WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL ORDER BY id", list).map((r) => r.id as number);
@@ -1120,6 +1138,9 @@ export class Library extends DurableObject<Env> {
       refreshTags(this.db(), found);
       return { ids: found };
     });
+    // A mark set or taken off changes what the classifier learns from.
+    if (done.ids.length && [...add, ...remove].some((t) => t === CLUTTER_YES || t === CLUTTER_NO) && this.clutter.touch()) void this.arm(0);
+    return done;
   }
 
   // The visible tags that start with `prefix` (already cleaned), each with how many shown photos have it, the most used
@@ -1538,6 +1559,8 @@ export class Library extends DurableObject<Env> {
       this.sql.exec("DELETE FROM search_excludes");
       for (const p of next) this.sql.exec("INSERT INTO search_excludes (prefix) VALUES (?)", p);
     });
+    // What the classifier suggests leaves these out, so it looks again.
+    if (this.clutter.touch()) void this.arm(0);
     return this.searchExcludes();
   }
 
@@ -1586,6 +1609,7 @@ export class Library extends DurableObject<Env> {
     Extend: (a) => this.work.extend(a),
     Finish: async (a) => {
       const r = await this.work.finish(a);
+      if (a.kind === "embed" && this.clutter.embedded(int(a.photo_id, "photo_id"))) await this.arm(0);
       if (a.kind === "render") {
         this.runnerWork = true; // faces can be claimed now
         if (this.captions.enabled()) await this.wake(); // and a caption can be asked for
@@ -2039,7 +2063,7 @@ export class Library extends DurableObject<Env> {
       trash: { pending: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError() },
       thumbs: counts.thumbs,
       noThumbnail: this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, NO_THUMBNAIL)[0].n as number,
-      clutter: this.clutterCounts(),
+      clutter: this.clutterStatus(),
       embed: counts.embed,
       meta: counts.meta,
       dates,
@@ -2198,6 +2222,7 @@ export class Library extends DurableObject<Env> {
       where.push(`${key} ${op} ?`);
       args.push(value);
     }
+    if (opts.clutter) where.push("photos.id IN (SELECT photo_id FROM clutter_scores)", UNMARKED);
     if (opts.tags?.length) {
       const tags = [...new Set(opts.tags)];
       if (tags.length > TAG_FILTER_MAX || tags.some((t) => typeof t !== "string" || !t || t.length > TAG_MAX)) throw new Error("invalid tags");
@@ -2226,29 +2251,33 @@ export class Library extends DurableObject<Env> {
     return { photos: { where: where.join(" AND "), args }, key, asc: opts.order === "asc" };
   }
 
-  // The plain timeline: newest first (or oldest, see `order`) by the sort key, then id, in keyset pages.
+  // The plain timeline: newest first (or oldest, see `order`) by the sort key, then id, in keyset pages. Suggestions of
+  // clutter are by score instead, the highest first, and their cursor holds the score.
   listPhotos(opts: PhotoFilter & { cursor: string | null; limit: number }): PhotosResponse {
     const f = this.photoFilter(opts);
     if (!f) return { photos: [], nextCursor: null };
     const { key, asc } = f;
     // Past the cursor: later in the order, which is smaller going down and larger going up. Either way it reads the
     // photos_* index of the key backwards or forwards.
-    const [after, dir] = asc ? [">", "ASC"] : ["<", "DESC"];
+    const by = opts.clutter ? "s.score" : key;
+    const from = opts.clutter ? "clutter_scores s CROSS JOIN photos ON photos.id = s.photo_id" : "photos";
+    const [after, dir] = asc && !opts.clutter ? [">", "ASC"] : ["<", "DESC"];
     let where = f.photos.where;
     const args = [...f.photos.args];
     if (opts.cursor) {
       const m = /^(.+)~(\d+)$/.exec(opts.cursor);
       if (!m) throw new Error("invalid cursor");
-      where += ` AND (${key} ${after} ? OR (${key} = ? AND photos.id ${after} ?))`;
-      args.push(m[1], m[1], Number(m[2]));
+      where += ` AND (${by} ${after} ? OR (${by} = ? AND photos.id ${after} ?))`;
+      const value = opts.clutter ? Number(m[1]) : m[1];
+      args.push(value, value, Number(m[2]));
     }
     const rows = this.rows(
-      `SELECT photos.*, ${key} AS sort_at FROM photos WHERE ${where} ORDER BY ${key} ${dir}, photos.id ${dir} LIMIT ?`,
+      `SELECT photos.*, ${key} AS sort_at, ${by} AS ranked FROM ${from} WHERE ${where} ORDER BY ${by} ${dir}, photos.id ${dir} LIMIT ?`,
       ...args, opts.limit + 1,
     );
     const photos = rows.slice(0, opts.limit).map(toPhoto);
-    const last = photos[photos.length - 1];
-    return { photos, nextCursor: rows.length > opts.limit && last ? `${last.sortAt}~${last.id}` : null };
+    const last = rows[photos.length - 1];
+    return { photos, nextCursor: rows.length > opts.limit && last ? `${last.ranked}~${last.id}` : null };
   }
 
   // The photos the filter keeps that have a position, in the grid of a zoom level (squares of 360 / 2^(zoom+2) degrees,
@@ -2417,6 +2446,7 @@ export class Library extends DurableObject<Env> {
       albums: this.albumRefs("album_", id),
       hiddenFrom: this.albumRefs("suppress_", id),
       clutter: this.clutterMark(id),
+      clutterScore: this.clutter.score(id),
       inAlbum: this.inAlbum(id, album),
       faces: this.faces.photoFaces(id),
     };
@@ -2427,9 +2457,10 @@ export class Library extends DurableObject<Env> {
     return tag === CLUTTER_YES ? "yes" : tag === CLUTTER_NO ? "no" : null;
   }
 
-  // How many shown photos are marked each way, how many examples are kept from purged photos, and how many marked
-  // photos (not videos, which get none) still wait for their embedding, for the status screen.
-  private clutterCounts(): Status["clutter"] {
+  // How many shown photos are marked each way, how many examples are kept from purged photos, how many marked photos
+  // (not videos, which get none) still wait for their embedding, and what the classifier has made of them, for the status
+  // screen and the screen of its suggestions.
+  clutterStatus(): Status["clutter"] {
     const count = (tag: string, where = SHOWN) =>
       this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${where}`, tag)[0].n as number;
     // Also those deleted since: they are embedded until the purge (see markedEmbeds).
@@ -2438,6 +2469,7 @@ export class Library extends DurableObject<Env> {
       yes: count(CLUTTER_YES), no: count(CLUTTER_NO),
       kept: this.rows("SELECT COUNT(*) AS n FROM clutter_examples")[0].n as number,
       waiting: count(CLUTTER_YES, waits) + count(CLUTTER_NO, waits),
+      ...this.clutter.status(),
     };
   }
 

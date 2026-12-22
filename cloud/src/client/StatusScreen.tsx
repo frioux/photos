@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import type { CaptionStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
+import type { CaptionStatus, ClutterStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
 import { CLUTTER_NO, CLUTTER_YES, NO_THUMBNAIL } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
@@ -117,6 +117,38 @@ function Queue({ title, q }: { title: string; q: QueueDepth }) {
 }
 
 const dollars = (n: number) => `$${n.toFixed(n < 1 ? 4 : 2)}`;
+
+// The classifier of clutter: what its model was trained on and how many photos it suggests, and what it is doing.
+function ClutterLines({ c }: { c: ClutterStatus }) {
+  return (
+    <>
+      <li>
+        <span>Guessing at clutter</span>
+        <b>
+          {c.model ? (
+            <a href="/clutter" onClick={go("/clutter")}>
+              {count(c.suggested)} suggested
+            </a>
+          ) : c.needed > 0 ? (
+            `needs ${count(c.needed)} more marked as clutter`
+          ) : (
+            "no model yet"
+          )}
+          {c.work?.state === "training" && ", training"}
+          {c.work?.state === "scoring" && `, scoring ${count(c.work.done)} of ${count(c.work.total)}`}
+        </b>
+      </li>
+      {c.model && (
+        <li>
+          <span>Learnt from</span>
+          <b>
+            {count(c.model.clutter)} clutter, {count(c.model.not)} not, {count(c.model.background)} others, {relativeTime(c.model.trainedAt)}
+          </b>
+        </li>
+      )}
+    </>
+  );
+}
 
 // Captions from Claude Haiku (sent in batches by the Worker): progress, spend, and the daily cap the owner can change.
 function Captions({ c, owner, onChanged }: { c: CaptionStatus; owner: boolean; onChanged: () => Promise<void> }) {
@@ -302,6 +334,7 @@ export function StatusScreen({ user }: { user: User }) {
                     {status.clutter.waiting > 0 && `, ${count(status.clutter.waiting)} waiting for embedding`}
                   </b>
                 </li>
+                <ClutterLines c={status.clutter} />
                 <li>
                   <span>Removed, awaiting purge</span>
                   <b>{count(status.deleted)}</b>

@@ -61,13 +61,23 @@ and Cloudflare container.
 - Clutter marks: a person says whether a photo is clutter (taken for a passing purpose: work in progress, a receipt, a
   label), as the hidden tag `clutter_yes` or `clutter_no` (`CLUTTER_YES`, `CLUTTER_NO`; source `user`; never both, and
   neither means nobody has said). Editors and owners mark in the lightbox and the select bar (`POST /api/photos/clutter`),
-  and the status screen counts them and links to them. They are the examples a classifier will use; there is none yet.
-  What it will learn from is a SigLIP 2 image embedding of every photo (the runner's `embed` kind, marked photos first,
+  and the status screen counts them and links to them. They are the examples the classifier learns from.
+  What it learns from is a SigLIP 2 image embedding of every photo (the runner's `embed` kind, marked photos first,
   `photo_embeddings`). Like any tag a mark goes when the photo's row is purged, and the household usually deletes clutter,
   so a trigger first copies a marked photo's mark and embedding into `clutter_examples`, which keeps them for good (no
   path, no picture). A marked photo is embedded also while in the bin or deleted, up to the purge (`markedEmbeds`), since
   marking and deleting go together. Marked videos, and photos purged before they were embedded, leave nothing there.
   Nothing ever deletes a photo because it is marked or classified as clutter: the app marks and suggests, a person deletes.
+- The classifier (`worker/clutter.ts`) is L2 logistic regression over those embeddings, run in the `Library` though the runner
+  does the model work: it is linear arithmetic over vectors the `Library` already holds, it trains as soon as a person marks,
+  and it works while the runner sleeps. It learns from the marked photos (binned and deleted ones until their purge), the kept
+  examples, and a fixed sample of unmarked photos (20 per clutter example, 300 to 2000) that together weigh as much as the
+  clutter does; there is no model under 5 clutter examples. A change to the marks trains from the alarm 30 s after the last
+  one, then every embedding is scored again, 2000 per alarm; a photo embedded later is scored at once. Only suggestions are
+  stored (`clutter_scores`: probability 0.5 or more, the top 2000, neither marked nor left out of lists), and a rescan's
+  replace the old when it ends. `clutter=1` is a filter on every list, ordering the photo list by score; it is never part of
+  an album's filter. The `/clutter` screen is that list, where a marked photo leaves; the status screen says what the model
+  was trained on (`GET /api/clutter`).
 - A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
   (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
   one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder

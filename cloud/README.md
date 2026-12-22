@@ -237,5 +237,6 @@ it finds nothing, and one over 200 characters is a 400. There is no relevance ra
 The timeline has the search box (the query is in the URL as `q`), and the lightbox shows the caption and tags, which search when tapped.
 
 The runner makes a SigLIP 2 image embedding of every photo (the `embed` kind in `work.ts`, stored in `photo_embeddings`;
-a marked photo's is kept in `clutter_examples` when the photo is purged). Image-embedding search would be a vector
-ranking over them beside this text filter; nothing for it is built here.
+a marked photo's is kept in `clutter_examples` when the photo is purged). The guesses at clutter are made from them in the
+`Library` (`worker/clutter.ts`, see `../CLAUDE.md`). Image-embedding search would be a vector ranking over them beside this
+text filter; nothing for it is built here.

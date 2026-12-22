@@ -22,7 +22,7 @@ describe("clutter marks", () => {
     const a = await seed("a");
     const b = await seed("b");
     expect((await detail(a)).clutter).toBeNull();
-    expect(await counts()).toEqual({ yes: 0, no: 0, kept: 0, waiting: 0 });
+    expect(await counts()).toMatchObject({ yes: 0, no: 0, kept: 0, waiting: 0 });
 
     expect(await J(await mark([a, b, 9999], "yes"))).toEqual({ ids: [a, b] });
     expect((await detail(a)).clutter).toBe("yes");

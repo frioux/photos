@@ -28,6 +28,8 @@ export interface Filters {
   album: number | null;
   // Oldest first (`order=asc`) instead of newest first; the screen's default is in Defaults.
   oldest: boolean;
+  // Only what the app guesses to be clutter (`clutter=1`), likeliest first. The Clutter screen pins it.
+  clutter: boolean;
   // The album whose filter the timeline is being set to (`editing` in the URL, from "Edit filter"); never sent to the API.
   editing: number | null;
 }
@@ -99,6 +101,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
       sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
       excluded: q.get("excluded") === "1",
       box: parseBox(q.get("box")),
+      clutter: q.get("clutter") === "1",
       album: id("album"), oldest: q.get("order") === "asc" ? true : q.get("order") === "desc" ? false : d.oldest, editing: id("editing"),
     },
     faces: q.get("faces") === "1" ? true : q.get("faces") === "0" ? false : d.faces,
@@ -124,6 +127,7 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
   if (f.album !== null) q.set("album", String(f.album));
+  if (f.clutter) q.set("clutter", "1");
   if (f.oldest !== d.oldest) q.set("order", f.oldest ? "asc" : "desc");
   if (f.editing !== null) q.set("editing", String(f.editing));
   if (faces !== d.faces) q.set("faces", faces ? "1" : "0");
@@ -170,13 +174,14 @@ export function filterQuery(f: Filters, person?: number): string {
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
   if (f.album !== null) q.set("album", String(f.album));
+  if (f.clutter) q.set("clutter", "1");
   if (f.oldest) q.set("order", "asc");
   return q.toString();
 }
 
 // The filter an album stores: only the conditions, in the API's terms (so `to` is the day after, as the API takes it).
-// Sort, order, the album and the rest are not part of one (a stored `from` and `to` bound the best date).
-export const storedFilter = (f: Filters): string => filterQuery({ ...f, sort: "taken", oldest: false, album: null });
+// Sort, order, the album, the guesses at clutter and the rest are not part of one (a stored `from` and `to` bound the best date).
+export const storedFilter = (f: Filters): string => filterQuery({ ...f, sort: "taken", oldest: false, album: null, clutter: false });
 
 // The filters of a stored filter, for the timeline to edit it: the inverse of storedFilter (`to` is back to the last day).
 export function filtersOf(stored: string): Filters {
@@ -224,5 +229,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 }
 
 // The chips row's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box || f.album !== null);
-export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null, album: null, oldest: false, editing: null };
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box || f.album !== null || f.clutter);
+export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null, album: null, clutter: false, oldest: false, editing: null };

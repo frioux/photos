@@ -96,7 +96,7 @@ describe("image embeddings", () => {
     expect(await embeddings()).toEqual([]);
     const kept = { model: MODEL, bytes: 3072, kept_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/) };
     expect(await examples()).toEqual([{ mark: "yes", content_hash: "h-yes", ...kept }, { mark: "no", content_hash: "h-no", ...kept }]);
-    expect((await status()).clutter).toEqual({ yes: 0, no: 0, kept: 2, waiting: 0 });
+    expect((await status()).clutter).toMatchObject({ yes: 0, no: 0, kept: 2, waiting: 0 });
   });
 
   it("are made of a marked photo that is in the bin or deleted, so its example is kept", async () => {

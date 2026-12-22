@@ -31,10 +31,11 @@ function monthLabel(sortAt: string): string {
   return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
 }
 
-// A justified grid grouped by month (the boxes are newest first): each row is scaled so its tiles exactly fill
+// A justified grid grouped by month (the boxes are newest first; without `months` they are in another order, and run on
+// under no headings): each row is scaled so its tiles exactly fill
 // `width`; a month's last row keeps the target height. Everything is computed from the known aspect ratios, so
 // nothing moves when images load.
-export function layout(boxes: Box[], width: number, target: number, gap = 4): { items: Item[]; height: number } {
+export function layout(boxes: Box[], width: number, target: number, gap = 4, months = true): { items: Item[]; height: number } {
   const items: Item[] = [];
   let top = 0;
   let month = "";
@@ -60,7 +61,7 @@ export function layout(boxes: Box[], width: number, target: number, gap = 4): { 
 
   boxes.forEach((p, i) => {
     const m = p.sortAt.slice(0, 7);
-    if (m !== month) {
+    if (months && m !== month) {
       flush(true);
       month = m;
       items.push({ kind: "header", top, height: HEADER_HEIGHT, label: monthLabel(p.sortAt) });

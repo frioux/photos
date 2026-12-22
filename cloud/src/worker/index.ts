@@ -106,13 +106,14 @@ route("POST", "/api/status/retry", async (request, env) => {
 });
 
 // The filter that photos, faces and people share, from the query string: the conditions an album stores (see
-// filterConditions) and `sort`, `order` ("asc" lists oldest first), `person` and `album` (one more filter: the album's own).
+// filterConditions) and `sort`, `order` ("asc" lists oldest first), `person`, `album` (one more filter: the album's own)
+// and `clutter` (1: the classifier's suggestions, likeliest first).
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const [person, album] = [q.get("person"), q.get("album")];
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
   if (album !== null && !/^[1-9]\d{0,14}$/.test(album)) throw fail(400, "album must be an album id");
   return {
-    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"),
+    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"), clutter: q.get("clutter") === "1",
     person: person === null ? null : Number(person), album: album === null ? null : Number(album),
   };
 }
@@ -200,6 +201,13 @@ route("POST", "/api/photos/clutter", async (request, env) => {
   if (mark !== "yes" && mark !== "no" && mark !== null) throw fail(400, 'mark must be "yes", "no" or null');
   const add = mark === "yes" ? [CLUTTER_YES] : mark === "no" ? [CLUTTER_NO] : [];
   return json(await library(env).tagPhotos(ids, add, [CLUTTER_YES, CLUTTER_NO].filter((t) => !add.includes(t))));
+});
+
+// What the classifier of clutter has to say for itself: the marks it learns from, its model and what it suggests. The
+// suggestions themselves are the lists with `clutter=1`.
+route("GET", "/api/clutter", async (request, env) => {
+  await requireUser(request, env);
+  return json(await library(env).clutterStatus());
 });
 
 // Albums: anyone signed in reads, an editor or owner writes. An album is a name and a stored filter (see albums.ts); a simple
@@ -372,7 +380,7 @@ route("GET", "/api/people", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
-  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag", "album"].some((name) => q.has(name));
+  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag", "album", "clutter"].some((name) => q.has(name));
   return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null, q.get("excluded") === "1"));
 });
 

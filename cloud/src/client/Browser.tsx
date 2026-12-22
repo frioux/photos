@@ -137,13 +137,15 @@ function FaceTile({ face, x, y, size, choosing, on, onTap }: {
 // to one person. `children` are the screen's own tools and scroll with the grid, above it. `version` loads the list
 // again when it changes; `onChanged` is told when a correction changed who the faces are, or photos left an album.
 // `album` pins the list to an album's photos (oldest first unless the URL says otherwise) and says whether it is a simple
-// one, where photos can be taken out and any photo made the cover.
-export function Browser({ user, base, facesDefault, person, personName, album, title, version = 0, onChanged, children }: {
+// one, where photos can be taken out and any photo made the cover. `clutter` pins the list to the app's guesses at
+// clutter, where a photo that is marked leaves.
+export function Browser({ user, base, facesDefault, person, personName, album, clutter = false, title, version = 0, onChanged, children }: {
   user: User;
   base: string;
   facesDefault: boolean;
   person?: number;
   album?: { id: number; simple: boolean };
+  clutter?: boolean;
   personName?: string | null;
   title: string;
   version?: number;
@@ -154,7 +156,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   const edit = user.role !== "viewer";
   const { search } = useLocation();
   const { filters: parsed, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
-  const filters = useMemo(() => (album ? { ...parsed, album: album.id } : parsed), [parsed, album?.id]);
+  const filters = useMemo(() => (album ? { ...parsed, album: album.id } : clutter ? { ...parsed, clutter } : parsed), [parsed, album?.id, clutter]);
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
@@ -308,8 +310,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
     // A face is grouped by the month of its photo.
     const at = new Map(data.photos.map((p) => [p.id, p.sortAt]));
     const boxes = data.faceMode ? data.faces.map((f) => ({ sortAt: at.get(f.photoId) ?? EPOCH, ratio: 1 })) : data.photos.map((p) => ({ sortAt: p.sortAt, ratio: ratio(p) }));
-    return layout(boxes, inner, target, GAP);
-  }, [data.photos, data.faces, data.faceMode, inner, target]);
+    return layout(boxes, inner, target, GAP, !filters.clutter);
+  }, [data.photos, data.faces, data.faceMode, inner, target, filters.clutter]);
 
   useEffect(() => {
     // Wait for the real measurement: until the columns have a width every row is 0 high and the offset would be clamped.
@@ -347,8 +349,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   }, [items, below, view.width, view.height]);
   useEffect(() => () => warm([]), []);
 
-  // An album's own screen has its album in the path, not the query.
-  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, album ? { ...f, album: null } : f, mode, photo);
+  // An album's own screen has its album in the path, not the query, as the Clutter screen has its filter.
+  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, album ? { ...f, album: null } : clutter ? { ...f, clutter: false } : f, mode, photo);
   const openPhoto = (photoId: number, rect: DOMRect) => {
     origin.current = { id: photoId, rect };
     setOpen(true);
@@ -453,7 +455,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
     setActionError("");
     setMarking(false);
     const { done, error } = await markClutter([...selected], mark);
-    if ((mark !== "yes" && filters.tags.includes(CLUTTER_YES)) || (mark !== "no" && filters.tags.includes(CLUTTER_NO))) dropPhotos(done);
+    if ((filters.clutter && mark !== null) || (mark !== "yes" && filters.tags.includes(CLUTTER_YES)) || (mark !== "no" && filters.tags.includes(CLUTTER_NO))) dropPhotos(done);
     if (error) return setActionError(error);
     setSelected(new Set());
     setSelecting(false);
@@ -539,6 +541,11 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
               <a class="btn" href="/albums" onClick={go("/albums")}>
                 Albums
               </a>
+              {edit && (
+                <a class="btn" href="/clutter" onClick={go("/clutter")}>
+                  Clutter
+                </a>
+              )}
               {saveable && (
                 <button class="btn" onClick={() => (setMenu(false), setSaving(true))}>
                   {filters.editing !== null ? "Update album" : "Save as album"}
@@ -561,7 +568,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
       </header>
       <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
       {saving && <SaveAsAlbum filters={filters} onCancel={() => setSaving(false)} />}
-      <Chips filters={filters} onChange={setFilters} pinned={person} albumPinned={album !== undefined} sort>
+      <Chips filters={filters} onChange={setFilters} pinned={person} albumPinned={album !== undefined} clutterPinned={clutter} sort={!filters.clutter}>
         {facesDefault && (
           <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
             Faces
@@ -726,9 +733,11 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
           {data.loading && !data.error && <p class="muted">Loading...</p>}
           {!data.loading && !data.error && data.photos.length === 0 && (
             <p class="muted">
-              {hasFilters({ ...filters, album: null }) || filters.q.trim()
+              {hasFilters({ ...filters, album: null, clutter: clutter ? false : filters.clutter }) || filters.q.trim()
                 ? `No ${faces ? "faces" : "photos"} match.`
-                : album
+                : clutter
+                  ? "No suggestions right now."
+                  : album
                   ? album.simple
                     ? "No photos in this album yet. Select photos on the timeline and add them."
                     : "No photos match this album's filter or were added to it."
@@ -750,6 +759,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
           onChanged={() => (corrected.current = true)}
           onAlbumChanged={() => album && (albumChanged.current = true)}
           onRemoved={dropPhotos}
+          marksLeave={filters.clutter}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
           onTag={(tag) => (setOpen(false), navigate(url(withTag(filters, tag))))}

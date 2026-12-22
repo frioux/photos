@@ -236,8 +236,11 @@ export function Lightbox(props: {
   loadMore: () => void;
   // Told after a face correction, so that the grid behind can show who the faces are now.
   onChanged?: () => void;
-  // Told when photos were put in the bin from here, so that the grid behind leaves them out.
+  // Told when photos leave the list from here (put in the bin, or marked where `marksLeave`), so that the grid behind
+  // leaves them out.
   onRemoved?: (ids: number[]) => void;
+  // The list is one that a marked photo leaves (the guesses at clutter).
+  marksLeave?: boolean;
   onMove: (id: number) => void;
   // A tag was tapped: show the photos that have it.
   onTag: (tag: string) => void;
@@ -328,12 +331,27 @@ export function Lightbox(props: {
 
   // Marks this photo as clutter or not (pressing the pressed one takes the mark off). Shown at once; a failure reads the
   // photo again. The grid behind is told, for a list filtered by the mark.
+  // Where a marked photo leaves the list, this moves on as after a delete.
+  const marking = useRef(false);
+  const current = useRef(id);
+  current.current = id;
   const mark = async (to: ClutterMark) => {
+    if (marking.current) return;
+    marking.current = true;
     setMarkError("");
     setDetail((d) => d && { ...d, clutter: to });
+    const onward = next ?? prev;
     const { done, error } = await markClutter([id], to);
+    marking.current = false;
     if (error) (setMarkError(error), setReload((n) => n + 1));
-    if (done.length) onChanged?.();
+    if (!done.length) return;
+    onChanged?.();
+    if (!props.marksLeave || to === null) return;
+    onRemoved?.(done);
+    // Unless the viewer moved on while it was being saved.
+    if (current.current !== id) return;
+    if (onward) onMove(onward.id);
+    else onClose();
   };
 
   // The grid may have more pages: the next one is asked for a few photos before the last loaded one, so that there is
@@ -543,6 +561,7 @@ export function Lightbox(props: {
                     {m === "yes" ? "Clutter" : "Not clutter"}
                   </button>
                 ))}
+                {detail.clutter === null && detail.clutterScore !== null && <span class="muted">Looks like clutter ({Math.round(detail.clutterScore * 100)}%)</span>}
               </div>
             )}
             {markError && <p class="error">{markError}</p>}

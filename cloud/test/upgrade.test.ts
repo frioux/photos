@@ -297,7 +297,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["clutter_example_keep", "people_changed_delete", "people_changed_insert", "people_changed_update", "photo_embeddings_delete", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["clutter_example_keep", "clutter_example_stale", "clutter_score_drop", "people_changed_delete", "people_changed_insert", "people_changed_update", "photo_embeddings_delete", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
@@ -667,7 +667,7 @@ it("queues every photo already there for its embedding, and remakes the indexes 
     sql.exec(`INSERT INTO photos (dropbox_id, path_lower, path_display, rev, size, server_modified, kind, thumb_state, meta_state)
       VALUES ('id:a', '/a', '/a', 'r', 10, '2020-01-02T03:04:05Z', 'photo', 'done', 'done')`);
     // The table as the version before the embedding columns made it.
-    for (const index of ["photos_embed_todo", "photos_status", "photos_attention"]) sql.exec(`DROP INDEX ${index}`);
+    for (const index of ["photos_embed_todo", "photos_status", "photos_attention", "photos_sample"]) sql.exec(`DROP INDEX ${index}`);
     sql.exec("CREATE INDEX photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, trashed_at, deleted_at) WHERE deleted_at IS NULL");
     sql.exec("CREATE INDEX photos_attention ON photos (id) WHERE deleted_at IS NULL AND face_state = 'failed'");
     for (const c of ["embed_state", "embed_tries", "embed_after", "embed_error"]) sql.exec(`ALTER TABLE photos DROP COLUMN ${c}`);

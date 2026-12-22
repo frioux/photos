@@ -155,8 +155,8 @@ export interface Status {
   // Live photos and videos tagged NO_THUMBNAIL, which the lists leave out.
   noThumbnail: number;
   // Live photos and videos a person marked as clutter, and as not; the examples kept from purged photos; and the marked
-  // live photos whose embedding is still to be made.
-  clutter: { yes: number; no: number; kept: number; waiting: number };
+  // live photos whose embedding is still to be made; and what the classifier has made of them.
+  clutter: ClutterStatus;
   // Live photos by embedding state.
   embed: Partial<Record<WorkState, number>>;
   meta: Partial<Record<WorkState, number>>;
@@ -176,6 +176,29 @@ export interface Status {
   captions: CaptionStatus;
   rates: { thumbs: Rate; meta: Rate };
 }
+
+// GET /api/clutter, and part of the status. `needed` is how many more photos marked as clutter (and embedded) there must
+// be before there is a model; `model` what the one there is was trained on; `suggested` how many photos it suggests.
+export interface ClutterStatus {
+  yes: number;
+  no: number;
+  kept: number;
+  waiting: number;
+  needed: number;
+  model: ClutterModelStatus | null;
+  suggested: number;
+  work: ClutterWork | null;
+}
+
+// The examples it learnt from (`background` is the unmarked photos sampled as ordinary ones), and when.
+export interface ClutterModelStatus {
+  clutter: number;
+  not: number;
+  background: number;
+  trainedAt: number;
+}
+
+export type ClutterWork = { state: "training" } | { state: "scoring"; done: number; total: number };
 
 export interface PhotoRow {
   id: number;
@@ -318,6 +341,8 @@ export interface PhotoDetail extends PhotoRow {
   hiddenFrom: PhotoAlbumRef[];
   // Whether a person marked the photo as clutter or as not; null when nobody has.
   clutter: ClutterMark;
+  // The classifier's probability that it is clutter, when it is one of its suggestions.
+  clutterScore: number | null;
   // Whether the album the request named lists the photo (null when it named none, or one that is not there).
   inAlbum: boolean | null;
   faces: PhotoFace[];

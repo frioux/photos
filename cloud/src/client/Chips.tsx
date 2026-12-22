@@ -105,13 +105,14 @@ function AlbumChip({ id, onOpen, onRemove }: { id: number; onOpen: () => void; o
 // each other ("Ada or Ben", "in /trips or /paris"), except tags, which are all needed; kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
 // (Faces), at the front; `pinned` is a person the list is already of, who is not offered again, and `albumPinned` says the
-// screen is an album's own, so its album is neither a chip nor offered. `place` offers the map:
+// screen is an album's own, so its album is neither a chip nor offered; `clutterPinned` likewise for the Clutter screen. `place` offers the map:
 // the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
-export function Chips({ filters, onChange, pinned, albumPinned = false, sort = false, place = true, children }: {
+export function Chips({ filters, onChange, pinned, albumPinned = false, clutterPinned = false, sort = false, place = true, children }: {
   filters: Filters;
   onChange: (f: Filters) => void;
   pinned?: number;
   albumPinned?: boolean;
+  clutterPinned?: boolean;
   sort?: boolean;
   place?: boolean;
   children?: ComponentChildren;
@@ -176,6 +177,11 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, sort = f
       {place && filters.box && (
         <Chip onOpen={() => navigate(mapUrl(filters, pinned))} onRemove={() => set({ box: null })} removeLabel="Remove the map area">
           Map area
+        </Chip>
+      )}
+      {filters.clutter && !clutterPinned && (
+        <Chip onOpen={() => navigate("/clutter")} onRemove={() => set({ clutter: false })} removeLabel="Remove the guesses at clutter">
+          Looks like clutter
         </Chip>
       )}
       {filters.excluded && (

@@ -156,7 +156,7 @@ select.input { appearance: auto; }
 .lightbox .dates .used { color: #e6e8ec; }
 .lightbox .links { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
 /* The section is a column of fixed height that scrolls: without `flex: none` the buttons are squashed. */
-.lightbox .marks { display: flex; flex: none; gap: 6px; }
+.lightbox .marks { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; }
 .lightbox .marks .btn { color: #fff; background: #2a2d34; border-color: #343843; }
 .lightbox .marks .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); }
 .lightbox a { color: #6db3ff; }
