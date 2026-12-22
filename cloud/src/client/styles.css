@@ -155,6 +155,10 @@ select.input { appearance: auto; }
 .lightbox .dates span { color: #7d838e; }
 .lightbox .dates .used { color: #e6e8ec; }
 .lightbox .links { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+/* The section is a column of fixed height that scrolls: without `flex: none` the buttons are squashed. */
+.lightbox .marks { display: flex; flex: none; gap: 6px; }
+.lightbox .marks .btn { color: #fff; background: #2a2d34; border-color: #343843; }
+.lightbox .marks .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); }
 .lightbox a { color: #6db3ff; }
 .tag { margin-left: 8px; padding: 1px 8px; border-radius: 8px; font-size: 12px; background: #2a2d34; color: #ccc; }
 .tag.warn { background: #5a4300; color: #ffd36b; }
@@ -215,6 +219,8 @@ select.input { appearance: auto; }
 .search input.input { flex: 1; }
 .selbar { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 8px calc(12px + var(--sar)) 8px calc(12px + var(--sal)); border-bottom: 1px solid var(--border); max-height: 60vh; overflow-y: auto; }
 .pickbox { padding-top: 4px; }
+/* The count keeps its words: the buttons wrap instead. */
+.selbar .grow { min-width: max-content; }
 .lightbox .caption { margin: 2px 0; font-size: 15px; line-height: 1.35; }
 .lightbox .qtags { display: flex; flex-wrap: wrap; gap: 6px; }
 .lightbox .qtag { display: inline-flex; align-items: center; min-height: 32px; border-radius: 16px; background: #2a2d34; }

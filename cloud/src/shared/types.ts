@@ -154,6 +154,8 @@ export interface Status {
   thumbs: Partial<Record<WorkState, number>>;
   // Live photos and videos tagged NO_THUMBNAIL, which the lists leave out.
   noThumbnail: number;
+  // Live photos and videos a person marked as clutter, and as not.
+  clutter: { yes: number; no: number };
   meta: Partial<Record<WorkState, number>>;
   // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
   dates: Record<string, number>;
@@ -241,6 +243,12 @@ export const hiddenTag = (tag: string): boolean => tag.includes("_");
 // list leaves these out unless it asks for this tag or for the excluded images.
 export const NO_THUMBNAIL = "no_thumbnail";
 
+// A person's mark on a photo, the examples for a classifier of clutter (photos taken for a passing purpose, which are
+// usually deleted later): at most one of these hidden tags. No mark is not "no": nobody has said.
+export const CLUTTER_YES = "clutter_yes";
+export const CLUTTER_NO = "clutter_no";
+export type ClutterMark = "yes" | "no" | null;
+
 // A visible tag and how many shown photos have it.
 export interface TagCount {
   tag: string;
@@ -305,6 +313,8 @@ export interface PhotoDetail extends PhotoRow {
   // The albums the photo was added to by hand, and those it was hidden from by hand, by name.
   albums: PhotoAlbumRef[];
   hiddenFrom: PhotoAlbumRef[];
+  // Whether a person marked the photo as clutter or as not; null when nobody has.
+  clutter: ClutterMark;
   // Whether the album the request named lists the photo (null when it named none, or one that is not there).
   inAlbum: boolean | null;
   faces: PhotoFace[];

@@ -2,7 +2,7 @@ import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
   registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
-import { cleanTag } from "../shared/types";
+import { CLUTTER_NO, CLUTTER_YES, cleanTag } from "../shared/types";
 import { filterConditions } from "./albums";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
@@ -190,6 +190,16 @@ route("POST", "/api/photos/tags", async (request, env) => {
   const remove = names(body.remove, "remove");
   if (!add.length && !remove.length) throw fail(400, "nothing to add or remove");
   return json(await library(env).tagPhotos(body.ids, add, remove));
+});
+
+// Marks photos as clutter or not, or takes the mark off (examples for a classifier). Whoever may tag may mark. Body:
+// { ids: [photoIds], mark: "yes" | "no" | null }, at most TRASH_IDS_MAX ids; the answer says which ids were changed.
+route("POST", "/api/photos/clutter", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const { ids, mark } = await readJson(request);
+  if (mark !== "yes" && mark !== "no" && mark !== null) throw fail(400, 'mark must be "yes", "no" or null');
+  const add = mark === "yes" ? [CLUTTER_YES] : mark === "no" ? [CLUTTER_NO] : [];
+  return json(await library(env).tagPhotos(ids, add, [CLUTTER_YES, CLUTTER_NO].filter((t) => !add.includes(t))));
 });
 
 // Albums: anyone signed in reads, an editor or owner writes. An album is a name and a stored filter (see albums.ts); a simple

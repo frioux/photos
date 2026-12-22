@@ -55,6 +55,11 @@ and Cloudflare container.
   chips row and the select bar, and `tag=` (repeating, ANDed) is the exact filter everywhere a filter applies. A tag with
   an underscore is hidden (`hiddenTag`): left out of lists and suggestions, never typeable, yet filterable; the app's own
   tags (albums) use it.
+- Clutter marks: a person says whether a photo is clutter (taken for a passing purpose: work in progress, a receipt, a
+  label), as the hidden tag `clutter_yes` or `clutter_no` (`CLUTTER_YES`, `CLUTTER_NO`; source `user`; never both, and
+  neither means nobody has said). Editors and owners mark in the lightbox and the select bar (`POST /api/photos/clutter`),
+  and the status screen counts them and links to them. They are the examples a classifier will use; there is none yet.
+  Like any tag they go when the photo's row is purged, so a classifier must keep what it learns from a photo elsewhere.
 - A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
   (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
   one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder

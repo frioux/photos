@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
-import { hiddenTag } from "../shared/types";
+import type { ClutterMark, FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
+import { CLUTTER_NO, CLUTTER_YES, hiddenTag } from "../shared/types";
 import { ChooseAlbum } from "./AlbumPicker";
 import { SaveAsAlbum } from "./AlbumForm";
 import { addToAlbum, removeFromAlbum } from "./albums";
@@ -14,7 +14,7 @@ import { Lightbox } from "./Lightbox";
 import { choosePicture, offerRestore } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList } from "./PeoplePicker";
-import { changeTags } from "./tags";
+import { changeTags, markClutter } from "./tags";
 import { TagList } from "./TagPicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { clock } from "./format";
@@ -170,6 +170,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [picking, setPicking] = useState(false);
   const [tagging, setTagging] = useState(false);
+  const [marking, setMarking] = useState(false);
   const [albuming, setAlbuming] = useState(false);
   const [saving, setSaving] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
@@ -447,6 +448,16 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
     setSelected(new Set());
     setSelecting(false);
   };
+  // Marks the selection as clutter or not, or takes the mark off. In a list filtered by another mark they leave it.
+  const markSelected = async (mark: ClutterMark) => {
+    setActionError("");
+    setMarking(false);
+    const { done, error } = await markClutter([...selected], mark);
+    if ((mark !== "yes" && filters.tags.includes(CLUTTER_YES)) || (mark !== "no" && filters.tags.includes(CLUTTER_NO))) dropPhotos(done);
+    if (error) return setActionError(error);
+    setSelected(new Set());
+    setSelecting(false);
+  };
   // Puts the selection in a simple album, or in a new one named so (then that album opens). The notice can take them out again.
   const albumSelected = async (target: number | string, name: string) => {
     setActionError("");
@@ -564,6 +575,9 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
             <button class="btn small" disabled={!selected.size} onClick={() => setTagging(!tagging)} aria-expanded={tagging}>
               Tag&hellip;
             </button>
+            <button class="btn small" disabled={!selected.size} onClick={() => setMarking(!marking)} aria-expanded={marking}>
+              Clutter&hellip;
+            </button>
             {filterTag !== null && (
               <button class="btn small" disabled={!selected.size} onClick={() => void tagSelected({ remove: [filterTag] })}>
                 Remove tag {filterTag}
@@ -585,7 +599,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
             <button class="btn small danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
               Delete
             </button>
-            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()), setTagging(false))}>
+            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()), setTagging(false), setMarking(false))}>
               Cancel
             </button>
           </div>
@@ -594,6 +608,22 @@ export function Browser({ user, base, facesDefault, person, personName, album, t
             <section class="stack pickbox">
               <h2>Tag {selected.size}</h2>
               <TagList create onPick={(tag) => void tagSelected({ add: [tag] })} />
+            </section>
+          )}
+          {marking && (
+            <section class="stack pickbox">
+              <h2>Mark {selected.size}</h2>
+              <div class="row wrap">
+                <button class="btn small" disabled={!selected.size} onClick={() => void markSelected("yes")}>
+                  Clutter
+                </button>
+                <button class="btn small" disabled={!selected.size} onClick={() => void markSelected("no")}>
+                  Not clutter
+                </button>
+                <button class="btn small" disabled={!selected.size} onClick={() => void markSelected(null)}>
+                  Clear mark
+                </button>
+              </div>
             </section>
           )}
           {albuming && (

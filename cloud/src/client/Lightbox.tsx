@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
+import type { ClutterMark, FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { ChooseAlbum } from "./AlbumPicker";
 import { addToAlbum, forgetAlbums, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
@@ -10,7 +10,7 @@ import { offerRestore } from "./merge";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople, thumbUrl } from "./people";
 import { browseUrl, DATE_LABELS, noFilters, PHOTOS, withTag } from "./filters";
-import { changeTags } from "./tags";
+import { changeTags, markClutter } from "./tags";
 import { TagList } from "./TagPicker";
 import { go, navigate } from "./router";
 
@@ -264,6 +264,7 @@ export function Lightbox(props: {
   const [reload, setReload] = useState(0);
   const [tagging, setTagging] = useState(false);
   const [tagError, setTagError] = useState("");
+  const [markError, setMarkError] = useState("");
   const [albuming, setAlbuming] = useState(false);
   const [albumError, setAlbumError] = useState("");
   const [coverSet, setCoverSet] = useState(false);
@@ -280,7 +281,7 @@ export function Lightbox(props: {
       .catch((e) => live && setError(errorMessage(e)));
     return () => void (live = false);
   }, [id, reload]);
-  useEffect(() => (setDetail(null), setTagging(false), setTagError(""), setAlbuming(false), setAlbumError(""), setCoverSet(false)), [id]);
+  useEffect(() => (setDetail(null), setTagging(false), setTagError(""), setMarkError(""), setAlbuming(false), setAlbumError(""), setCoverSet(false)), [id]);
 
   // Puts this photo in an album (or a new one), or shows it there again, then reads it again for the albums it is in.
   const putInAlbum = async (target: number | string) => {
@@ -323,6 +324,16 @@ export function Lightbox(props: {
     const { done, error } = await changeTags([id], change);
     if (error) setTagError(error);
     if (done.length) (setReload((n) => n + 1), onChanged?.());
+  };
+
+  // Marks this photo as clutter or not (pressing the pressed one takes the mark off). Shown at once; a failure reads the
+  // photo again. The grid behind is told, for a list filtered by the mark.
+  const mark = async (to: ClutterMark) => {
+    setMarkError("");
+    setDetail((d) => d && { ...d, clutter: to });
+    const { done, error } = await markClutter([id], to);
+    if (error) (setMarkError(error), setReload((n) => n + 1));
+    if (done.length) onChanged?.();
   };
 
   // The grid may have more pages: the next one is asked for a few photos before the last loaded one, so that there is
@@ -525,6 +536,16 @@ export function Lightbox(props: {
               </div>
             )}
             {tagError && <p class="error">{tagError}</p>}
+            {edit && (
+              <div class="marks" role="group" aria-label="Clutter mark">
+                {(["yes", "no"] as const).map((m) => (
+                  <button key={m} class="btn small" aria-pressed={detail.clutter === m} onClick={() => void mark(detail.clutter === m ? null : m)}>
+                    {m === "yes" ? "Clutter" : "Not clutter"}
+                  </button>
+                ))}
+              </div>
+            )}
+            {markError && <p class="error">{markError}</p>}
             {(detail.albums.length > 0 || detail.hiddenFrom.length > 0 || edit) && (
               <div class="links">
                 {detail.albums.length > 0 && <span class="muted">In</span>}

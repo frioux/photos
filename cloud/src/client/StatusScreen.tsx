@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import type { CaptionStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
-import { NO_THUMBNAIL } from "../shared/types";
+import { CLUTTER_NO, CLUTTER_YES, NO_THUMBNAIL } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -9,6 +9,9 @@ import { go } from "./router";
 import { SearchExcludes } from "./SearchExcludes";
 
 const NO_THUMBNAIL_URL = `/?tag=${NO_THUMBNAIL}&excluded=1`;
+// The marked photos, wherever they are (the counts include the excluded folders).
+const CLUTTER_URL = `/?tag=${CLUTTER_YES}&excluded=1`;
+const NOT_CLUTTER_URL = `/?tag=${CLUTTER_NO}&excluded=1`;
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
 function Counts({ title, counts, rate }: { title: string; counts: Partial<Record<WorkState, number>>; rate?: Rate }) {
@@ -285,6 +288,18 @@ export function StatusScreen({ user }: { user: User }) {
                     </b>
                   </li>
                 )}
+                <li>
+                  <span>Examples for finding clutter</span>
+                  <b>
+                    <a href={CLUTTER_URL} onClick={go(CLUTTER_URL)}>
+                      {count(status.clutter.yes)} clutter
+                    </a>
+                    {", "}
+                    <a href={NOT_CLUTTER_URL} onClick={go(NOT_CLUTTER_URL)}>
+                      {count(status.clutter.no)} not
+                    </a>
+                  </b>
+                </li>
                 <li>
                   <span>Removed, awaiting purge</span>
                   <b>{count(status.deleted)}</b>

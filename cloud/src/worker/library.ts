@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
+  ClutterMark,
   Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoAlbumRef, PhotoDetail, PhotoRow, PhotosResponse,
   Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState, FaceBoxes } from "../shared/types";
-import { hiddenTag, NO_THUMBNAIL } from "../shared/types";
+import { CLUTTER_NO, CLUTTER_YES, hiddenTag, NO_THUMBNAIL } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
   ResponseTooLarge, WriteScopeMissing,
@@ -2031,6 +2032,7 @@ export class Library extends DurableObject<Env> {
       trash: { pending: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError() },
       thumbs: counts.thumbs,
       noThumbnail: this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, NO_THUMBNAIL)[0].n as number,
+      clutter: this.clutterCounts(),
       meta: counts.meta,
       dates,
       dateOrder: this.dateOrder(),
@@ -2401,9 +2403,22 @@ export class Library extends DurableObject<Env> {
       tags: r.tags ? (JSON.parse(r.tags as string) as string[]) : [],
       albums: this.albumRefs("album_", id),
       hiddenFrom: this.albumRefs("suppress_", id),
+      clutter: this.clutterMark(id),
       inAlbum: this.inAlbum(id, album),
       faces: this.faces.photoFaces(id),
     };
+  }
+
+  private clutterMark(photo: number): ClutterMark {
+    const tag = this.rows("SELECT tag FROM photo_tags WHERE photo_id = ? AND tag IN (?, ?) AND removed = 0", photo, CLUTTER_YES, CLUTTER_NO)[0]?.tag;
+    return tag === CLUTTER_YES ? "yes" : tag === CLUTTER_NO ? "no" : null;
+  }
+
+  // How many shown photos are marked each way, for the status screen.
+  private clutterCounts(): { yes: number; no: number } {
+    const count = (tag: string) =>
+      this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, tag)[0].n as number;
+    return { yes: count(CLUTTER_YES), no: count(CLUTTER_NO) };
   }
 
   // The albums whose hidden tag (`album_` or `suppress_` and the id) the photo has, by name.
