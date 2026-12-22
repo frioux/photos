@@ -80,8 +80,12 @@ and Cloudflare container.
   embedding with the models that changed, 2000 per alarm; a photo embedded later is scored at once by every model. A
   training during a pass restarts it. Only suggestions are stored (`smart_scores`: probability 0.5 or more, the top 2000
   per smart tag, neither marked for it nor left out of lists), and a pass's replace the old when it ends. `smart=<id>:<view>`
-  (`yes`, the default, `no` or `suggested`) is a filter on every list, ordering the photo list by score for `suggested`; it
-  is never part of an album's filter. `GET /api/smart` (also `smart` in the status) says for each how many are marked, what
+  (`yes`, the default, `no`, `suggested`, or `likely`: answered Yes or suggested) is a filter on every list. It repeats,
+  ANDed, up to ten, like `tag=`; only a single `suggested` in the request orders the photo list by score. Under a
+  `suggested` or `likely` condition, from the request or the album's filter, a photo row names in `suggestedFor` the smart
+  tags it is only a suggestion for. It may be part of an album's filter, and such an album is live: it follows the answers
+  and the current suggestions. Deleting a smart tag leaves those albums as they are, matching only what was added by hand,
+  and the confirmation names them. `GET /api/smart` (also `smart` in the status) says for each how many are marked, what
   its model was trained on and what it suggests; a photo's detail lists the smart tags it is marked or suggested for.
   Clutter (photos taken for a passing purpose) was the first and only classifier before there were smart tags:
   `moveClutter` turns its data into the smart tag "Clutter", which is like any other.
@@ -93,6 +97,10 @@ and Cloudflare container.
   Words: a person *tags* a photo by hand; a person *teaches* a smart tag and *reviews* its suggestions by *answering*
   Yes or No. An answer is never called a tag or a mark on screen, a smart tag is never `#name`, and smart tags are never in
   the tag picker, tag chips or tag suggestions.
+  In ordinary browsing "+ Filter" has its own "Smart tags" section; a choice adds a squared violet chip, "with suggestions"
+  (`likely`), and tapping the chip switches it to "answered Yes" (`yes`) and back. A tile that is only a suggestion carries a
+  dashed sparkle badge (never on the smart tag's own page, where the view says it). The smart tag's page links there with
+  "Search with this". An album's screen and the save form show its smart conditions (`SmartConditions`).
   Look: violet (`--smart`, `--smart-fill`, `--smart-tint` in `styles.css`) is for smart tags and nothing else, every smart
   tag's name has the sparkle before it (`SmartName`), and their chips are squared off where tags are pills. What a screen
   says about a smart tag comes from `smartState` (`client/smartState.ts`).
@@ -103,7 +111,8 @@ and Cloudflare container.
   hand shows there. The status screen counts them and links to them.
 - Albums (`albums` table in the `Library`; the sketch lists them out of scope, this file wins) are household-wide: a name, a
   stored filter, an optional description and an optional chosen cover. The filter is the canonical query string of the lists'
-  own conditions (`worker/albums.ts`, `to` exclusive as the API takes it; never `album`, sort or paging). A simple album is one
+  own conditions (`worker/albums.ts`, `to` exclusive as the API takes it, `smart=` with its view; never `album`, sort or
+  paging). A filter naming a smart tag that does not exist is refused when saved. A simple album is one
   whose filter is exactly its own hidden tag `album_<id>`; any other is a filter album. Every album takes hand changes: its
   photos are (those its filter matches OR those with the hidden tag `album_<id>`) AND NOT those with the hidden tag
   `suppress_<id>`. Adding by hand drops `suppress_<id>` and adds `album_<id>`; removing drops `album_<id>` and, but for a simple

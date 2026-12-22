@@ -46,5 +46,6 @@ describe("a smart tag's page", () => {
   it("loses a photo whose answer no longer fits", () => {
     expect([leaves("suggested", "yes"), leaves("suggested", "no"), leaves("suggested", null)]).toEqual([true, true, false]);
     expect([leaves("yes", "yes"), leaves("yes", "no"), leaves("yes", null)]).toEqual([false, true, true]);
+    expect([leaves("likely", "yes"), leaves("likely", "no"), leaves("likely", null)]).toEqual([false, true, false]);
   });
 });

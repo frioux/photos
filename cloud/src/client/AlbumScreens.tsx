@@ -5,6 +5,7 @@ import { describeFilter, forgetAlbums, loadAlbums } from "./albums";
 import { api, errorMessage } from "./api";
 import { Browser } from "./Browser";
 import { browseUrl, filtersOf, PHOTOS } from "./filters";
+import { SmartConditions } from "./SmartName";
 import { usePeople } from "./PeoplePicker";
 import { thumbUrl } from "./people";
 import { go, navigate } from "./router";
@@ -119,8 +120,9 @@ export function AlbumScreen({ user, id }: { user: User; id: number }) {
           {album.description && <p class="description">{album.description}</p>}
           <p class="muted">
             {count(album.photos)}, oldest first.
-            {stored && ` A filter album: ${describeFilter(stored, people) || "every photo"}. Photos can also be added or removed by hand.`}
+            {stored && ` A filter album: ${describeFilter(stored, people) || (stored.smart.length ? "what its smart tags include" : "every photo")}. Photos can also be added or removed by hand.`}
           </p>
+          {stored && stored.smart.length > 0 && <SmartConditions smart={stored.smart} />}
         </>
       )}
       {edit && album && !renaming && (

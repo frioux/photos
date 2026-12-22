@@ -1,5 +1,5 @@
 import { MAX_PREFIXES, MAX_TAGS } from "../shared/types";
-import type { Box } from "../shared/types";
+import type { Box, SmartView } from "../shared/types";
 import type { PhotoFilter } from "./library";
 
 // The longest album name and description.
@@ -41,14 +41,24 @@ function boxParam(value: string | null): Box | null {
   return parts.map(Number) as Box;
 }
 
+// `smart=<id>:<view>` (the id alone meaning yes), repeating.
+function smartParams(values: string[]): { id: number; view: SmartView }[] {
+  return [...new Set(values)].slice(0, MAX_TAGS).map((s) => {
+    const m = /^([1-9]\d{0,14})(?::(yes|no|suggested|likely))?$/.exec(s);
+    if (!m) throw new Error("invalid smart: a smart tag id, with :yes, :no, :suggested or :likely");
+    return { id: Number(m[1]), view: (m[2] ?? "yes") as SmartView };
+  });
+}
+
 // The conditions that the lists and an album's stored filter share, from query parameters. `prefix` may name up to eight
-// folders and `tag` up to ten tags (exact, and a photo needs every one).
+// folders, `tag` up to ten tags (exact, and a photo needs every one) and `smart` up to ten smart tags' views (likewise).
 export function filterConditions(q: URLSearchParams): PhotoFilter {
   return {
     prefixes: q.getAll("prefix").filter(Boolean).slice(0, MAX_PREFIXES), from: q.get("from") || null, to: q.get("to") || null,
     people: peopleParam(q.get("people")), mode: q.get("mode"), q: q.get("q")?.trim() || null, in: q.get("in"),
     excluded: q.get("excluded") === "1", box: boxParam(q.get("box")),
     tags: [...new Set(q.getAll("tag").filter(Boolean))].slice(0, MAX_TAGS),
+    smart: smartParams(q.getAll("smart")),
   };
 }
 
@@ -73,6 +83,8 @@ export function canonicalFilter(text: string): string {
   if (f.box) out.set("box", f.box.join(","));
   if (f.excluded) out.set("excluded", "1");
   for (const t of [...new Set(f.tags)].sort()) out.append("tag", t);
+  const smart = [...(f.smart ?? [])].sort((a, b) => a.id - b.id || a.view.localeCompare(b.view));
+  for (const v of new Set(smart.map((s) => `${s.id}:${s.view}`))) out.append("smart", v);
   const s = out.toString();
   if (!s) throw new Error("invalid filter: it keeps every photo");
   return s;

@@ -274,9 +274,9 @@ describe("the classifier in the Library", () => {
     expect(await libraryRows("SELECT COUNT(*) AS n FROM photos")).toEqual([{ n: 309 }]);
   });
 
-  it("keeps the filter out of an album's", async () => {
+  it("is kept in an album's filter", async () => {
     const res = await call("POST", "/api/albums", { name: "A", filter: `tag=dog&smart=${tag}:suggested` }, ed.cookie);
-    expect((await J(res)).filter).toBe("tag=dog");
+    expect((await J(res)).filter).toBe(`tag=dog&smart=${tag}%3Asuggested`);
   });
 
   it("keeps only the likeliest, over more than one step", async () => {

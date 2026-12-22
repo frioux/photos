@@ -4,8 +4,10 @@ import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { SMART_DESCRIPTION_MAX, SMART_NAME_MAX } from "../shared/types";
 import type { SmartTag, SmartView, User } from "../shared/types";
+import { loadAlbums } from "./albums";
 import { api, errorMessage } from "./api";
 import { Browser } from "./Browser";
+import { browseUrl, filtersOf, noFilters, PHOTOS } from "./filters";
 import { count } from "./format";
 import { go, navigate, useLocation } from "./router";
 import { SmartName } from "./SmartName";
@@ -198,8 +200,13 @@ export function SmartEdit({ user, id }: { user: User; id: number }) {
   };
   const remove = async () => {
     const answers = tag.yes + tag.no + tag.kept;
-    if (!confirm(`Deletes ${tag.name}, its ${count(answers)} ${answers === 1 ? "answer" : "answers"} and what it learnt. No photo is changed or deleted.`)) return;
     try {
+      // Albums that filter by it lose what it gave them, so they are named.
+      const used = (await loadAlbums(true)).albums.filter((a) => filtersOf(a.filter).smart.some((s) => s.id === id)).map((a) => a.name);
+      const warning = used.length
+        ? ` Used by the album${used.length === 1 ? "" : "s"} ${new Intl.ListFormat("en").format(used)}, which will then hold only photos added by hand.`
+        : "";
+      if (!confirm(`Deletes ${tag.name}, its ${count(answers)} ${answers === 1 ? "answer" : "answers"} and what it learnt. No photo is changed or deleted.${warning}`)) return;
       await api("DELETE", `/api/smart/${id}`);
       navigate("/smart", true);
       void refreshSmart();
@@ -274,6 +281,8 @@ export function SmartPage({ user, id }: { user: User; id: number }) {
   const view = viewOf(useLocation().search);
   const tag = list?.find((t) => t.id === id);
   if (!tag) return <Missing loaded={list !== null} error={error} />;
+  // The ordinary browser with this smart tag's chip on, to add other filters to.
+  const search = browseUrl("/", PHOTOS, { ...noFilters, smart: [{ id, view: "likely" }] }, false);
   const views: [SmartView, string, number][] = [["suggested", "Suggestions", tag.suggested], ["yes", "Yes", tag.yes], ["no", "No", tag.no]];
   return (
     <Browser
@@ -298,6 +307,11 @@ export function SmartPage({ user, id }: { user: User; id: number }) {
             </a>
           </div>
         )}
+        <div class="row">
+          <a class="btn smartline" href={search} onClick={go(search)}>
+            Search with this
+          </a>
+        </div>
       </section>
       <nav class="views" aria-label="Which photos">
         {views.map(([v, label, n]) => (

@@ -770,7 +770,7 @@ describe("the classifier of clutter's data", () => {
       expect(new Float32Array(sql.exec("SELECT weights FROM smart_models").one().weights as ArrayBuffer)[7]).toBe(1);
       expect(all(sql, "SELECT smart_id, photo_id, score FROM smart_scores")).toEqual([{ smart_id: id, photo_id: 3, score: 0.75 }]);
       // Served at once, before anything trains again.
-      expect(lib.listPhotos({ smart: { id, view: "suggested" }, cursor: null, limit: 10 }).photos.map((p) => p.id)).toEqual([3]);
+      expect(lib.listPhotos({ smart: [{ id, view: "suggested" }], cursor: null, limit: 10 }).photos.map((p) => p.id)).toEqual([3]);
       expect(lib.smartTags().smart).toMatchObject([{ name: "Clutter", yes: 1, no: 1, kept: 1, suggested: 1, model: { yes: 6 } }]);
       expect(all(sql, "SELECT name FROM sqlite_master WHERE name LIKE 'clutter%'")).toEqual([]);
       expect(all(sql, "SELECT key FROM sync_state WHERE key LIKE 'clutter%'")).toEqual([]);

@@ -194,7 +194,7 @@ export function MapScreen({ user }: { user: User }) {
   const open = (id: number) => (
     <Lightbox
       key={id} user={user} id={id} photos={[]} hasMore={false} loadMore={() => {}} onMove={() => {}} from={null} onClose={() => setOpenId(null)}
-      onRemoved={() => void load()} onTag={(tag) => navigate(browseUrl("/", PHOTOS, { ...withTag(filters, tag), box: null }, false))}
+      onRemoved={() => void load()} onChanged={() => latest.current.filters.smart.length && void load()} onTag={(tag) => navigate(browseUrl("/", PHOTOS, { ...withTag(filters, tag), box: null }, false))}
     />
   );
 

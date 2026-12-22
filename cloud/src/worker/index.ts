@@ -3,7 +3,6 @@ import {
   registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
 import { cleanTag } from "../shared/types";
-import type { SmartView } from "../shared/types";
 import { filterConditions } from "./albums";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
@@ -107,17 +106,14 @@ route("POST", "/api/status/retry", async (request, env) => {
 });
 
 // The filter that photos, faces and people share, from the query string: the conditions an album stores (see
-// filterConditions) and `sort`, `order` ("asc" lists oldest first), `person`, `album` (one more filter: the album's own)
-// and `smart` ("<id>:yes", "<id>:no" or "<id>:suggested", the id alone meaning yes: see PhotoFilter).
+// filterConditions) and `sort`, `order` ("asc" lists oldest first), `person` and `album` (one more filter: the album's
+// own).
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const [person, album] = [q.get("person"), q.get("album")];
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
   if (album !== null && !/^[1-9]\d{0,14}$/.test(album)) throw fail(400, "album must be an album id");
-  const smart = q.get("smart");
-  const m = smart === null ? null : /^([1-9]\d{0,14})(?::(yes|no|suggested))?$/.exec(smart);
-  if (smart !== null && !m) throw fail(400, "smart must be a smart tag id, with :yes, :no or :suggested");
   return {
-    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"), smart: m && { id: Number(m[1]), view: (m[2] ?? "yes") as SmartView },
+    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"),
     person: person === null ? null : Number(person), album: album === null ? null : Number(album),
   };
 }

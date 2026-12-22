@@ -14,7 +14,7 @@ import { Lightbox } from "./Lightbox";
 import { choosePicture, offerRestore } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList } from "./PeoplePicker";
-import { SmartName, Sparkle } from "./SmartName";
+import { SmartName, Sparkle, useSmartNames } from "./SmartName";
 import { leaves, withQuery } from "./smartState";
 import { answerCount, changeTags, markSmart, useSmartTags } from "./tags";
 import { TeachBanner, TeachBar } from "./Teach";
@@ -69,9 +69,10 @@ const HOVER_MS = 150;
 const hoverable = () => matchMedia("(hover: hover) and (pointer: fine)").matches && !matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 // While choosing photos a tap marks the tile instead of opening the photo. `smart` is choosing to answer for a smart tag,
-// which looks different; `answer` is the answer the photo already has while teaching one.
-function Tile({ photo, x, y, w, h, choosing, on, smart, answer, onOpen }: {
-  photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; smart: boolean; answer?: "yes" | "no"; onOpen: (from: DOMRect) => void;
+// which looks different; `answer` is the answer the photo already has while teaching one. `guess` names the smart tags
+// for which the photo is here only as a suggestion.
+function Tile({ photo, x, y, w, h, choosing, on, smart, answer, guess, onOpen }: {
+  photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; smart: boolean; answer?: "yes" | "no"; guess?: string; onOpen: (from: DOMRect) => void;
 }) {
   const pic = photo.thumbState === "done";
   const video = photo.kind === "video";
@@ -97,7 +98,7 @@ function Tile({ photo, x, y, w, h, choosing, on, smart, answer, onOpen }: {
   return (
     <button
       class={`tile${on ? " on" : ""}${smart ? " smartpick" : ""}`} style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())}
-      aria-label={answer ? `${photo.path}, answered ${answer}` : photo.path}
+      aria-label={answer ? `${photo.path}, answered ${answer}` : guess ? `${photo.path}, suggested for ${guess}, not answered` : photo.path}
       aria-pressed={choosing ? on : undefined} onMouseEnter={enter} onMouseLeave={off}
     >
       {pic ? (
@@ -120,6 +121,11 @@ function Tile({ photo, x, y, w, h, choosing, on, smart, answer, onOpen }: {
       {video && <span class="badge">&#9654; {photo.duration !== null ? clock(photo.duration) : "video"}</span>}
       {on && !smart && <span class="badge tick">&#10003;</span>}
       {answer && <span class={`answered ${answer}`}>{answer === "yes" ? "\u2713" : "\u2715"}</span>}
+      {guess && !answer && (
+        <span class="maybe">
+          <Sparkle />
+        </span>
+      )}
     </button>
   );
 }
@@ -169,17 +175,20 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const { search } = useLocation();
   const { filters: parsed, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
   const filters = useMemo(
-    () => (album ? { ...parsed, album: album.id } : smart ? { ...parsed, smart: { id: smart.tag.id, view: smart.view } } : parsed),
+    () => (album ? { ...parsed, album: album.id } : smart ? { ...parsed, smart: [{ id: smart.tag.id, view: smart.view }] } : parsed),
     [parsed, album?.id, smart?.tag.id, smart?.view],
   );
   const smartTags = useSmartTags();
-  // Suggestions are by likelihood, so not sorted nor laid out by date.
-  const ranked = filters.smart?.view === "suggested";
+  const smartName = useSmartNames();
+  // One smart tag's suggestions alone are by likelihood, so not sorted nor laid out by date.
+  const ranked = filters.smart.length === 1 && filters.smart[0].view === "suggested";
+  // Whether answers given may change what this list holds: it, or its album, may be filtered by a smart tag.
+  const restsOnAnswers = filters.smart.length > 0 || filters.album !== null;
   const query = apiQuery(filters, person);
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
   const k = kept.get(shownKey);
-  const back = k && k.bin === restoredCount() && (!filters.smart || k.answers === answerCount()) && Date.now() - k.at < KEEP_MS ? k : null;
+  const back = k && k.bin === restoredCount() && (!restsOnAnswers || k.answers === answerCount()) && Date.now() - k.at < KEEP_MS ? k : null;
   const [data, setData] = useState<Loaded>(
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
@@ -322,7 +331,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
 
   useEffect(() => {
     if (openId !== null) return;
-    const stale = albumChanged.current || (corrected.current && (faces || person !== undefined || restsOnPeopleOrTags(filters)));
+    // (A smart tag's own page drops what an answer moves out, and keeps its order.)
+    const stale = albumChanged.current || (corrected.current && (faces || person !== undefined || restsOnPeopleOrTags(filters) || (!smart && restsOnAnswers)));
     albumChanged.current = corrected.current = false;
     if (!stale) return;
     onChanged?.();
@@ -410,7 +420,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   // every URL of the screen is the smart tag's view, or that the teaching is part of setting up.
   const keep = smart ? (smart.view === "suggested" ? "" : `view=${smart.view}`) : teach?.setup ? "setup=1" : "";
   const url = (f: Filters, photo: number | null = null, mode = faces) =>
-    withQuery(browseUrl(base, d, album ? { ...f, album: null } : smart ? { ...f, smart: null } : f, mode, photo), keep);
+    withQuery(browseUrl(base, d, album ? { ...f, album: null } : smart ? { ...f, smart: [] } : f, mode, photo), keep);
   const openPhoto = (photoId: number, rect: DOMRect) => {
     origin.current = { id: photoId, rect };
     setOpen(true);
@@ -512,7 +522,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   };
   // Whether a photo given this mark for this smart tag leaves the list: it is the smart tag's, or filtered by a mark's tag.
   const marksLeave = (id: number, mark: SmartMark) =>
-    (filters.smart?.id === id && leaves(filters.smart.view, mark)) ||
+    filters.smart.some((s) => s.id === id && leaves(s.view, mark)) ||
     filters.tags.some((t) => smartTagId(t) === id && t !== (mark === "yes" ? smartYesTag(id) : mark === "no" ? smartNoTag(id) : ""));
   // Answers for the selection for a smart tag, or takes the answer off.
   const markSelected = async (id: number, mark: SmartMark) => {
@@ -522,6 +532,11 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
     const { done, error } = await markSmart([...selected], id, mark);
     setAnswering(false);
     if (marksLeave(id, mark)) dropPhotos(done);
+    // What stays may have changed its badge, and a cleared answer may have left: the list is asked again.
+    if (!smart && restsOnAnswers && done.length) {
+      onChanged?.();
+      reload();
+    }
     if (teach) {
       setAnswered((a) => {
         const next = new Map(a);
@@ -851,6 +866,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
                       <Tile
                         key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} choosing={choosing} on={selected.has(p.id)}
                         smart={smart !== undefined || teach !== undefined} answer={teach ? answered?.get(p.id) : undefined}
+                        // A smart tag's page says it for every photo of its suggestions.
+                        guess={smart ? undefined : p.suggestedFor?.map(smartName).join(" and ")}
                         onOpen={(rect) => (choosing ? toggle(p.id) : openPhoto(p.id, rect))}
                       />
                     );

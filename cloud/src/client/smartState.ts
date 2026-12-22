@@ -35,12 +35,12 @@ export function smartState(t: SmartTag): SmartState {
 
 export const reviewLabel = (n: number, edit: boolean): string => `${edit ? "Review" : "See"} ${plural(n, "suggestion")}`;
 
-export const VIEW_WORDS: Record<SmartView, string> = { suggested: "suggestions", yes: "answered Yes", no: "answered No" };
-// The same, where there is only a chip's room.
-export const CHIP_WORDS: Record<SmartView, string> = { suggested: "suggestions", yes: "· Yes", no: "· No" };
+export const VIEW_WORDS: Record<SmartView, string> = { suggested: "suggestions", yes: "answered Yes", no: "answered No", likely: "with suggestions" };
 
-// Whether a photo given this mark leaves a list of a smart tag's `view`: a suggestion goes once marked.
-export const leaves = (view: SmartView, mark: SmartMark): boolean => (view === "suggested" ? mark !== null : mark !== view);
+// Whether a photo given this mark leaves a list of a smart tag's `view`: a suggestion goes once marked. (A cleared
+// answer under "likely" may or may not still be a suggestion: the list is asked again to find out.)
+export const leaves = (view: SmartView, mark: SmartMark): boolean =>
+  view === "suggested" ? mark !== null : view === "likely" ? mark === "no" : mark !== view;
 
 // A smart tag's page on one of its views; suggestions are what it opens on.
 export const smartPath = (id: number, view: SmartView = "suggested"): string => (view === "suggested" ? `/smart/${id}` : `/smart/${id}?view=${view}`);

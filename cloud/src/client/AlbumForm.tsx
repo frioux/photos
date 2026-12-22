@@ -5,6 +5,7 @@ import { api, errorMessage } from "./api";
 import { storedFilter } from "./filters";
 import type { Filters } from "./filters";
 import { navigate } from "./router";
+import { SmartConditions } from "./SmartName";
 
 const NAME_MAX = 100;
 const DESCRIPTION_MAX = 2000;
@@ -78,6 +79,12 @@ export function SaveAsAlbum({ filters, onCancel }: { filters: Filters; onCancel:
   };
   return (
     <div class="pad stack">
+      {filters.smart.length > 0 && (
+        <div class="albumsmart">
+          <SmartConditions smart={filters.smart} />
+          <p class="muted">The album follows your answers{filters.smart.some((s) => s.view === "likely" || s.view === "suggested") && " and its suggestions"} as they change.</p>
+        </div>
+      )}
       {editing !== null ? (
         <div class="row center-y wrap">
           <button class="btn primary" disabled={!target} onClick={() => void update()}>

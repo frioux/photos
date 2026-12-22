@@ -28,11 +28,26 @@ export interface Filters {
   album: number | null;
   // Oldest first (`order=asc`) instead of newest first; the screen's default is in Defaults.
   oldest: boolean;
-  // One smart tag's photos (`smart=<id>:<view>`): marked yes, marked no, or suggested, likeliest first. A smart tag's
-  // screen pins its suggestions.
-  smart: { id: number; view: SmartView } | null;
+  // Smart tags' views (`smart=<id>:<view>` repeats in the URL); a photo needs every one. The filter UI offers "likely"
+  // (answered Yes, and suggestions) and "yes"; a smart tag's screen pins one view of its own.
+  smart: SmartFilter[];
   // The album whose filter the timeline is being set to (`editing` in the URL, from "Edit filter"); never sent to the API.
   editing: number | null;
+}
+
+export interface SmartFilter {
+  id: number;
+  view: SmartView;
+}
+
+// Each smart tag once, the first view it is given.
+function smarts(q: URLSearchParams): SmartFilter[] {
+  const found = new Map<number, SmartView>();
+  for (const s of q.getAll("smart")) {
+    const m = /^([1-9]\d{0,14})(?::(yes|no|suggested|likely))?$/.exec(s);
+    if (m && !found.has(Number(m[1]))) found.set(Number(m[1]), (m[2] ?? "yes") as SmartView);
+  }
+  return [...found].slice(0, MAX_TAGS).map(([id, view]) => ({ id, view }));
 }
 
 // What the screens call each source of a photo's date (the API's `taken_source` names).
@@ -92,7 +107,6 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
   const photo = Number(q.get("photo"));
   const id = (k: string) => (/^[1-9]\d{0,14}$/.test(q.get(k) ?? "") ? Number(q.get(k)) : null);
   const field = q.get("in");
-  const smart = /^([1-9]\d{0,14})(?::(yes|no|suggested))?$/.exec(q.get("smart") ?? "");
   return {
     filters: {
       from: day("from"), to: day("to"), prefixes: prefixes(q), tags: tags(q),
@@ -103,7 +117,7 @@ export function parseSearch(search: string, d: Defaults): { filters: Filters; fa
       sort: SORTS.some(([k]) => k === q.get("sort")) ? q.get("sort")! : "taken",
       excluded: q.get("excluded") === "1",
       box: parseBox(q.get("box")),
-      smart: smart && { id: Number(smart[1]), view: (smart[2] ?? "yes") as SmartView },
+      smart: smarts(q),
       album: id("album"), oldest: q.get("order") === "asc" ? true : q.get("order") === "desc" ? false : d.oldest, editing: id("editing"),
     },
     faces: q.get("faces") === "1" ? true : q.get("faces") === "0" ? false : d.faces,
@@ -129,7 +143,7 @@ export function browseUrl(base: string, d: Defaults, f: Filters, faces: boolean,
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
   if (f.album !== null) q.set("album", String(f.album));
-  if (f.smart) q.set("smart", `${f.smart.id}:${f.smart.view}`);
+  for (const s of f.smart) q.append("smart", `${s.id}:${s.view}`);
   if (f.oldest !== d.oldest) q.set("order", f.oldest ? "asc" : "desc");
   if (f.editing !== null) q.set("editing", String(f.editing));
   if (faces !== d.faces) q.set("faces", faces ? "1" : "0");
@@ -176,14 +190,14 @@ export function filterQuery(f: Filters, person?: number): string {
   if (f.excluded) q.set("excluded", "1");
   if (f.box) q.set("box", boxParam(f.box));
   if (f.album !== null) q.set("album", String(f.album));
-  if (f.smart) q.set("smart", `${f.smart.id}:${f.smart.view}`);
+  for (const s of f.smart) q.append("smart", `${s.id}:${s.view}`);
   if (f.oldest) q.set("order", "asc");
   return q.toString();
 }
 
 // The filter an album stores: only the conditions, in the API's terms (so `to` is the day after, as the API takes it).
-// Sort, order, the album, the smart tag and the rest are not part of one (a stored `from` and `to` bound the best date).
-export const storedFilter = (f: Filters): string => filterQuery({ ...f, sort: "taken", oldest: false, album: null, smart: null });
+// Sort, order, the album and the rest are not part of one (a stored `from` and `to` bound the best date).
+export const storedFilter = (f: Filters): string => filterQuery({ ...f, sort: "taken", oldest: false, album: null });
 
 // The filters of a stored filter, for the timeline to edit it: the inverse of storedFilter (`to` is back to the last day).
 export function filtersOf(stored: string): Filters {
@@ -231,5 +245,5 @@ export function shortcut(f: Filters): { year: number | null; month: number | nul
 }
 
 // The chips row's: the search box is its own control and is not one of them.
-export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box || f.album !== null || f.smart);
-export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null, album: null, smart: null, oldest: false, editing: null };
+export const hasFilters = (f: Filters) => !!(f.from || f.to || f.prefixes.length || f.tags.length || f.people.length || f.excluded || f.box || f.album !== null || f.smart.length);
+export const noFilters: Filters = { from: "", to: "", prefixes: [], tags: [], people: [], mode: "all", q: "", in: "", sort: "taken", excluded: false, box: null, album: null, smart: [], oldest: false, editing: null };

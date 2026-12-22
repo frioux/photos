@@ -12,19 +12,19 @@ import { Crop, PersonList, usePeople } from "./PeoplePicker";
 import { Popover } from "./Popover";
 import { TagList } from "./TagPicker";
 import { navigate } from "./router";
-import { SmartName } from "./SmartName";
-import { CHIP_WORDS, smartPath } from "./smartState";
+import { SmartName, Sparkle, useSmartNames } from "./SmartName";
+import { VIEW_WORDS } from "./smartState";
 import { useSmartTags } from "./tags";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 
 // One filter, with the two things you can do to it: open its editor, and drop it.
-function Chip({ children, onOpen, onRemove, removeLabel, smart = false }: {
-  children: ComponentChildren; onOpen: () => void; onRemove?: () => void; removeLabel?: string; smart?: boolean;
+function Chip({ children, onOpen, openLabel, onRemove, removeLabel, smart = false }: {
+  children: ComponentChildren; onOpen: () => void; openLabel?: string; onRemove?: () => void; removeLabel?: string; smart?: boolean;
 }) {
   return (
     <span class={`chip${smart ? " smart" : ""}`}>
-      <button class="chip-body" onClick={onOpen}>
+      <button class="chip-body" onClick={onOpen} aria-label={openLabel}>
         {children}
       </button>
       {onRemove && (
@@ -122,6 +122,7 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, sort = f
   const [editing, setEditing] = useState<Editing>(null);
   const people = usePeople();
   const smartTags = useSmartTags();
+  const smartName = useSmartNames();
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
   const close = () => setEditing(null);
   // A pick is the end of an edit: the editor closes, as a search box does when you press Return.
@@ -133,6 +134,13 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, sort = f
     if (!filters.tags.includes(tag)) set({ tags: [...filters.tags, tag].slice(0, MAX_TAGS) });
     close();
   };
+  const addSmart = (id: number) => {
+    set({ smart: [...filters.smart, { id, view: "likely" as const }].slice(0, MAX_TAGS) });
+    close();
+  };
+  // Between what a smart tag's chip includes: the suggestions too, or only what was answered Yes.
+  const narrow = (id: number) => set({ smart: filters.smart.map((s) => (s.id === id ? { id, view: s.view === "likely" ? ("yes" as const) : ("likely" as const) } : s)) });
+  const offered = smartTags.filter((t) => !filters.smart.some((s) => s.id === t.id));
   const addPerson = (id: number) => {
     if (!filters.people.includes(id)) set({ people: [...filters.people, id].slice(0, MAX_PEOPLE) });
     close();
@@ -182,12 +190,20 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, sort = f
           Map area
         </Chip>
       )}
-      {filters.smart && (
-        <Chip smart onOpen={() => navigate(smartPath(filters.smart!.id, filters.smart!.view))} onRemove={() => set({ smart: null })} removeLabel="Remove the smart tag">
-          <SmartName name={smartTags.find((t) => t.id === filters.smart!.id)?.name ?? "Smart tag"} />
-          <span class="words">{CHIP_WORDS[filters.smart.view]}</span>
+      {filters.smart.map(({ id, view }) => (
+        <Chip
+          key={id} smart onOpen={() => narrow(id)} onRemove={() => set({ smart: filters.smart.filter((s) => s.id !== id) })}
+          openLabel={`${smartName(id)}, ${VIEW_WORDS[view]}. ${view === "likely" ? "Show only those answered Yes" : "Show suggestions too"}`}
+          removeLabel={`Remove the smart tag ${smartName(id)}`}
+        >
+          <span class="smarttext">
+            <SmartName name={smartName(id)} />
+            <span class="words">
+              {VIEW_WORDS[view]} <span aria-hidden="true">&#8644;</span>
+            </span>
+          </span>
         </Chip>
-      )}
+      ))}
       {filters.excluded && (
         <Chip onOpen={() => setEditing("add")} onRemove={() => set({ excluded: false })} removeLabel="Leave excluded images out again">
           including excluded
@@ -230,6 +246,20 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, sort = f
             <label class="check">
               <input type="checkbox" checked={filters.excluded} onChange={(e) => set({ excluded: e.currentTarget.checked })} /> Show excluded images
             </label>
+            {offered.length > 0 && filters.smart.length < MAX_TAGS && (
+              <section class="smartadd" aria-labelledby="smartadd">
+                <h2 id="smartadd">
+                  <Sparkle /> Smart tags
+                </h2>
+                <div class="choices">
+                  {offered.map((t) => (
+                    <button key={t.id} class="smartchip" onClick={() => addSmart(t.id)}>
+                      <SmartName name={t.name} />
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
         </Popover>
       )}

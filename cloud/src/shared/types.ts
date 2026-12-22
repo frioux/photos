@@ -233,6 +233,9 @@ export interface PhotoRow {
   thumbState: WorkState;
   metaState: WorkState;
   faceState: WorkState;
+  // In a photo list filtered (itself or by its album) by a smart tag's `likely` or `suggested` view: the smart tags of
+  // those views for which this photo is only a suggestion, nobody having answered. Absent when there are none.
+  suggestedFor?: number[];
 }
 
 // A face on a photo, with its box (0..1 of the image) and who it is.
@@ -299,8 +302,8 @@ export const smartTagId = (tag: string): number | null => {
 export type SmartMark = "yes" | "no" | null;
 
 // What a list shows of a smart tag (`smart=<id>:<view>`): the photos marked yes (also when only the id is given), those
-// marked no, or its suggestions, likeliest first.
-export type SmartView = "yes" | "no" | "suggested";
+// marked no, its suggestions (likeliest first), or `likely`, those marked yes and its suggestions together.
+export type SmartView = "yes" | "no" | "suggested" | "likely";
 
 // A smart tag as one photo stands to it: the person's mark, and the model's probability when the photo is one of its
 // suggestions (null when it is not, or is marked).

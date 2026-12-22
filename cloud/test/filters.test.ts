@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, restsOnPeopleOrTags, shortcut, span, withTag } from "../src/client/filters";
+import { apiQuery, browseUrl, hasFilters, nextDay, noFilters, parseSearch, PEOPLE, PERSON, PHOTOS, restsOnPeopleOrTags, shortcut, span, storedFilter, filtersOf, withTag } from "../src/client/filters";
 
 describe("parseSearch", () => {
   it("reads every filter and the open photo", () => {
     const { filters, photo, faces } = parseSearch("?q=beach&in=tags&from=2019-01-01&to=2019-12-31&prefix=/trips&tag=dog&tag=album_3&people=3,5&mode=any&photo=12", PHOTOS);
-    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null, album: null, smart: null, oldest: false, editing: null });
+    expect(filters).toEqual({ from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any", q: "beach", in: "tags", sort: "taken", excluded: false, box: null, album: null, smart: [], oldest: false, editing: null });
     expect(faces).toBe(false);
     expect(photo).toBe(12);
   });
@@ -30,7 +30,7 @@ describe("parseSearch", () => {
 describe("browseUrl", () => {
   it("is / without filters and round-trips with them", () => {
     expect(browseUrl("/", PHOTOS, noFilters, false)).toBe("/");
-    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number], smart: { id: 3, view: "suggested" as const }, album: 4, oldest: true, editing: 9 };
+    const f = { from: "2019-01-01", to: "2019-12-31", prefixes: ["/trips"], tags: ["dog", "album_3"], people: [3, 5], mode: "any" as const, q: " beach ", in: "path" as const, sort: "exif_original", excluded: true, box: [-122.5, 37.7, -122.3, 37.9] as [number, number, number, number], smart: [{ id: 3, view: "likely" as const }, { id: 5, view: "yes" as const }], album: 4, oldest: true, editing: 9 };
     const { filters, photo } = parseSearch(browseUrl("/", PHOTOS, f, false, 12).split("?")[1], PHOTOS);
     expect(filters).toEqual({ ...f, q: "beach" });
     expect(photo).toBe(12);
@@ -213,5 +213,19 @@ describe("date sources", () => {
       expect(SORTS.some(([k]) => k === (s === "modified" ? "added" : s)), s).toBe(true);
     }
     expect(SORTS.every(([, label]) => label)).toBe(true);
+  });
+});
+
+describe("smart tags in a filter", () => {
+  const two = [{ id: 3, view: "likely" as const }, { id: 5, view: "yes" as const }];
+  it("repeat in the URL and the API, each smart tag once, and count as filters", () => {
+    expect(browseUrl("/", PHOTOS, { ...noFilters, smart: two }, false)).toBe("/?smart=3%3Alikely&smart=5%3Ayes");
+    expect(new URLSearchParams(apiQuery({ ...noFilters, smart: two })).getAll("smart")).toEqual(["3:likely", "5:yes"]);
+    expect(parseSearch("?smart=3:likely&smart=5&smart=3:yes&smart=x&smart=4:maybe", PHOTOS).filters.smart).toEqual(two);
+    expect(hasFilters({ ...noFilters, smart: two })).toBe(true);
+  });
+  it("are kept by an album's stored filter, both ways", () => {
+    expect(storedFilter({ ...noFilters, smart: two, oldest: true })).toBe("smart=3%3Alikely&smart=5%3Ayes");
+    expect(filtersOf(storedFilter({ ...noFilters, tags: ["dog"], smart: two }))).toEqual({ ...noFilters, tags: ["dog"], smart: two });
   });
 });

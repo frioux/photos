@@ -170,11 +170,16 @@ export interface PhotoFilter {
   album?: number | null;
   // "asc" lists oldest first, by the sort key and then the id; anything else, newest first.
   order?: string | null;
-  // One smart tag's photos (see smart.ts): those marked yes or no, or those its classifier suggests and nobody has marked
-  // for it. A list of suggestions is ordered by score, likeliest first, whatever `sort` and `order` say (`from` and `to`
-  // still bound the sort's date). A smart tag that is not there keeps nothing.
-  smart?: { id: number; view: SmartView } | null;
+  // Smart tags' photos (see smart.ts), a photo needing to be in every one: those marked yes or no, those the classifier
+  // suggests and nobody has marked for it, or ("likely") those marked yes or suggested. A list of one smart tag's
+  // suggestions alone is ordered by score, likeliest first, whatever `sort` and `order` say (`from` and `to` still bound
+  // the sort's date); any other keeps the list's order, as does one in an album's filter. A smart tag that is not there
+  // keeps nothing.
+  smart?: { id: number; view: SmartView }[] | null;
 }
+
+// The smart tag whose scores order the list: that of the only `smart`, when its view is the suggestions.
+const ranking = (smart: PhotoFilter["smart"]): number | null => (smart?.length === 1 && smart[0].view === "suggested" ? smart[0].id : null);
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
 type Stage = "sync" | "trash" | "delete" | "thumb" | "meta";
@@ -1230,7 +1235,9 @@ export class Library extends DurableObject<Env> {
   private albumFilter(v: unknown): string {
     if (typeof v !== "string") throw new Error("invalid filter: expected query parameters");
     const filter = canonicalFilter(v);
-    if (!this.photoFilter(filterConditions(new URLSearchParams(filter)))) throw new Error("invalid filter: no words to look for");
+    const conditions = filterConditions(new URLSearchParams(filter));
+    if (conditions.smart?.some((s) => !this.smart.exists(s.id))) throw new Error("invalid filter: no such smart tag");
+    if (!this.photoFilter(conditions)) throw new Error("invalid filter: no words to look for");
     return filter;
   }
 
@@ -2248,13 +2255,21 @@ export class Library extends DurableObject<Env> {
       where.push(`${key} ${op} ?`);
       args.push(value);
     }
-    if (opts.smart) {
-      const { id, view } = opts.smart;
+    if (opts.smart && opts.smart.length > TAG_FILTER_MAX) throw new Error("invalid smart");
+    for (const { id, view } of opts.smart ?? []) {
       if (!Number.isInteger(id) || id < 1) throw new Error("invalid smart");
       if (!this.smart.exists(id)) return null;
       if (view === "suggested") {
         where.push("photos.id IN (SELECT photo_id FROM smart_scores WHERE smart_id = ?)", unmarked(id));
         args.push(id);
+      } else if (view === "likely") {
+        // The yes marks and the scores are each read once, from their indexes, into one set. A score may be older than
+        // a "no", so those are taken out.
+        where.push(
+          "photos.id IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0 UNION ALL SELECT photo_id FROM smart_scores WHERE smart_id = ?)",
+          "photos.id NOT IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)",
+        );
+        args.push(smartYesTag(id), id, smartNoTag(id));
       } else {
         where.push("photos.id IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)");
         args.push(view === "yes" ? smartYesTag(id) : smartNoTag(id));
@@ -2296,7 +2311,7 @@ export class Library extends DurableObject<Env> {
     const { key, asc } = f;
     // Past the cursor: later in the order, which is smaller going down and larger going up. Either way it reads the
     // photos_* index of the key backwards or forwards.
-    const suggested = opts.smart?.view === "suggested" ? opts.smart.id : null;
+    const suggested = ranking(opts.smart);
     const by = suggested === null ? key : "s.score";
     const from = suggested === null ? "photos" : "smart_scores s CROSS JOIN photos ON photos.id = s.photo_id";
     // The id of the row read, so that the index of the order serves the tie too.
@@ -2321,7 +2336,39 @@ export class Library extends DurableObject<Env> {
     );
     const photos = rows.slice(0, opts.limit).map(toPhoto);
     const last = rows[photos.length - 1];
+    this.markSuggested(photos, [...(opts.smart ?? []), ...this.albumSmart(opts.album)]);
     return { photos, nextCursor: rows.length > opts.limit && last ? `${last.ranked}~${last.id}` : null };
+  }
+
+  // The smart tags' views in an album's stored filter.
+  private albumSmart(album: number | null | undefined): NonNullable<PhotoFilter["smart"]> {
+    const stored = album == null ? undefined : (this.rows("SELECT filter FROM albums WHERE id = ?", album)[0]?.filter as string | undefined);
+    return stored === undefined ? [] : (filterConditions(new URLSearchParams(stored)).smart ?? []);
+  }
+
+  // Says of each photo of a page for which of the smart tags, filtered to their suggestions (with or without the yes
+  // answers), it is a suggestion: scored for it and not answered either way. (A photo added to an album by hand may be
+  // neither a suggestion nor a yes, and is not said to be one.)
+  private markSuggested(photos: PhotoRow[], smart: NonNullable<PhotoFilter["smart"]>): void {
+    const asked = [...new Set(smart.filter((s) => s.view === "likely" || s.view === "suggested").map((s) => s.id))];
+    if (!asked.length || !photos.length) return;
+    const ids = JSON.stringify(photos.map((p) => p.id));
+    const key = (smartId: number, photo: number) => `${smartId} ${photo}`;
+    const scored = new Set(
+      this.rows("SELECT smart_id, photo_id FROM smart_scores WHERE photo_id IN (SELECT value FROM json_each(?))", ids)
+        .map((r) => key(r.smart_id as number, r.photo_id as number)),
+    );
+    // (`+tag` reads each photo's own tags, rather than every photo marked under those.)
+    const marked = new Set(
+      this.rows(
+        "SELECT photo_id, tag FROM photo_tags WHERE photo_id IN (SELECT value FROM json_each(?)) AND removed = 0 AND +tag IN (SELECT value FROM json_each(?))",
+        ids, JSON.stringify(asked.flatMap((id) => [smartYesTag(id), smartNoTag(id)])),
+      ).map((r) => key(smartTagId(r.tag as string)!, r.photo_id as number)),
+    );
+    for (const p of photos) {
+      const only = asked.filter((id) => scored.has(key(id, p.id)) && !marked.has(key(id, p.id)));
+      if (only.length) p.suggestedFor = only;
+    }
   }
 
   // The photos the filter keeps that have a position, in the grid of a zoom level (squares of 360 / 2^(zoom+2) degrees,

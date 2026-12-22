@@ -325,10 +325,21 @@ details > summary { cursor: pointer; min-height: 44px; display: flex; align-item
 }
 button.smartchip[aria-pressed="true"] { background: var(--smart-fill); border-color: var(--smart-fill); color: #fff; }
 button.smartchip[aria-pressed="true"] .sparkle { color: #fff; }
-.chip.smart { border: 2px solid var(--smart); border-radius: 6px; min-height: 48px; max-width: 100%; }
+.chip.smart { border: 2px solid var(--smart); border-radius: 6px; min-height: 48px; max-width: 100%; background: var(--smart-tint); }
 .chip.smart .chip-body { min-height: 44px; }
-.chip.smart .chip-body > .words { flex: none; }
 .chip.smart .chip-x { min-width: 44px; min-height: 44px; }
+/* The name over what of it is included, so that a long name has the chip's width. */
+.chip-body > .smarttext { display: flex; flex-direction: column; align-items: flex-start; font-weight: 600; line-height: 1.25; }
+.smarttext .smartname { max-width: 100%; }
+.smarttext .words { font-size: 12px; font-weight: 400; white-space: nowrap; }
+/* The smart tags in "+ Filter", apart from the tags and everything else. */
+.smartadd { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 2px solid var(--smart); }
+.smartadd h2 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; color: var(--smart); }
+.smartconds { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+/* Read, not tapped: a bar down the side rather than the chip's box. */
+.smartconds li { display: flex; flex-direction: column; max-width: 100%; min-width: 0; padding: 2px 10px; border-left: 4px solid var(--smart); background: var(--smart-tint); font-weight: 600; }
+.smartconds .words { font-size: 12px; font-weight: 400; }
+.albumsmart { display: flex; flex-direction: column; gap: 4px; }
 
 .smartcard { display: flex; flex-direction: column; gap: 10px; flex: none; padding: 14px; border-radius: 8px; background: var(--card); border-left: 4px solid var(--smart); }
 .smartcard .open { display: flex; flex-direction: column; gap: 4px; min-height: 44px; color: inherit; text-decoration: none; }
@@ -399,6 +410,11 @@ button.smartchip[aria-pressed="true"] .sparkle { color: #fff; }
   color: #fff; font-size: 16px; font-weight: 800; line-height: 22px; text-align: center;
 }
 .tile .answered.no { background: #fff; color: var(--smart-fill); border-color: var(--smart-fill); }
+/* A suggestion nobody has answered: dashed like the lightbox's, and no tick. */
+.tile .maybe {
+  position: absolute; top: 4px; left: 4px; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; border-radius: 5px;
+  border: 2px dashed #6d28d9; background: rgba(255, 255, 255, 0.92); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.92); color: #6d28d9; font-size: 16px;
+}
 
 /* The lightbox is dark whatever the page is. */
 .lightbox { --smart: #bda4ff; --smart-tint: #241d38; }
