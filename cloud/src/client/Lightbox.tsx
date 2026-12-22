@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { ClutterMark, FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
+import type { SmartMark, FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
 import { ChooseAlbum } from "./AlbumPicker";
 import { addToAlbum, forgetAlbums, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
@@ -10,7 +10,7 @@ import { offerRestore } from "./merge";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople, thumbUrl } from "./people";
 import { browseUrl, DATE_LABELS, noFilters, PHOTOS, withTag } from "./filters";
-import { changeTags, markClutter } from "./tags";
+import { changeTags, markSmart, useSmartTags } from "./tags";
 import { TagList } from "./TagPicker";
 import { go, navigate } from "./router";
 
@@ -239,8 +239,8 @@ export function Lightbox(props: {
   // Told when photos leave the list from here (put in the bin, or marked where `marksLeave`), so that the grid behind
   // leaves them out.
   onRemoved?: (ids: number[]) => void;
-  // The list is one that a marked photo leaves (the guesses at clutter).
-  marksLeave?: boolean;
+  // Whether a photo given this mark for this smart tag leaves the list.
+  marksLeave?: (id: number, mark: SmartMark) => boolean;
   onMove: (id: number) => void;
   // A tag was tapped: show the photos that have it.
   onTag: (tag: string) => void;
@@ -268,6 +268,7 @@ export function Lightbox(props: {
   const [tagging, setTagging] = useState(false);
   const [tagError, setTagError] = useState("");
   const [markError, setMarkError] = useState("");
+  const smartTags = useSmartTags();
   const [albuming, setAlbuming] = useState(false);
   const [albumError, setAlbumError] = useState("");
   const [coverSet, setCoverSet] = useState(false);
@@ -329,24 +330,24 @@ export function Lightbox(props: {
     if (done.length) (setReload((n) => n + 1), onChanged?.());
   };
 
-  // Marks this photo as clutter or not (pressing the pressed one takes the mark off). Shown at once; a failure reads the
+  // Marks this photo for a smart tag (pressing the pressed one takes the mark off). Shown at once; a failure reads the
   // photo again. The grid behind is told, for a list filtered by the mark.
   // Where a marked photo leaves the list, this moves on as after a delete.
   const marking = useRef(false);
   const current = useRef(id);
   current.current = id;
-  const mark = async (to: ClutterMark) => {
+  const mark = async (tag: { id: number; name: string }, to: SmartMark) => {
     if (marking.current) return;
     marking.current = true;
     setMarkError("");
-    setDetail((d) => d && { ...d, clutter: to });
+    setDetail((d) => d && { ...d, smart: [...d.smart.filter((t) => t.id !== tag.id), { id: tag.id, name: tag.name, mark: to, score: null }] });
     const onward = next ?? prev;
-    const { done, error } = await markClutter([id], to);
+    const { done, error } = await markSmart([id], tag.id, to);
     marking.current = false;
     if (error) (setMarkError(error), setReload((n) => n + 1));
     if (!done.length) return;
     onChanged?.();
-    if (!props.marksLeave || to === null) return;
+    if (!props.marksLeave?.(tag.id, to)) return;
     onRemoved?.(done);
     // Unless the viewer moved on while it was being saved.
     if (current.current !== id) return;
@@ -554,16 +555,20 @@ export function Lightbox(props: {
               </div>
             )}
             {tagError && <p class="error">{tagError}</p>}
-            {edit && (
-              <div class="marks" role="group" aria-label="Clutter mark">
-                {(["yes", "no"] as const).map((m) => (
-                  <button key={m} class="btn small" aria-pressed={detail.clutter === m} onClick={() => void mark(detail.clutter === m ? null : m)}>
-                    {m === "yes" ? "Clutter" : "Not clutter"}
-                  </button>
-                ))}
-                {detail.clutter === null && detail.clutterScore !== null && <span class="muted">Looks like clutter ({Math.round(detail.clutterScore * 100)}%)</span>}
-              </div>
-            )}
+            {edit &&
+              smartTags.map((t) => {
+                const of = detail.smart.find((s) => s.id === t.id);
+                return (
+                  <div key={t.id} class="marks" role="group" aria-label={`${t.name} mark`}>
+                    {(["yes", "no"] as const).map((m) => (
+                      <button key={m} class="btn small" aria-pressed={of?.mark === m} onClick={() => void mark(t, of?.mark === m ? null : m)}>
+                        {m === "yes" ? t.name : `Not ${t.name.toLowerCase()}`}
+                      </button>
+                    ))}
+                    {of && of.score !== null && <span class="muted">Looks like {t.name.toLowerCase()} ({Math.round(of.score * 100)}%)</span>}
+                  </div>
+                );
+              })}
             {markError && <p class="error">{markError}</p>}
             {(detail.albums.length > 0 || detail.hiddenFrom.length > 0 || edit) && (
               <div class="links">

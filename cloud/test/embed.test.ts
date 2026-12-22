@@ -3,13 +3,16 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Status } from "../src/shared/types";
 import { toBase64 } from "../src/worker/faces";
 import type { Library } from "../src/worker/library";
+import { markedEmbeds } from "../src/worker/work";
 import { call, file, J, libraryRows, libraryStub, reset, signIn } from "./helpers";
-import { err, ok, photoRow, seed } from "./runner-helpers";
+import { err, ok, photoRow, seed, smartTag } from "./runner-helpers";
 
 let ed: { cookie: string; id: string };
+let tag: number;
 beforeEach(async () => {
   await reset();
   ed = await signIn("Ed", "editor");
+  tag = await smartTag(ed.cookie);
 });
 
 const MODEL = "siglip2_base@test";
@@ -18,7 +21,7 @@ const vector = (axis: number, length = 768) => {
   v[axis] = 1;
   return toBase64(v.buffer);
 };
-const mark = (ids: number[], to: "yes" | "no") => call("POST", "/api/photos/clutter", { ids, mark: to }, ed.cookie);
+const mark = (ids: number[], to: "yes" | "no") => call("POST", `/api/smart/${tag}/marks`, { ids, mark: to }, ed.cookie);
 const status = async () => (await J(await call("GET", "/api/status", undefined, ed.cookie))) as Status;
 const claim = async (limit = 10) => (await ok("Claim", { kinds: ["embed"], limit })).items as { photo_id: number; attempt: number; version: string }[];
 const finish = (item: object, embedding = vector(0)) => ({ kind: "embed", model: MODEL, embedding, ...item });
@@ -26,7 +29,9 @@ const embed = async (axis = 0) => {
   for (const { photo_id, attempt, version } of await claim()) await ok("Finish", finish({ photo_id, attempt, version }, vector(axis)));
 };
 const embeddings = () => libraryRows<{ photo_id: number; model: string; bytes: number }>("SELECT photo_id, model, length(embedding) AS bytes FROM photo_embeddings ORDER BY photo_id");
-const examples = () => libraryRows<{ mark: string; model: string; bytes: number; content_hash: string; kept_at: string }>("SELECT mark, model, length(embedding) AS bytes, content_hash, kept_at FROM clutter_examples ORDER BY id");
+const examples = () => libraryRows<{ mark: string; model: string; bytes: number; content_hash: string; kept_at: string }>("SELECT mark, model, length(embedding) AS bytes, content_hash, kept_at FROM smart_examples ORDER BY id");
+
+const counts = async () => (await status()).smart[0];
 
 // A page of the listing as the sync applies it; one that ends a listing also purges what was deleted over a week ago.
 const sync = (entries: unknown[]) =>
@@ -96,7 +101,7 @@ describe("image embeddings", () => {
     expect(await embeddings()).toEqual([]);
     const kept = { model: MODEL, bytes: 3072, kept_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/) };
     expect(await examples()).toEqual([{ mark: "yes", content_hash: "h-yes", ...kept }, { mark: "no", content_hash: "h-no", ...kept }]);
-    expect((await status()).clutter).toMatchObject({ yes: 0, no: 0, kept: 2, waiting: 0 });
+    expect(await counts()).toMatchObject({ yes: 0, no: 0, kept: 2, waiting: 0 });
   });
 
   it("are made of a marked photo that is in the bin or deleted, so its example is kept", async () => {
@@ -106,7 +111,7 @@ describe("image embeddings", () => {
     await mark([a, b], "yes");
     await libraryRows(`UPDATE photos SET trashed_at = '2026-01-01T00:00:00.000Z' WHERE id IN (${a}, ${c})`);
     await libraryRows(`UPDATE photos SET deleted_at = '2026-01-01T00:00:00.000Z' WHERE id = ${b}`);
-    expect((await status()).clutter.waiting).toBe(2);
+    expect((await counts()).waiting).toBe(2);
     // The unmarked one in the bin is not handed out.
     const items = await claim();
     expect(items.map((i) => i.photo_id)).toEqual([a, b]);
@@ -115,15 +120,43 @@ describe("image embeddings", () => {
     expect((await examples()).map((e) => e.mark)).toEqual(["yes", "yes"]);
   });
 
+  it("are claimed once, first, when marked for several smart tags", async () => {
+    const other = await smartTag(ed.cookie, "Dogs");
+    const a = await seed("a");
+    const b = await seed("b");
+    await mark([b], "yes");
+    await call("POST", `/api/smart/${other}/marks`, { ids: [b], mark: "no" }, ed.cookie);
+    expect((await claim(1)).map((i) => i.photo_id)).toEqual([b]);
+    expect((await claim()).map((i) => i.photo_id)).toEqual([a]);
+  });
+
+  it("finds the marked ones from the marks, not by reading every tag or the queue", async () => {
+    const plan = (await libraryRows<{ detail: string }>(`EXPLAIN QUERY PLAN SELECT id ${markedEmbeds("embed_after <= 0")} ORDER BY embed_after, id LIMIT 10`)).map((r) => r.detail).join("; ");
+    expect(plan).toContain("photo_tags_tag");
+    expect(plan).not.toContain("SCAN photos");
+    expect(plan).not.toContain("SCAN photo_tags");
+  });
+
+  it("are kept for each smart tag a purged photo was marked for", async () => {
+    const other = await smartTag(ed.cookie, "Dogs");
+    const a = await seed("a");
+    await embed();
+    await mark([a], "yes");
+    await call("POST", `/api/smart/${other}/marks`, { ids: [a], mark: "no" }, ed.cookie);
+    await purge([a]);
+    expect(await libraryRows("SELECT smart_id, mark FROM smart_examples ORDER BY smart_id")).toEqual([{ smart_id: tag, mark: "yes" }, { smart_id: other, mark: "no" }]);
+    expect((await status()).smart.map((t) => [t.name, t.kept])).toEqual([["Clutter", 1], ["Dogs", 1]]);
+  });
+
   it("are counted, with the marked photos that still wait", async () => {
     const a = await seed("a");
     await seed("b");
     const v = await seed("v", { kind: "video" });
     await mark([a, v], "yes");
-    expect(await status()).toMatchObject({ embed: { pending: 2 }, queues: { embed: { ready: 2, leased: 0, waiting: 0, failed: 0 } }, clutter: { yes: 2, no: 0, kept: 0, waiting: 1 } });
+    expect(await status()).toMatchObject({ embed: { pending: 2 }, queues: { embed: { ready: 2, leased: 0, waiting: 0, failed: 0 } }, smart: [{ yes: 2, no: 0, kept: 0, waiting: 1 }] });
     const [{ photo_id, attempt, version }] = await claim(1);
     await ok("Finish", finish({ photo_id, attempt, version }));
-    expect(await status()).toMatchObject({ embed: { pending: 1, done: 1 }, queues: { embed: { ready: 1 } }, clutter: { waiting: 0 } });
+    expect(await status()).toMatchObject({ embed: { pending: 1, done: 1 }, queues: { embed: { ready: 1 } }, smart: [{ waiting: 0 }] });
   });
 
   it("fail like the other kinds, and are retried", async () => {

@@ -1,9 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
-  ClutterMark,
   Album, AlbumsResponse, Box, BulkRebuildResult, Change, MapCell, MapResponse, TrashedPhoto, TrashListResponse, MergeResult, MixedPerson, RebuildResult, FaceCorrectionResult, MergeSuggestion, SimilarPerson, FolderEntry, FoldersResponse, TvPhoto, TvPhotosResponse, TvSource, SearchExcludesResponse, FacesResponse, PeopleResponse, PersonFace, PersonPictures, PersonSummary, PhotoAlbumRef, PhotoDetail, PhotoRow, PhotosResponse,
-  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState, FaceBoxes } from "../shared/types";
-import { CLUTTER_NO, CLUTTER_YES, hiddenTag, NO_THUMBNAIL } from "../shared/types";
+  Rate, RpcResponse, RunnerReport, RunnerStatus, Status, TagsResponse, WakerStatus, WorkState, FaceBoxes,
+  SmartMark,
+  SmartTag,
+  SmartTagsResponse,
+  SmartView,
+} from "../shared/types";
+import { hiddenTag, NO_THUMBNAIL, smartNoTag, smartTagId, smartYesTag } from "../shared/types";
 import {
   ApiFailure, authorizeUrl, CursorReset, DeleteRefused, decryptSecret, Dropbox, encryptSecret, exchangeCode, LinkRevoked, newVerifier, RateLimited,
   ResponseTooLarge, WriteScopeMissing,
@@ -15,8 +19,8 @@ import { base64url, type Env, oneLine } from "./http";
 import { completeOrder, DATE_COLUMN, DATE_SOURCES, dateFromName, DAY, derived, deriveDate, plausible } from "./capture";
 import { type Chunk, type ExifDates, exifDates } from "./exif";
 import { ALBUM_SCHEMA, albumTag, canonicalFilter, DESCRIPTION_MAX, filterConditions, NAME_MAX, simpleFilter, suppressTag } from "./albums";
+import { moveClutter, Smart, SMART_SCHEMA, unmarked } from "./smart";
 import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COLUMNS, thumbnailFailed } from "./captions";
-import { Clutter, CLUTTER_SCHEMA, UNMARKED } from "./clutter";
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
@@ -166,9 +170,10 @@ export interface PhotoFilter {
   album?: number | null;
   // "asc" lists oldest first, by the sort key and then the id; anything else, newest first.
   order?: string | null;
-  // Only the photos the classifier suggests as clutter and nobody has marked (see clutter.ts). The photo list is then
-  // ordered by score, likeliest first, whatever `sort` and `order` say (`from` and `to` still bound the sort's date).
-  clutter?: boolean;
+  // One smart tag's photos (see smart.ts): those marked yes or no, or those its classifier suggests and nobody has marked
+  // for it. A list of suggestions is ordered by score, likeliest first, whatever `sort` and `order` say (`from` and `to`
+  // still bound the sort's date). A smart tag that is not there keeps nothing.
+  smart?: { id: number; view: SmartView } | null;
 }
 
 interface Bucket { minute: number; photos: number; calls: number; dropboxMs: number; puts: number; r2Ms: number }
@@ -205,7 +210,7 @@ export class Library extends DurableObject<Env> {
   private faces = new FaceStore(this.db());
   private work = new Work(this.db(), this.env.BUCKET, this.faces);
   private merging = new Merging(this.db(), this.faces);
-  private clutter = new Clutter(this.db(), () => this.unlisted());
+  private smart = new Smart(this.db(), () => this.unlisted());
   private captions = new Captions(this.db(), this.env.BUCKET, () => this.env.ANTHROPIC_API_KEY);
   // Set when work the runner could do appeared; the end of the alarm (or the call) tells the runner's socket.
   private runnerWork = false;
@@ -367,7 +372,6 @@ export class Library extends DurableObject<Env> {
         const index = this.rows("SELECT sql FROM sqlite_master WHERE name = ?", name)[0];
         if (index && !String(index.sql).includes(column)) this.sql.exec(`DROP INDEX ${name}`);
       }
-      const hadClutter = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'clutter_model'").length > 0;
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
       const hadTags = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_tags'").length > 0;
@@ -399,7 +403,7 @@ export class Library extends DurableObject<Env> {
         ${CAPTION_SCHEMA}
         ${ALBUM_SCHEMA}
         ${EMBED_SCHEMA}
-        ${CLUTTER_SCHEMA}
+        ${SMART_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
       // The photos whose thumbnail failed before the triggers were there to tag them.
@@ -421,11 +425,8 @@ export class Library extends DurableObject<Env> {
       if (!hadText && top !== null) this.setState("fts_backfill", JSON.stringify({ at: 0, max: top }));
       if (!hadTags && top !== null) this.setState("tags_backfill", JSON.stringify({ at: 0, max: top }));
       if ((!hadText || !hadTags) && top !== null) await this.wake();
-      // Marks made before there was a classifier train its first model.
-      if (!hadClutter && this.rows("SELECT 1 FROM photo_tags WHERE tag IN (?, ?) AND removed = 0 LIMIT 1", CLUTTER_YES, CLUTTER_NO).length) {
-        this.clutter.touch();
-        await this.wake();
-      }
+      // The classifier of clutter becomes a smart tag, all at once or not at all.
+      if (this.ctx.storage.transactionSync(() => moveClutter(this.db()))) await this.wake();
     });
   }
 
@@ -602,7 +603,7 @@ export class Library extends DurableObject<Env> {
       delay = Math.max(delay, 60_000);
     }
     try {
-      this.clutter.step();
+      this.smart.step();
     } catch (e) {
       console.error(e);
       delay = Math.max(delay, 60_000);
@@ -617,7 +618,7 @@ export class Library extends DurableObject<Env> {
   // (Retry-After, back-off) is remembered so `wake` leaves it alone, and holds back the work but not the look.
   private async arm(delay: number): Promise<void> {
     const times: number[] = [];
-    const wanted = [this.nextWorkAt(), this.captions.nextAt(), this.clutter.nextAt()].filter((x): x is number => x !== null);
+    const wanted = [this.nextWorkAt(), this.captions.nextAt(), this.smart.nextAt()].filter((x): x is number => x !== null);
     if (wanted.length) {
       if (delay > 0) this.setState("wait_until", Date.now() + delay);
       times.push(Math.max(Math.min(...wanted), Date.now() + delay, Number(this.getState("wait_until")) || 0));
@@ -1138,8 +1139,9 @@ export class Library extends DurableObject<Env> {
       refreshTags(this.db(), found);
       return { ids: found };
     });
-    // A mark set or taken off changes what the classifier learns from.
-    if (done.ids.length && [...add, ...remove].some((t) => t === CLUTTER_YES || t === CLUTTER_NO) && this.clutter.touch()) void this.arm(0);
+    // A mark set or taken off changes what its smart tag learns from.
+    const marked = [...add, ...remove].map(smartTagId).filter((id) => id !== null);
+    if (done.ids.length && marked.length && this.smart.touch(marked)) void this.arm(0);
     return done;
   }
 
@@ -1155,6 +1157,30 @@ export class Library extends DurableObject<Env> {
       prefix, `${prefix}\u{10FFFF}`, TAGS_LISTED,
     );
     return { tags: rows.map((r) => ({ tag: r.tag as string, photos: r.n as number })) };
+  }
+
+  // ---- smart tags ----
+  smartTags(): SmartTagsResponse {
+    return { smart: this.smart.list() };
+  }
+
+  createSmartTag(name: unknown, description: unknown): SmartTag {
+    return this.smart.create(name, description);
+  }
+
+  patchSmartTag(id: number, name: unknown, description: unknown): SmartTag {
+    return this.smart.patch(id, name, description);
+  }
+
+  deleteSmartTag(id: number): boolean {
+    return this.smart.delete(id);
+  }
+
+  // Marks photos for a smart tag as yes or no, or takes the mark off (ids as for tagPhotos).
+  markSmart(id: number, ids: unknown, mark: SmartMark): { ids: number[] } {
+    if (!this.smart.exists(id)) throw new Error("not found: smart tag");
+    const add = mark === "yes" ? [smartYesTag(id)] : mark === "no" ? [smartNoTag(id)] : [];
+    return this.tagPhotos(ids, add, [smartYesTag(id), smartNoTag(id)].filter((t) => !add.includes(t)));
   }
 
   // ---- albums ----
@@ -1559,8 +1585,8 @@ export class Library extends DurableObject<Env> {
       this.sql.exec("DELETE FROM search_excludes");
       for (const p of next) this.sql.exec("INSERT INTO search_excludes (prefix) VALUES (?)", p);
     });
-    // What the classifier suggests leaves these out, so it looks again.
-    if (this.clutter.touch()) void this.arm(0);
+    // What the classifiers suggest leaves these out, so they look again.
+    if (this.smart.touch()) void this.arm(0);
     return this.searchExcludes();
   }
 
@@ -1609,7 +1635,7 @@ export class Library extends DurableObject<Env> {
     Extend: (a) => this.work.extend(a),
     Finish: async (a) => {
       const r = await this.work.finish(a);
-      if (a.kind === "embed" && this.clutter.embedded(int(a.photo_id, "photo_id"))) await this.arm(0);
+      if (a.kind === "embed" && this.smart.embedded(int(a.photo_id, "photo_id"))) await this.arm(0);
       if (a.kind === "render") {
         this.runnerWork = true; // faces can be claimed now
         if (this.captions.enabled()) await this.wake(); // and a caption can be asked for
@@ -2063,7 +2089,7 @@ export class Library extends DurableObject<Env> {
       trash: { pending: this.pendingTrash(), canDelete: this.canDelete(), error: this.trashError() },
       thumbs: counts.thumbs,
       noThumbnail: this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, NO_THUMBNAIL)[0].n as number,
-      clutter: this.clutterStatus(),
+      smart: this.smart.list(),
       embed: counts.embed,
       meta: counts.meta,
       dates,
@@ -2222,7 +2248,18 @@ export class Library extends DurableObject<Env> {
       where.push(`${key} ${op} ?`);
       args.push(value);
     }
-    if (opts.clutter) where.push("photos.id IN (SELECT photo_id FROM clutter_scores)", UNMARKED);
+    if (opts.smart) {
+      const { id, view } = opts.smart;
+      if (!Number.isInteger(id) || id < 1) throw new Error("invalid smart");
+      if (!this.smart.exists(id)) return null;
+      if (view === "suggested") {
+        where.push("photos.id IN (SELECT photo_id FROM smart_scores WHERE smart_id = ?)", unmarked(id));
+        args.push(id);
+      } else {
+        where.push("photos.id IN (SELECT photo_id FROM photo_tags WHERE tag = ? AND removed = 0)");
+        args.push(view === "yes" ? smartYesTag(id) : smartNoTag(id));
+      }
+    }
     if (opts.tags?.length) {
       const tags = [...new Set(opts.tags)];
       if (tags.length > TAG_FILTER_MAX || tags.some((t) => typeof t !== "string" || !t || t.length > TAG_MAX)) throw new Error("invalid tags");
@@ -2251,28 +2288,35 @@ export class Library extends DurableObject<Env> {
     return { photos: { where: where.join(" AND "), args }, key, asc: opts.order === "asc" };
   }
 
-  // The plain timeline: newest first (or oldest, see `order`) by the sort key, then id, in keyset pages. Suggestions of
-  // clutter are by score instead, the highest first, and their cursor holds the score.
+  // The plain timeline: newest first (or oldest, see `order`) by the sort key, then id, in keyset pages. A smart tag's
+  // suggestions are by score instead, the highest first, and their cursor holds the score.
   listPhotos(opts: PhotoFilter & { cursor: string | null; limit: number }): PhotosResponse {
     const f = this.photoFilter(opts);
     if (!f) return { photos: [], nextCursor: null };
     const { key, asc } = f;
     // Past the cursor: later in the order, which is smaller going down and larger going up. Either way it reads the
     // photos_* index of the key backwards or forwards.
-    const by = opts.clutter ? "s.score" : key;
-    const from = opts.clutter ? "clutter_scores s CROSS JOIN photos ON photos.id = s.photo_id" : "photos";
-    const [after, dir] = asc && !opts.clutter ? [">", "ASC"] : ["<", "DESC"];
+    const suggested = opts.smart?.view === "suggested" ? opts.smart.id : null;
+    const by = suggested === null ? key : "s.score";
+    const from = suggested === null ? "photos" : "smart_scores s CROSS JOIN photos ON photos.id = s.photo_id";
+    // The id of the row read, so that the index of the order serves the tie too.
+    const tie = suggested === null ? "photos.id" : "s.photo_id";
+    const [after, dir] = asc && suggested === null ? [">", "ASC"] : ["<", "DESC"];
     let where = f.photos.where;
     const args = [...f.photos.args];
+    if (suggested !== null) {
+      where += " AND s.smart_id = ?";
+      args.push(suggested);
+    }
     if (opts.cursor) {
       const m = /^(.+)~(\d+)$/.exec(opts.cursor);
       if (!m) throw new Error("invalid cursor");
-      where += ` AND (${by} ${after} ? OR (${by} = ? AND photos.id ${after} ?))`;
-      const value = opts.clutter ? Number(m[1]) : m[1];
+      where += ` AND (${by} ${after} ? OR (${by} = ? AND ${tie} ${after} ?))`;
+      const value = suggested === null ? m[1] : Number(m[1]);
       args.push(value, value, Number(m[2]));
     }
     const rows = this.rows(
-      `SELECT photos.*, ${key} AS sort_at, ${by} AS ranked FROM ${from} WHERE ${where} ORDER BY ${by} ${dir}, photos.id ${dir} LIMIT ?`,
+      `SELECT photos.*, ${key} AS sort_at, ${by} AS ranked FROM ${from} WHERE ${where} ORDER BY ${by} ${dir}, ${tie} ${dir} LIMIT ?`,
       ...args, opts.limit + 1,
     );
     const photos = rows.slice(0, opts.limit).map(toPhoto);
@@ -2445,31 +2489,9 @@ export class Library extends DurableObject<Env> {
       tags: r.tags ? (JSON.parse(r.tags as string) as string[]) : [],
       albums: this.albumRefs("album_", id),
       hiddenFrom: this.albumRefs("suppress_", id),
-      clutter: this.clutterMark(id),
-      clutterScore: this.clutter.score(id),
+      smart: this.smart.ofPhoto(id),
       inAlbum: this.inAlbum(id, album),
       faces: this.faces.photoFaces(id),
-    };
-  }
-
-  private clutterMark(photo: number): ClutterMark {
-    const tag = this.rows("SELECT tag FROM photo_tags WHERE photo_id = ? AND tag IN (?, ?) AND removed = 0", photo, CLUTTER_YES, CLUTTER_NO)[0]?.tag;
-    return tag === CLUTTER_YES ? "yes" : tag === CLUTTER_NO ? "no" : null;
-  }
-
-  // How many shown photos are marked each way, how many examples are kept from purged photos, how many marked photos
-  // (not videos, which get none) still wait for their embedding, and what the classifier has made of them, for the status
-  // screen and the screen of its suggestions.
-  clutterStatus(): Status["clutter"] {
-    const count = (tag: string, where = SHOWN) =>
-      this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${where}`, tag)[0].n as number;
-    // Also those deleted since: they are embedded until the purge (see markedEmbeds).
-    const waits = "kind = 'photo' AND embed_state = 'pending'";
-    return {
-      yes: count(CLUTTER_YES), no: count(CLUTTER_NO),
-      kept: this.rows("SELECT COUNT(*) AS n FROM clutter_examples")[0].n as number,
-      waiting: count(CLUTTER_YES, waits) + count(CLUTTER_NO, waits),
-      ...this.clutter.status(),
     };
   }
 

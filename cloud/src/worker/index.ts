@@ -2,7 +2,8 @@ import {
   authStatus, inviteInfo, loginOptions, loginVerify, logout, parseRole, passkeyOptions, passkeyVerify,
   registerOptions, registerVerify, requireDeviceOrUser, requireUser,
 } from "./auth";
-import { CLUTTER_NO, CLUTTER_YES, cleanTag } from "../shared/types";
+import { cleanTag } from "../shared/types";
+import type { SmartView } from "../shared/types";
 import { filterConditions } from "./albums";
 import { tellObjects } from "./build";
 import { Directory } from "./directory";
@@ -107,13 +108,16 @@ route("POST", "/api/status/retry", async (request, env) => {
 
 // The filter that photos, faces and people share, from the query string: the conditions an album stores (see
 // filterConditions) and `sort`, `order` ("asc" lists oldest first), `person`, `album` (one more filter: the album's own)
-// and `clutter` (1: the classifier's suggestions, likeliest first).
+// and `smart` ("<id>:yes", "<id>:no" or "<id>:suggested", the id alone meaning yes: see PhotoFilter).
 function photoFilter(q: URLSearchParams): PhotoFilter {
   const [person, album] = [q.get("person"), q.get("album")];
   if (person !== null && !/^[1-9]\d{0,14}$/.test(person)) throw fail(400, "person must be a person id");
   if (album !== null && !/^[1-9]\d{0,14}$/.test(album)) throw fail(400, "album must be an album id");
+  const smart = q.get("smart");
+  const m = smart === null ? null : /^([1-9]\d{0,14})(?::(yes|no|suggested))?$/.exec(smart);
+  if (smart !== null && !m) throw fail(400, "smart must be a smart tag id, with :yes, :no or :suggested");
   return {
-    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"), clutter: q.get("clutter") === "1",
+    ...filterConditions(q), sort: q.get("sort"), order: q.get("order"), smart: m && { id: Number(m[1]), view: (m[2] ?? "yes") as SmartView },
     person: person === null ? null : Number(person), album: album === null ? null : Number(album),
   };
 }
@@ -193,21 +197,38 @@ route("POST", "/api/photos/tags", async (request, env) => {
   return json(await library(env).tagPhotos(body.ids, add, remove));
 });
 
-// Marks photos as clutter or not, or takes the mark off (examples for a classifier). Whoever may tag may mark. Body:
-// { ids: [photoIds], mark: "yes" | "no" | null }, at most TRASH_IDS_MAX ids; the answer says which ids were changed.
-route("POST", "/api/photos/clutter", async (request, env) => {
+// Smart tags (see smart.ts): anyone signed in reads them, an editor or owner defines and teaches them. Body of a new one:
+// { name, description? }; a PATCH takes either. The marks are the examples its classifier learns from, body
+// { ids: [photoIds], mark: "yes" | "no" | null } with at most TRASH_IDS_MAX ids; the answer says which ids were changed.
+// What a smart tag suggests, and what is marked for it, are the lists with `smart=<id>:<view>`.
+route("GET", "/api/smart", async (request, env) => {
+  await requireUser(request, env);
+  return json(await library(env).smartTags());
+});
+
+route("POST", "/api/smart", async (request, env) => {
+  await requireUser(request, env, "editor");
+  const { name, description } = await readJson(request);
+  return json(await library(env).createSmartTag(name, description));
+});
+
+route("PATCH", "/api/smart/(\\d{1,15})", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  const { name, description } = await readJson(request);
+  return json(await library(env).patchSmartTag(Number(id), name, description));
+});
+
+route("DELETE", "/api/smart/(\\d{1,15})", async (request, env, [id]) => {
+  await requireUser(request, env, "editor");
+  if (!(await library(env).deleteSmartTag(Number(id)))) throw fail(404, "not found: smart tag");
+  return json({ ok: true });
+});
+
+route("POST", "/api/smart/(\\d{1,15})/marks", async (request, env, [id]) => {
   await requireUser(request, env, "editor");
   const { ids, mark } = await readJson(request);
   if (mark !== "yes" && mark !== "no" && mark !== null) throw fail(400, 'mark must be "yes", "no" or null');
-  const add = mark === "yes" ? [CLUTTER_YES] : mark === "no" ? [CLUTTER_NO] : [];
-  return json(await library(env).tagPhotos(ids, add, [CLUTTER_YES, CLUTTER_NO].filter((t) => !add.includes(t))));
-});
-
-// What the classifier of clutter has to say for itself: the marks it learns from, its model and what it suggests. The
-// suggestions themselves are the lists with `clutter=1`.
-route("GET", "/api/clutter", async (request, env) => {
-  await requireUser(request, env);
-  return json(await library(env).clutterStatus());
+  return json(await library(env).markSmart(Number(id), ids, mark));
 });
 
 // Albums: anyone signed in reads, an editor or owner writes. An album is a name and a stored filter (see albums.ts); a simple
@@ -380,7 +401,7 @@ route("GET", "/api/people", async (request, env) => {
   await requireUser(request, env);
   const q = new URL(request.url).searchParams;
   // Only these narrow the people; `mode`, `in` and `sort` alone change nothing.
-  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag", "album", "clutter"].some((name) => q.has(name));
+  const filtered = ["prefix", "from", "to", "people", "q", "person", "tag", "album", "smart"].some((name) => q.has(name));
   return json(await library(env).listPeople(q.get("hidden") === "1", filtered ? photoFilter(q) : null, q.get("excluded") === "1"));
 });
 

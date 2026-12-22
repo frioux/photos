@@ -1,21 +1,24 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { ClutterStatus, PhotoDetail, PhotosResponse } from "../src/shared/types";
-import { CLUTTER_QUIET, fit, probability, SUGGESTIONS_MAX } from "../src/worker/clutter";
+import type { PhotoDetail, PhotosResponse, SmartTag, SmartTagsResponse } from "../src/shared/types";
+import { fit, probability, SMART_QUIET, SUGGESTIONS_MAX } from "../src/worker/smart";
 import { toBase64 } from "../src/worker/faces";
 import { Library } from "../src/worker/library";
 import { alarmAt, call, file, inLibrary, J, libraryRows, libraryStub, reset, signIn, workerEnv } from "./helpers";
-import { ok, seed } from "./runner-helpers";
+import { ok, seed, smartTag } from "./runner-helpers";
 
 let ed: { cookie: string; id: string };
+// The smart tag most tests teach.
+let tag: number;
 beforeEach(async () => {
   await reset();
-  await inLibrary((l) => void (clutterOf(l).scanUnit = 2000));
+  await inLibrary((l) => void (smartOf(l).scanUnit = 2000));
   ed = await signIn("Ed", "editor");
+  tag = await smartTag(ed.cookie);
 });
 
 const MODEL = "siglip2_base@test";
-const clutterOf = (l: Library) => (l as unknown as { clutter: { scanUnit: number } }).clutter;
+const smartOf = (l: Library) => (l as unknown as { smart: { scanUnit: number; step(): void; embedded(id: number): boolean } }).smart;
 
 // A unit vector mostly along `axis`, with `lean` of it along `towards` and a little of its own that `n` picks.
 function vector(axis: number, n = 0, lean = 0, towards = 0): Float32Array {
@@ -46,20 +49,26 @@ async function photos(prefix: string, count: number, make: (n: number) => Float3
   return ids;
 }
 
-const mark = (ids: number[], to: "yes" | "no" | null) => call("POST", "/api/photos/clutter", { ids, mark: to }, ed.cookie);
-const status = async () => (await J(await call("GET", "/api/clutter", undefined, ed.cookie))) as ClutterStatus;
-const list = async (query = "") => (await J(await call("GET", `/api/photos?clutter=1${query}`, undefined, ed.cookie))) as PhotosResponse;
-const listed = async (query = "") => (await list(query)).photos.map((p) => p.id);
+const mark = (ids: number[], to: "yes" | "no" | null, smart = tag) => call("POST", `/api/smart/${smart}/marks`, { ids, mark: to }, ed.cookie);
+const tags = async () => ((await J(await call("GET", "/api/smart", undefined, ed.cookie))) as SmartTagsResponse).smart;
+const status = async (smart = tag): Promise<SmartTag> => (await tags()).find((t) => t.id === smart)!;
+const list = async (query = "", smart = tag) => (await J(await call("GET", `/api/photos?smart=${smart}:suggested${query}`, undefined, ed.cookie))) as PhotosResponse;
+const listed = async (query = "", smart = tag) => (await list(query, smart)).photos.map((p) => p.id);
+const found = async (query: string) => ((await J(await call("GET", `/api/photos?${query}`, undefined, ed.cookie))) as PhotosResponse).photos.map((p) => p.id).sort((a, b) => a - b);
 const detail = async (id: number) => (await J(await call("GET", `/api/photos/${id}`, undefined, ed.cookie))) as PhotoDetail;
 const state = async (key: string) => (await libraryRows<{ value: string }>("SELECT value FROM sync_state WHERE key = ?", key))[0]?.value ?? null;
-const scores = async () => (await libraryRows<{ photo_id: number }>("SELECT photo_id FROM clutter_scores ORDER BY photo_id")).map((r) => r.photo_id);
-const due = () => libraryRows("UPDATE sync_state SET value = '0' WHERE key = 'clutter_stale'");
+const scores = async (smart = tag) => (await libraryRows<{ photo_id: number }>("SELECT photo_id FROM smart_scores WHERE smart_id = ? ORDER BY photo_id", smart)).map((r) => r.photo_id);
+const scoreOf = async (id: number, smart = tag) => (await detail(id)).smart.find((t) => t.id === smart)?.score ?? null;
+const due = () => libraryRows("UPDATE smart_tags SET stale_at = 0 WHERE stale_at IS NOT NULL");
+const stale = async (smart = tag) => (await libraryRows<{ stale_at: number | null }>("SELECT stale_at FROM smart_tags WHERE id = ?", smart))[0].stale_at;
 const step = () => inLibrary((l) => l.alarm());
-// Lets the quiet period be over and runs the alarm until the model is trained and every photo scored.
+// One step of the classifiers alone, with no alarm to carry on by itself.
+const one = () => inLibrary((l) => smartOf(l).step());
+// Lets the quiet period be over and runs the alarm until the models are trained and every photo scored.
 async function train(): Promise<void> {
   await due();
   do await step();
-  while ((await state("clutter_stale")) === "0" || (await state("clutter_scan")) !== null);
+  while ((await libraryRows("SELECT 1 FROM smart_tags WHERE stale_at = 0")).length || (await state("smart_scan")) !== null);
 }
 
 // Many photos of one kind, made at once.
@@ -134,11 +143,11 @@ describe("the classifier in the Library", () => {
     // Still within the quiet period.
     await step();
     expect((await status()).model).toBeNull();
-    expect(Number(await state("clutter_stale")) + CLUTTER_QUIET).toBeGreaterThan(Date.now());
+    expect((await stale())! + SMART_QUIET).toBeGreaterThan(Date.now());
     await due();
     expect(await runDurableObjectAlarm(libraryStub())).toBe(true);
-    for (let i = 0; i < 100 && (await state("clutter_scan")) !== null; i++) await new Promise((r) => setTimeout(r, 5));
-    expect(await status()).toMatchObject({ model: { clutter: 6, not: 0, background: 300, trainedAt: expect.any(Number) }, work: null });
+    for (let i = 0; i < 100 && (await state("smart_scan")) !== null; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(await status()).toMatchObject({ model: { yes: 6, no: 0, background: 300, trainedAt: expect.any(Number) }, work: null });
   });
 
   it("suggests the likeliest first, whatever the dates, in pages", async () => {
@@ -155,7 +164,7 @@ describe("the classifier in the Library", () => {
     // Another filter narrows them, and the date bounds are still on the dates.
     expect(await listed("&from=2020-06-01")).toEqual([likely[1]]);
     const shown = [];
-    for (const id of likely) shown.push((await detail(id)).clutterScore!);
+    for (const id of likely) shown.push((await scoreOf(id))!);
     expect(shown[0]).toBeGreaterThan(shown[1]);
     expect(shown[1]).toBeGreaterThan(shown[2]);
     expect(shown[2]).toBeGreaterThanOrEqual(0.5);
@@ -175,7 +184,7 @@ describe("the classifier in the Library", () => {
     await inLibrary((l) => void l.setSearchExcludes(["/shots"]));
     expect(await listed()).toEqual([more[2]]);
     expect((await status()).suggested).toBe(1);
-    for (const id of [marked[0], likely[0], likely[1], excluded, ordinary[0]]) expect((await detail(id)).clutterScore).toBeNull();
+    for (const id of [marked[0], likely[0], likely[1], excluded, ordinary[0]]) expect(await scoreOf(id)).toBeNull();
     await train();
     expect((await scores()).filter((id) => [likely[0], likely[1], excluded, more[1]].includes(id))).toEqual([]);
   });
@@ -184,11 +193,11 @@ describe("the classifier in the Library", () => {
     const { marked, likely } = await library();
     await train();
     await libraryRows("DELETE FROM photos WHERE id IN (?, ?, ?)", marked[0], marked[1], marked[2]);
-    expect(await state("clutter_stale")).not.toBeNull();
+    expect(await stale()).not.toBeNull();
     await call("POST", "/api/photos/trash", { ids: [marked[3]] }, ed.cookie);
     await libraryRows("UPDATE photos SET deleted_at = '2020-01-01' WHERE id = ?", marked[4]);
     await train();
-    expect(await status()).toMatchObject({ kept: 3, needed: 0, model: { clutter: 6 } });
+    expect(await status()).toMatchObject({ kept: 3, needed: 0, model: { yes: 6 } });
     expect(await listed()).toEqual(likely);
   });
 
@@ -208,7 +217,7 @@ describe("the classifier in the Library", () => {
     const [item] = (await ok("Claim", { kinds: ["embed"], limit: 1 })).items;
     expect(item.photo_id).toBe(id);
     await ok("Finish", { kind: "embed", photo_id: id, attempt: item.attempt, version: item.version, model: MODEL, embedding: toBase64(vector(CLUTTER, 300).buffer as ArrayBuffer) });
-    expect((await detail(id)).clutterScore).toBeGreaterThan(0.5);
+    expect(await scoreOf(id)).toBeGreaterThan(0.5);
     expect(await listed()).toContain(id);
   });
 
@@ -216,7 +225,7 @@ describe("the classifier in the Library", () => {
     const { likely } = await library();
     const late = await seed("late");
     await train();
-    await inLibrary((l) => void (clutterOf(l).scanUnit = 100));
+    await inLibrary((l) => void (smartOf(l).scanUnit = 100));
     await mark([likely[0]], "yes");
     await due();
     await step(); // trains
@@ -224,13 +233,13 @@ describe("the classifier in the Library", () => {
     expect((await status()).work).toMatchObject({ state: "scoring", total: 309 });
     expect(await listed()).toEqual(likely.slice(1));
     // One whose id the rescan has passed.
-    await libraryRows("UPDATE sync_state SET value = json_set(value, '$.after', ?) WHERE key = 'clutter_scan'", late);
+    await libraryRows("UPDATE sync_state SET value = json_set(value, '$.after', ?) WHERE key = 'smart_scan'", late);
     await inLibrary((l, ctx) => {
       ctx.storage.sql.exec("INSERT INTO photo_embeddings (photo_id, model, embedding) VALUES (?, ?, ?)", late, MODEL, vector(CLUTTER, 301).buffer as ArrayBuffer);
-      (l as unknown as { clutter: { embedded(id: number): boolean } }).clutter.embedded(late);
+      smartOf(l).embedded(late);
     });
     expect(await listed()).toContain(late);
-    while ((await state("clutter_scan")) !== null) await step();
+    while ((await state("smart_scan")) !== null) await step();
     expect(await listed()).toContain(late);
   });
 
@@ -247,16 +256,26 @@ describe("the classifier in the Library", () => {
     expect(await scores()).not.toContain(likely[0]);
   });
 
-  it("only suggests: nothing is binned or deleted for its score", async () => {
-    const { likely } = await library();
+  it("only suggests: nothing marks a suggestion, or bins or deletes a photo for a mark or a score", async () => {
+    const { marked, likely } = await library();
+    await train();
+    await mark([likely[1]], "no");
+    await train();
+    const before = await libraryRows("SELECT photo_id, tag, source, removed FROM photo_tags ORDER BY 1, 2");
+    expect(before).toHaveLength(marked.length + 1);
+    await mark([likely[1]], null);
     await train();
     await step();
-    expect((await detail(likely[0])).clutterScore).toBeGreaterThan(0.9);
+    expect(await scoreOf(likely[0])).toBeGreaterThan(0.9);
+    expect(await libraryRows("SELECT photo_id, tag, source, removed FROM photo_tags ORDER BY 1, 2")).toEqual(before.filter((r) => r.photo_id !== likely[1]));
+    expect((await call("DELETE", `/api/smart/${tag}`, undefined, ed.cookie)).status).toBe(200);
+    await step();
     expect(await libraryRows("SELECT id FROM photos WHERE trashed_at IS NOT NULL OR deleted_at IS NOT NULL")).toEqual([]);
+    expect(await libraryRows("SELECT COUNT(*) AS n FROM photos")).toEqual([{ n: 309 }]);
   });
 
   it("keeps the filter out of an album's", async () => {
-    const res = await call("POST", "/api/albums", { name: "A", filter: "tag=dog&clutter=1" }, ed.cookie);
+    const res = await call("POST", "/api/albums", { name: "A", filter: `tag=dog&smart=${tag}:suggested` }, ed.cookie);
     expect((await J(res)).filter).toBe("tag=dog");
   });
 
@@ -265,9 +284,10 @@ describe("the classifier in the Library", () => {
     await train();
     // More likely ones than are kept, and than one step scores, for the same model to go over.
     await bulk("m", SUGGESTIONS_MAX + 50, (n) => vector(CLUTTER, n, 0.1, ORDINARY));
-    await libraryRows(`INSERT INTO sync_state (key, value) VALUES ('clutter_scan', '{"after":0,"done":0,"total":0,"best":[]}')`);
+    await libraryRows("INSERT INTO smart_scan (smart_id, best) VALUES (?, '[]')", tag);
+    await libraryRows(`INSERT INTO sync_state (key, value) VALUES ('smart_scan', '{"after":0,"done":0,"total":0}')`);
     let steps = 0;
-    for (; (await state("clutter_scan")) !== null; steps++) await step();
+    for (; (await state("smart_scan")) !== null; steps++) await step();
     expect(steps).toBeGreaterThan(1);
     expect((await scores()).length).toBe(SUGGESTIONS_MAX);
     // The likelier ones stayed.
@@ -276,25 +296,18 @@ describe("the classifier in the Library", () => {
     const id = await seed("new");
     await inLibrary((l, ctx) => {
       ctx.storage.sql.exec("INSERT INTO photo_embeddings (photo_id, model, embedding) VALUES (?, ?, ?)", id, MODEL, vector(CLUTTER, 0).buffer as ArrayBuffer);
-      (l as unknown as { clutter: { embedded(id: number): boolean } }).clutter.embedded(id);
+      smartOf(l).embedded(id);
     });
     expect((await scores()).length).toBe(SUGGESTIONS_MAX);
     expect(await scores()).toContain(id);
   }, 60_000);
 
-  it("trains from the marks made before there was a classifier", async () => {
-    const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-clutter"));
-    await runInDurableObject(stub, async (_old: Library, ctx) => {
-      const sql = ctx.storage.sql;
-      sql.exec("INSERT INTO photos (dropbox_id, path_lower, path_display, rev, size, server_modified, kind) VALUES ('id:a', '/a', '/a', 'r', 1, '2020-01-01T00:00:00Z', 'photo')");
-      sql.exec("INSERT INTO photo_tags (photo_id, tag, source) VALUES (1, 'clutter_yes', 'user')");
-      sql.exec("DROP TRIGGER clutter_score_drop; DROP TRIGGER clutter_example_stale; DROP TABLE clutter_model; DROP TABLE clutter_scores");
-      new Library(ctx, workerEnv);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(sql.exec("SELECT 1 FROM sync_state WHERE key = 'clutter_stale'").toArray()).toHaveLength(1);
-      expect(await ctx.storage.getAlarm()).not.toBeNull();
-      await ctx.storage.deleteAlarm();
-    });
+  it("reads the suggestions in order from their index", async () => {
+    const plan = (await libraryRows<{ detail: string }>(
+      "EXPLAIN QUERY PLAN SELECT photos.id FROM smart_scores s CROSS JOIN photos ON photos.id = s.photo_id WHERE s.smart_id = 1 AND photos.deleted_at IS NULL ORDER BY s.score DESC, s.photo_id DESC LIMIT 100",
+    )).map((r) => r.detail).join("; ");
+    expect(plan).toContain("smart_scores_rank");
+    expect(plan).not.toContain("TEMP B-TREE");
   });
 
   it("samples through its index", async () => {
@@ -303,5 +316,153 @@ describe("the classifier in the Library", () => {
     );
     expect(plan.map((r) => r.detail).join("; ")).toContain("photos_sample");
     expect(plan.map((r) => r.detail).join("; ")).not.toContain("TEMP B-TREE");
+  });
+});
+
+// A second smart tag, taught another kind of photo from the same library: six marked, and three more of the kind unmarked.
+const DOG = 2;
+async function dogs() {
+  const smart = await smartTag(ed.cookie, "Dogs");
+  const marked = await photos("dog", 6, (n) => vector(DOG, n));
+  const likely = await photos("maybedog", 3, (n) => vector(DOG, n + 100, 0.2 * n, ORDINARY));
+  await mark(marked, "yes", smart);
+  return { smart, marked, likely };
+}
+
+describe("several smart tags", () => {
+  it("each learns its own kind from the same embeddings, and leaves the others' marks, models and suggestions alone", async () => {
+    const clutter = await library();
+    const dog = await dogs();
+    await train();
+    expect(await listed()).toEqual(clutter.likely);
+    expect(await listed("", dog.smart)).toEqual(dog.likely);
+    expect(await status(dog.smart)).toMatchObject({ yes: 6, no: 0, needed: 0, suggested: 3, model: { yes: 6, no: 0 }, work: null });
+    expect(await status()).toMatchObject({ yes: 6, no: 0, suggested: 3 });
+
+    // One smart tag's marks train only it.
+    const before = await libraryRows("SELECT version, trained_at FROM smart_models WHERE smart_id = ?", tag);
+    await mark([dog.likely[0]], "no", dog.smart);
+    expect(await stale()).toBeNull();
+    expect(await stale(dog.smart)).not.toBeNull();
+    await train();
+    expect(await libraryRows("SELECT version, trained_at FROM smart_models WHERE smart_id = ?", tag)).toEqual(before);
+    expect((await status(dog.smart)).model).toMatchObject({ yes: 6, no: 1 });
+    expect(await listed()).toEqual(clutter.likely);
+    expect(await listed("", dog.smart)).not.toContain(dog.likely[0]);
+  });
+
+  it("takes a photo marked yes for one and no for another", async () => {
+    await library();
+    const dog = await dogs();
+    const [a, b] = [dog.likely[0], dog.likely[1]];
+    await mark([a], "yes", dog.smart);
+    await mark([a], "no");
+    await train();
+    expect((await detail(a)).smart).toEqual([{ id: tag, name: "Clutter", mark: "no", score: null }, { id: dog.smart, name: "Dogs", mark: "yes", score: null }]);
+    expect((await detail(a)).tags).toEqual([]);
+    // Suggested for one smart tag while marked for another.
+    await mark([b], "no");
+    await train();
+    expect((await detail(b)).smart).toEqual([
+      { id: tag, name: "Clutter", mark: "no", score: null },
+      { id: dog.smart, name: "Dogs", mark: null, score: expect.any(Number) },
+    ]);
+    expect(await listed("", dog.smart)).toContain(b);
+  });
+
+  it("is rid of a deleted one entirely, and nothing of another", async () => {
+    const clutter = await library();
+    const dog = await dogs();
+    await train();
+    await libraryRows("DELETE FROM photos WHERE id IN (?, ?)", clutter.marked[0], dog.marked[0]);
+    await train();
+    const of = async (smart: number) => ({
+      marks: (await libraryRows("SELECT photo_id, tag FROM photo_tags WHERE tag IN (?, ?) ORDER BY 1, 2", `smartyes_${smart}`, `smartno_${smart}`)).length,
+      rows: await Promise.all(["smart_examples", "smart_models", "smart_scores", "smart_scan"].map(async (t) => (await libraryRows(`SELECT 1 FROM ${t} WHERE smart_id = ?`, smart)).length)),
+    });
+    const kept = await of(tag);
+    expect(await of(dog.smart)).toEqual({ marks: 5, rows: [1, 1, 3, 0] });
+    // While a pass that has it is under way.
+    await mark([dog.likely[0]], "yes", dog.smart);
+    await inLibrary((l) => void (smartOf(l).scanUnit = 100));
+    await due();
+    await one();
+    expect((await of(dog.smart)).rows[3]).toBe(1);
+    expect((await call("DELETE", `/api/smart/${dog.smart}`, undefined, ed.cookie)).status).toBe(200);
+    expect(await of(dog.smart)).toEqual({ marks: 0, rows: [0, 0, 0, 0] });
+    expect(await state("smart_scan")).toBeNull();
+    expect(await of(tag)).toEqual(kept);
+    expect((await tags()).map((t) => t.name)).toEqual(["Clutter"]);
+    for (const view of ["yes", "no", "suggested"]) expect(await found(`smart=${dog.smart}:${view}`)).toEqual([]);
+    expect((await detail(dog.likely[0])).smart).toEqual([]);
+    expect(await libraryRows("SELECT id FROM photos WHERE id IN (?, ?)", dog.marked[1], dog.likely[0])).toHaveLength(2);
+  });
+
+  it("shares one rescan among the models that need it, and starts it again when another trains", async () => {
+    const clutter = await library();
+    const dog = await dogs();
+    await inLibrary((l) => void (smartOf(l).scanUnit = 100));
+    await due();
+    await one(); // trains one
+    await one(); // trains the other
+    const scan = async () => JSON.parse((await state("smart_scan"))!) as { after: number; done: number; total: number };
+    expect((await libraryRows("SELECT smart_id FROM smart_scan ORDER BY 1")).map((r) => r.smart_id)).toEqual([tag, dog.smart]);
+    await one();
+    expect((await scan()).done).toBe(100);
+    for (const t of await tags()) expect(t.work).toEqual({ state: "scoring", done: 100, total: 318 });
+    // A training that lands during the pass restarts it, with both still in it.
+    // (All at once, so that the alarm the mark arms does not get in between.)
+    await inLibrary(async (l, ctx) => {
+      l.markSmart(dog.smart, [dog.likely[2]], "no");
+      await ctx.storage.deleteAlarm();
+      ctx.storage.sql.exec("UPDATE smart_tags SET stale_at = 0 WHERE stale_at IS NOT NULL");
+      smartOf(l).step();
+    });
+    expect(await scan()).toMatchObject({ after: 0, done: 0 });
+    expect(await libraryRows("SELECT best FROM smart_scan")).toEqual([{ best: "[]" }, { best: "[]" }]);
+    // No set is seen until the pass ends, and then both are.
+    let steps = 0;
+    for (; (await state("smart_scan")) !== null; steps++) {
+      expect(await scores()).toEqual([]);
+      expect(await scores(dog.smart)).toEqual([]);
+      await one();
+    }
+    expect(steps).toBe(4);
+    expect(await listed()).toEqual(clutter.likely);
+    expect(await listed("", dog.smart)).toEqual(dog.likely.slice(0, 2));
+    // With one model changed, only it is scored again, and the other keeps its set meanwhile.
+    await inLibrary(async (l, ctx) => {
+      l.markSmart(dog.smart, [dog.likely[1]], "no");
+      await ctx.storage.deleteAlarm();
+      ctx.storage.sql.exec("UPDATE smart_tags SET stale_at = 0 WHERE stale_at IS NOT NULL");
+      smartOf(l).step();
+    });
+    expect((await libraryRows("SELECT smart_id FROM smart_scan")).map((r) => r.smart_id)).toEqual([dog.smart]);
+    expect(await status()).toMatchObject({ work: null, suggested: 3 });
+    expect(await listed()).toEqual(clutter.likely);
+  });
+
+  it("lists what is marked yes, what is marked no and what is suggested, within the other filters", async () => {
+    const clutter = await library();
+    await mark([clutter.likely[2]], "no");
+    await train();
+    const yes = [...clutter.marked].sort((a, b) => a - b);
+    expect(await found(`smart=${tag}`)).toEqual(yes);
+    expect(await found(`smart=${tag}:yes`)).toEqual(yes);
+    expect(await found(`smart=${tag}:no`)).toEqual([clutter.likely[2]]);
+    expect(await found(`smart=${tag}:suggested`)).toEqual([clutter.likely[0], clutter.likely[1]]);
+    await call("POST", "/api/photos/tags", { ids: [clutter.marked[0], clutter.likely[1]], add: ["desk"] }, ed.cookie);
+    expect(await found(`smart=${tag}&tag=desk`)).toEqual([clutter.marked[0]]);
+    expect(await found(`smart=${tag}:suggested&tag=desk`)).toEqual([clutter.likely[1]]);
+    const album = (await J(await call("POST", "/api/albums", { name: "A", photoIds: [clutter.likely[1], clutter.likely[2]] }, ed.cookie))).id as number;
+    expect(await found(`smart=${tag}:suggested&album=${album}`)).toEqual([clutter.likely[1]]);
+    expect(await found(`smart=${tag}:no&album=${album}`)).toEqual([clutter.likely[2]]);
+    for (const path of [`/api/faces?smart=${tag}:suggested`, `/api/people?smart=${tag}:no`, `/api/map?zoom=3&smart=${tag}`]) {
+      expect((await call("GET", path, undefined, ed.cookie)).status).toBe(200);
+    }
+    // One that is not there keeps nothing, as an album that is not there does; anything else is refused.
+    expect(await found("smart=999999:suggested")).toEqual([]);
+    expect(await found("smart=999999")).toEqual([]);
+    for (const bad of ["x", "1:maybe", "0", "1:"]) expect((await call("GET", `/api/photos?smart=${bad}`, undefined, ed.cookie)).status).toBe(400);
   });
 });

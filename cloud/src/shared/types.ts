@@ -154,9 +154,8 @@ export interface Status {
   thumbs: Partial<Record<WorkState, number>>;
   // Live photos and videos tagged NO_THUMBNAIL, which the lists leave out.
   noThumbnail: number;
-  // Live photos and videos a person marked as clutter, and as not; the examples kept from purged photos; and the marked
-  // live photos whose embedding is still to be made; and what the classifier has made of them.
-  clutter: ClutterStatus;
+  // Every smart tag, as GET /api/smart gives them.
+  smart: SmartTag[];
   // Live photos by embedding state.
   embed: Partial<Record<WorkState, number>>;
   meta: Partial<Record<WorkState, number>>;
@@ -177,28 +176,40 @@ export interface Status {
   rates: { thumbs: Rate; meta: Rate };
 }
 
-// GET /api/clutter, and part of the status. `needed` is how many more photos marked as clutter (and embedded) there must
-// be before there is a model; `model` what the one there is was trained on; `suggested` how many photos it suggests.
-export interface ClutterStatus {
+// A smart tag: something a household defines (a name, perhaps a description) and teaches with yes and no marks on photos,
+// for the app to suggest more. `yes` and `no` count the marks on live photos and videos, `kept` the examples kept from
+// purged photos, `waiting` the marked photos whose embedding is still to be made; `needed` is how many more photos marked
+// yes (and embedded) there must be before there is a model; `model` what the one there is was trained on; `suggested` how
+// many photos it suggests; `work` what is under way for it.
+export interface SmartTag {
+  id: number;
+  name: string;
+  description: string | null;
   yes: number;
   no: number;
   kept: number;
   waiting: number;
   needed: number;
-  model: ClutterModelStatus | null;
+  model: SmartModelStatus | null;
   suggested: number;
-  work: ClutterWork | null;
+  work: SmartWork | null;
+}
+
+// GET /api/smart: by name.
+export interface SmartTagsResponse {
+  smart: SmartTag[];
 }
 
 // The examples it learnt from (`background` is the unmarked photos sampled as ordinary ones), and when.
-export interface ClutterModelStatus {
-  clutter: number;
-  not: number;
+export interface SmartModelStatus {
+  yes: number;
+  no: number;
   background: number;
   trainedAt: number;
 }
 
-export type ClutterWork = { state: "training" } | { state: "scoring"; done: number; total: number };
+// Training is to come, or every embedding is being scored again (`done` of `total`, in one pass shared by the smart tags).
+export type SmartWork = { state: "training" } | { state: "scoring"; done: number; total: number };
 
 export interface PhotoRow {
   id: number;
@@ -269,11 +280,34 @@ export const hiddenTag = (tag: string): boolean => tag.includes("_");
 // list leaves these out unless it asks for this tag or for the excluded images.
 export const NO_THUMBNAIL = "no_thumbnail";
 
-// A person's mark on a photo, the examples for a classifier of clutter (photos taken for a passing purpose, which are
-// usually deleted later): at most one of these hidden tags. No mark is not "no": nobody has said.
-export const CLUTTER_YES = "clutter_yes";
-export const CLUTTER_NO = "clutter_no";
-export type ClutterMark = "yes" | "no" | null;
+// Smart tags: at most this many, and the longest name and description.
+export const SMART_MAX = 30;
+export const SMART_NAME_MAX = 40;
+export const SMART_DESCRIPTION_MAX = 500;
+
+// A person's mark on a photo for a smart tag, an example it learns from: at most one of these hidden tags per smart tag.
+// No mark is not "no": nobody has said.
+export const smartYesTag = (id: number): string => `smartyes_${id}`;
+export const smartNoTag = (id: number): string => `smartno_${id}`;
+// The smart tag a mark's tag is for; null for any other tag.
+export const smartTagId = (tag: string): number | null => {
+  const m = /^smart(?:yes|no)_([1-9]\d*)$/.exec(tag);
+  return m ? Number(m[1]) : null;
+};
+export type SmartMark = "yes" | "no" | null;
+
+// What a list shows of a smart tag (`smart=<id>:<view>`): the photos marked yes (also when only the id is given), those
+// marked no, or its suggestions, likeliest first.
+export type SmartView = "yes" | "no" | "suggested";
+
+// A smart tag as one photo stands to it: the person's mark, and the model's probability when the photo is one of its
+// suggestions (null when it is not, or is marked).
+export interface PhotoSmartTag {
+  id: number;
+  name: string;
+  mark: SmartMark;
+  score: number | null;
+}
 
 // A visible tag and how many shown photos have it.
 export interface TagCount {
@@ -339,10 +373,8 @@ export interface PhotoDetail extends PhotoRow {
   // The albums the photo was added to by hand, and those it was hidden from by hand, by name.
   albums: PhotoAlbumRef[];
   hiddenFrom: PhotoAlbumRef[];
-  // Whether a person marked the photo as clutter or as not; null when nobody has.
-  clutter: ClutterMark;
-  // The classifier's probability that it is clutter, when it is one of its suggestions.
-  clutterScore: number | null;
+  // The smart tags the photo is marked or suggested for, by name.
+  smart: PhotoSmartTag[];
   // Whether the album the request named lists the photo (null when it named none, or one that is not there).
   inAlbum: boolean | null;
   faces: PhotoFace[];

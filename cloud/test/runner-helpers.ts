@@ -87,5 +87,12 @@ export async function findFaces(photoId: number, faces: ReturnType<typeof face>[
   return stored.faces.map((f: any) => f.id);
 }
 
+// Makes a smart tag, as `cookie`, and returns its id.
+export async function smartTag(cookie: string, name = "Clutter"): Promise<number> {
+  const res = await call("POST", "/api/smart", { name }, cookie);
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { id: number }).id;
+}
+
 export const asEditor = async () => (await import("./helpers")).signIn("Ed", "editor");
 export { call };

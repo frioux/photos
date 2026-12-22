@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { encryptSecret } from "../src/worker/dropbox";
 import { Library } from "../src/worker/library";
 import type { Env } from "../src/worker/http";
@@ -297,7 +297,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["clutter_example_keep", "clutter_example_stale", "clutter_score_drop", "people_changed_delete", "people_changed_insert", "people_changed_update", "photo_embeddings_delete", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_embeddings_delete", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update", "smart_example_keep", "smart_example_stale", "smart_score_drop"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
@@ -682,3 +682,130 @@ it("queues every photo already there for its embedding, and remakes the indexes 
     expect(lib.status()).toMatchObject({ embed: { pending: 1 }, queues: { embed: { ready: 1 } } });
   });
 });
+
+// The classifier of clutter's own schema, exactly as the version before smart tags (git 37186e0) created it.
+const CLUTTER_SCHEMA = [
+  `CREATE TABLE clutter_examples (
+    id INTEGER PRIMARY KEY, mark TEXT NOT NULL CHECK (mark IN ('yes', 'no')), model TEXT NOT NULL, embedding BLOB NOT NULL,
+    content_hash TEXT, kept_at TEXT NOT NULL)`,
+  `CREATE TRIGGER clutter_example_keep BEFORE DELETE ON photos BEGIN
+    INSERT INTO clutter_examples (mark, model, embedding, content_hash, kept_at)
+      SELECT CASE t.tag WHEN 'clutter_yes' THEN 'yes' ELSE 'no' END, e.model, e.embedding, old.content_hash, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      FROM photo_embeddings e JOIN photo_tags t ON t.photo_id = e.photo_id
+      WHERE e.photo_id = old.id AND t.tag IN ('clutter_yes', 'clutter_no') AND t.removed = 0;
+  END`,
+  `CREATE TABLE clutter_model (
+    id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, model TEXT NOT NULL, weights BLOB NOT NULL, bias REAL NOT NULL,
+    yes INTEGER NOT NULL, no INTEGER NOT NULL, background INTEGER NOT NULL, trained_at INTEGER NOT NULL)`,
+  "CREATE TABLE clutter_scores (photo_id INTEGER PRIMARY KEY, score REAL NOT NULL)",
+  "CREATE INDEX clutter_scores_rank ON clutter_scores (score DESC, photo_id DESC)",
+  "CREATE TRIGGER clutter_score_drop AFTER DELETE ON photo_embeddings BEGIN DELETE FROM clutter_scores WHERE photo_id = old.photo_id; END",
+  `CREATE TRIGGER clutter_example_stale AFTER INSERT ON clutter_examples BEGIN
+    INSERT OR REPLACE INTO sync_state (key, value) VALUES ('clutter_stale', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+  END`,
+];
+
+describe("the classifier of clutter's data", () => {
+  // Makes a Library as the old version left one, then starts the new one on it.
+  async function upgrade(name: string, make: (sql: SqlStorage) => void, check: (lib: Library, sql: SqlStorage, state: DurableObjectState) => Promise<void> | void): Promise<void> {
+    const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName(name));
+    await runInDurableObject(stub, async (_old: Library, state) => {
+      const sql = state.storage.sql;
+      await state.storage.deleteAlarm();
+      for (const t of ["smart_example_keep", "smart_example_stale", "smart_score_drop"]) sql.exec(`DROP TRIGGER ${t}`);
+      for (const t of ["smart_tags", "smart_examples", "smart_models", "smart_scores", "smart_scan"]) sql.exec(`DROP TABLE ${t}`);
+      make(sql);
+      const lib = new Library(state, workerEnv);
+      await new Promise((r) => setTimeout(r, 20));
+      await check(lib, sql, state);
+      await state.storage.deleteAlarm();
+    });
+  }
+  const all = (sql: SqlStorage, q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+  const addPhoto = (sql: SqlStorage, id: string) =>
+    sql.exec("INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, kind, thumb_state, embed_state) VALUES (?, ?, ?, 'r', ?, 1, '2020-01-01T00:00:00Z', 'photo', 'done', 'done')", `id:${id}`, `/${id}`, `/${id}`, `h-${id}`);
+  const vector = (axis: number) => {
+    const v = new Float32Array(768);
+    v[axis] = 1;
+    return v.buffer as ArrayBuffer;
+  };
+  const marksAndEmbeddings = (sql: SqlStorage) => {
+    for (const [id, tag] of [[1, "clutter_yes"], [2, "clutter_no"], [3, null]] as const) {
+      addPhoto(sql, `p${id}`);
+      sql.exec("INSERT INTO photo_embeddings (photo_id, model, embedding) VALUES (?, 'm', ?)", id, vector(id));
+      if (tag) sql.exec("INSERT INTO photo_tags (photo_id, tag, source) VALUES (?, ?, 'user')", id, tag);
+    }
+    sql.exec("INSERT INTO photo_tags (photo_id, tag, source) VALUES (1, 'desk', 'user')");
+    sql.exec("UPDATE photos SET tags = '[\"desk\"]' WHERE id = 1");
+  };
+
+  it("becomes the smart tag Clutter's: marks, an album naming them, kept examples, the model and the suggestions", async () => {
+    await upgrade("upgrade-smart", (sql) => {
+      for (const statement of CLUTTER_SCHEMA) sql.exec(statement);
+      marksAndEmbeddings(sql);
+      sql.exec("INSERT INTO clutter_examples (mark, model, embedding, content_hash, kept_at) VALUES ('yes', 'm', ?, 'h-gone', '2026-01-01T00:00:00.000Z')", vector(4));
+      sql.exec("DELETE FROM sync_state");
+      sql.exec("INSERT INTO clutter_model (id, version, model, weights, bias, yes, no, background, trained_at) VALUES (1, 4, 'm', ?, -1.5, 6, 1, 300, 1234)", vector(7));
+      sql.exec("INSERT INTO clutter_scores (photo_id, score) VALUES (3, 0.75)");
+      sql.exec("INSERT INTO albums (name, filter, created_at) VALUES ('Marked', 'excluded=1&tag=clutter_yes&tag=desk', 1)");
+    }, async (lib, sql, state) => {
+      const [{ id }] = all(sql, "SELECT id FROM smart_tags") as { id: number }[];
+      expect(all(sql, "SELECT name, description, stale_at FROM smart_tags")).toEqual([
+        { name: "Clutter", description: "Photos taken for a passing purpose: work in progress, receipts, labels.", stale_at: null },
+      ]);
+      expect(all(sql, "SELECT photo_id, tag, source, removed FROM photo_tags ORDER BY photo_id, tag")).toEqual([
+        { photo_id: 1, tag: "desk", source: "user", removed: 0 },
+        { photo_id: 1, tag: `smartyes_${id}`, source: "user", removed: 0 },
+        { photo_id: 2, tag: `smartno_${id}`, source: "user", removed: 0 },
+      ]);
+      // The cache of visible tags never held the hidden ones.
+      expect(all(sql, "SELECT tags FROM photos WHERE id = 1")).toEqual([{ tags: '["desk"]' }]);
+      expect(all(sql, "SELECT filter FROM albums")).toEqual([{ filter: `excluded=1&tag=desk&tag=smartyes_${id}` }]);
+      expect(all(sql, "SELECT smart_id, mark, model, length(embedding) AS bytes, content_hash, kept_at FROM smart_examples")).toEqual([
+        { smart_id: id, mark: "yes", model: "m", bytes: 3072, content_hash: "h-gone", kept_at: "2026-01-01T00:00:00.000Z" },
+      ]);
+      expect(all(sql, "SELECT smart_id, version, model, bias, yes, no, background, trained_at, weights = (SELECT embedding FROM smart_examples) AS kept FROM smart_models")).toEqual([
+        { smart_id: id, version: 4, model: "m", bias: -1.5, yes: 6, no: 1, background: 300, trained_at: 1234, kept: 0 },
+      ]);
+      expect(new Float32Array(sql.exec("SELECT weights FROM smart_models").one().weights as ArrayBuffer)[7]).toBe(1);
+      expect(all(sql, "SELECT smart_id, photo_id, score FROM smart_scores")).toEqual([{ smart_id: id, photo_id: 3, score: 0.75 }]);
+      // Served at once, before anything trains again.
+      expect(lib.listPhotos({ smart: { id, view: "suggested" }, cursor: null, limit: 10 }).photos.map((p) => p.id)).toEqual([3]);
+      expect(lib.smartTags().smart).toMatchObject([{ name: "Clutter", yes: 1, no: 1, kept: 1, suggested: 1, model: { yes: 6 } }]);
+      expect(all(sql, "SELECT name FROM sqlite_master WHERE name LIKE 'clutter%'")).toEqual([]);
+      expect(all(sql, "SELECT key FROM sync_state WHERE key LIKE 'clutter%'")).toEqual([]);
+      // Starting again changes nothing.
+      new Library(state, workerEnv);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(all(sql, "SELECT (SELECT COUNT(*) FROM smart_tags) AS tags, (SELECT COUNT(*) FROM smart_examples) AS examples, (SELECT COUNT(*) FROM smart_scores) AS scores")).toEqual([{ tags: 1, examples: 1, scores: 1 }]);
+      // And a marked photo purged now keeps its example for the new tables.
+      sql.exec("DELETE FROM photos WHERE id = 1");
+      expect(all(sql, "SELECT COUNT(*) AS n FROM smart_examples")).toEqual([{ n: 2 }]);
+    });
+  });
+
+  it("keeps a training that was waiting, or a rescan cut short, due", async () => {
+    await upgrade("upgrade-smart-stale", (sql) => {
+      for (const statement of CLUTTER_SCHEMA) sql.exec(statement);
+      sql.exec("INSERT INTO clutter_model (id, version, model, weights, bias, yes, no, background, trained_at) VALUES (1, 1, 'm', ?, 0, 5, 0, 300, 1)", vector(0));
+      sql.exec("INSERT INTO sync_state (key, value) VALUES ('clutter_scan', '{\"after\":0,\"done\":0,\"total\":0,\"best\":[]}')");
+    }, async (_lib, sql, state) => {
+      expect(all(sql, "SELECT stale_at FROM smart_tags")).toEqual([{ stale_at: expect.any(Number) }]);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+
+  it("trains from the marks made before there was a classifier", async () => {
+    await upgrade("upgrade-smart-marks", marksAndEmbeddings, async (_lib, sql, state) => {
+      expect(all(sql, "SELECT name, stale_at FROM smart_tags")).toEqual([{ name: "Clutter", stale_at: expect.any(Number) }]);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+
+  it("is not there on a fresh database, which gets no smart tag", async () => {
+    await upgrade("upgrade-smart-none", () => {}, (_lib, sql) => {
+      expect(all(sql, "SELECT * FROM smart_tags")).toEqual([]);
+    });
+  });
+});
+

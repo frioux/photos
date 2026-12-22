@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import type { CaptionStatus, ClutterStatus, QueueDepth, Rate, RunnerStatus, Status, User, WorkState } from "../shared/types";
-import { CLUTTER_NO, CLUTTER_YES, NO_THUMBNAIL } from "../shared/types";
+import type { CaptionStatus, QueueDepth, Rate, RunnerStatus, Status, User, SmartTag, WorkState } from "../shared/types";
+import { NO_THUMBNAIL } from "../shared/types";
 import { api, errorMessage } from "./api";
 import { count, relativeTime } from "./format";
 import { useAction } from "./hooks";
@@ -10,8 +10,6 @@ import { SearchExcludes } from "./SearchExcludes";
 
 const NO_THUMBNAIL_URL = `/?tag=${NO_THUMBNAIL}&excluded=1`;
 // The marked photos, wherever they are (the counts include the excluded folders).
-const CLUTTER_URL = `/?tag=${CLUTTER_YES}&excluded=1`;
-const NOT_CLUTTER_URL = `/?tag=${CLUTTER_NO}&excluded=1`;
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
 function Counts({ title, counts, rate }: { title: string; counts: Partial<Record<WorkState, number>>; rate?: Rate }) {
@@ -118,31 +116,46 @@ function Queue({ title, q }: { title: string; q: QueueDepth }) {
 
 const dollars = (n: number) => `$${n.toFixed(n < 1 ? 4 : 2)}`;
 
-// The classifier of clutter: what its model was trained on and how many photos it suggests, and what it is doing.
-function ClutterLines({ c }: { c: ClutterStatus }) {
+// One smart tag: its marks, what its model was trained on and how many photos it suggests, and what it is doing.
+function SmartLines({ t }: { t: SmartTag }) {
+  const [yes, no, suggested] = [`/?smart=${t.id}:yes&excluded=1`, `/?smart=${t.id}:no&excluded=1`, `/smart/${t.id}`];
   return (
     <>
       <li>
-        <span>Guessing at clutter</span>
+        <span>Examples of {t.name}</span>
         <b>
-          {c.model ? (
-            <a href="/clutter" onClick={go("/clutter")}>
-              {count(c.suggested)} suggested
+          <a href={yes} onClick={go(yes)}>
+            {count(t.yes)} yes
+          </a>
+          {", "}
+          <a href={no} onClick={go(no)}>
+            {count(t.no)} no
+          </a>
+          {t.kept > 0 && `, ${count(t.kept)} kept from deleted`}
+          {t.waiting > 0 && `, ${count(t.waiting)} waiting for embedding`}
+        </b>
+      </li>
+      <li>
+        <span>Guessing at {t.name}</span>
+        <b>
+          {t.model ? (
+            <a href={suggested} onClick={go(suggested)}>
+              {count(t.suggested)} suggested
             </a>
-          ) : c.needed > 0 ? (
-            `needs ${count(c.needed)} more marked as clutter`
+          ) : t.needed > 0 ? (
+            `needs ${count(t.needed)} more marked yes`
           ) : (
             "no model yet"
           )}
-          {c.work?.state === "training" && ", training"}
-          {c.work?.state === "scoring" && `, scoring ${count(c.work.done)} of ${count(c.work.total)}`}
+          {t.work?.state === "training" && ", training"}
+          {t.work?.state === "scoring" && `, scoring ${count(t.work.done)} of ${count(t.work.total)}`}
         </b>
       </li>
-      {c.model && (
+      {t.model && (
         <li>
           <span>Learnt from</span>
           <b>
-            {count(c.model.clutter)} clutter, {count(c.model.not)} not, {count(c.model.background)} others, {relativeTime(c.model.trainedAt)}
+            {count(t.model.yes)} yes, {count(t.model.no)} no, {count(t.model.background)} others, {relativeTime(t.model.trainedAt)}
           </b>
         </li>
       )}
@@ -320,21 +333,9 @@ export function StatusScreen({ user }: { user: User }) {
                     </b>
                   </li>
                 )}
-                <li>
-                  <span>Examples for finding clutter</span>
-                  <b>
-                    <a href={CLUTTER_URL} onClick={go(CLUTTER_URL)}>
-                      {count(status.clutter.yes)} clutter
-                    </a>
-                    {", "}
-                    <a href={NOT_CLUTTER_URL} onClick={go(NOT_CLUTTER_URL)}>
-                      {count(status.clutter.no)} not
-                    </a>
-                    {status.clutter.kept > 0 && `, ${count(status.clutter.kept)} kept from deleted`}
-                    {status.clutter.waiting > 0 && `, ${count(status.clutter.waiting)} waiting for embedding`}
-                  </b>
-                </li>
-                <ClutterLines c={status.clutter} />
+                {status.smart.map((t) => (
+                  <SmartLines key={t.id} t={t} />
+                ))}
                 <li>
                   <span>Removed, awaiting purge</span>
                   <b>{count(status.deleted)}</b>

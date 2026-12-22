@@ -1,8 +1,8 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
-import { CLUTTER_NO, CLUTTER_YES } from "../shared/types";
 import { derived, deriveDate, wallClock } from "./capture";
 import { decodeEmbedding, FaceStore, parseNewFaces, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
+import { MARK_TAGS } from "./smart";
 
 // Names the content of a photo in thumbnail URLs and in the R2 object's metadata: it changes when the content does.
 export const thumbVersion = (contentHash: unknown, rev: unknown): string => String(contentHash ?? rev).slice(0, 16);
@@ -39,29 +39,12 @@ export const KINDS: Record<"render" | "faces" | "video" | "locate" | "embed", Ki
   // for it but by the migration that added the column, since a video's own work reports its location.
   locate: { state: "locate_state", tries: "locate_tries", after: "locate_after", error: "locate_error", where: "kind = 'video' AND video_state = 'done'" },
   faces: { state: "face_state", tries: "face_tries", after: "face_after", error: "face_error", where: "thumb_state = 'done' AND kind = 'photo'" },
-  // The image embedding, what a classifier of clutter will learn from and be asked about.
+  // The image embedding, what the smart tags learn from and are asked about.
   embed: { state: "embed_state", tries: "embed_tries", after: "embed_after", error: "embed_error", where: "thumb_state = 'done' AND kind = 'photo'" },
 };
 
-// The embeddings, and those kept from marked photos whose rows are gone: a person usually deletes clutter, and the
-// examples must outlive it. The keeping trigger runs BEFORE the delete, so it reads the mark and the embedding ahead of
-// every AFTER DELETE trigger that clears them.
 export const EMBED_SCHEMA = `
   CREATE TABLE IF NOT EXISTS photo_embeddings (photo_id INTEGER PRIMARY KEY, model TEXT NOT NULL, embedding BLOB NOT NULL);
-  CREATE TABLE IF NOT EXISTS clutter_examples (
-    id INTEGER PRIMARY KEY,
-    mark TEXT NOT NULL CHECK (mark IN ('yes', 'no')),
-    model TEXT NOT NULL,
-    embedding BLOB NOT NULL,
-    content_hash TEXT,
-    kept_at TEXT NOT NULL
-  );
-  CREATE TRIGGER IF NOT EXISTS clutter_example_keep BEFORE DELETE ON photos BEGIN
-    INSERT INTO clutter_examples (mark, model, embedding, content_hash, kept_at)
-      SELECT CASE t.tag WHEN '${CLUTTER_YES}' THEN 'yes' ELSE 'no' END, e.model, e.embedding, old.content_hash, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-      FROM photo_embeddings e JOIN photo_tags t ON t.photo_id = e.photo_id
-      WHERE e.photo_id = old.id AND t.tag IN ('${CLUTTER_YES}', '${CLUTTER_NO}') AND t.removed = 0;
-  END;
   CREATE TRIGGER IF NOT EXISTS photo_embeddings_delete AFTER DELETE ON photos BEGIN
     DELETE FROM photo_embeddings WHERE photo_id = old.id;
   END;
@@ -79,12 +62,12 @@ export const WORK_INDEXES = Object.entries(KINDS)
   .join("\n");
 
 // The marked photos that wait for their embedding (`extra` is more conditions on `photos`), also those in the bin and
-// those deleted and not yet purged: a person marks clutter and deletes it in one go, and the example is only kept if the
-// embedding is there by the purge. The thumbnails stay until then. CROSS JOIN makes the marks the outer loop, so this
-// reads as many rows as there are marks, not the queue.
-const markedEmbeds = (extra: string) =>
-  `FROM photo_tags t CROSS JOIN photos ON photos.id = t.photo_id
-   WHERE t.tag IN ('${CLUTTER_YES}', '${CLUTTER_NO}') AND t.removed = 0 AND ${pending(KINDS.embed)} AND ${extra}`;
+// those deleted and not yet purged: a person marks photos and deletes them in one go, and the example is only kept if the
+// embedding is there by the purge. The thumbnails stay until then. Each photo comes once, however many smart tags it is
+// marked for. CROSS JOIN makes the marks the outer loop, so this reads as many rows as there are marks, not the queue.
+export const markedEmbeds = (extra: string) =>
+  `FROM (SELECT DISTINCT photo_id FROM photo_tags WHERE tag IN (${MARK_TAGS}) AND removed = 0) marked
+   CROSS JOIN photos ON photos.id = marked.photo_id WHERE ${pending(KINDS.embed)} AND ${extra}`;
 
 const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
 
@@ -146,7 +129,7 @@ export class Work {
       const k = KINDS[kind];
       const columns = `id, dropbox_id, path_display, size, content_hash, rev, width, height, ${k.tries} AS tries`;
       while (items.length < limit) {
-        // Photos a person marked as clutter or not are embedded first: they are the examples.
+        // Photos a person marked for a smart tag are embedded first: they are the examples.
         let rows = kind === "embed" ? this.db.rows(`SELECT ${columns} ${markedEmbeds(`${k.after} <= ?`)} ORDER BY ${k.after}, id LIMIT ?`, t, limit - items.length) : [];
         if (!rows.length) rows = this.db.rows(`SELECT ${columns} FROM photos WHERE ${queued(k)} AND ${k.after} <= ? ORDER BY ${k.after}, id LIMIT ?`, t, limit - items.length);
         if (!rows.length) break;

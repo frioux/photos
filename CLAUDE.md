@@ -57,27 +57,34 @@ and Cloudflare container.
   back), and `photos.tags` is only their cache, written by `refreshTags`. People add and remove them in the lightbox, the
   chips row and the select bar, and `tag=` (repeating, ANDed) is the exact filter everywhere a filter applies. A tag with
   an underscore is hidden (`hiddenTag`): left out of lists and suggestions, never typeable, yet filterable; the app's own
-  tags (albums) use it.
-- Clutter marks: a person says whether a photo is clutter (taken for a passing purpose: work in progress, a receipt, a
-  label), as the hidden tag `clutter_yes` or `clutter_no` (`CLUTTER_YES`, `CLUTTER_NO`; source `user`; never both, and
-  neither means nobody has said). Editors and owners mark in the lightbox and the select bar (`POST /api/photos/clutter`),
-  and the status screen counts them and links to them. They are the examples the classifier learns from.
-  What it learns from is a SigLIP 2 image embedding of every photo (the runner's `embed` kind, marked photos first,
-  `photo_embeddings`). Like any tag a mark goes when the photo's row is purged, and the household usually deletes clutter,
-  so a trigger first copies a marked photo's mark and embedding into `clutter_examples`, which keeps them for good (no
-  path, no picture). A marked photo is embedded also while in the bin or deleted, up to the purge (`markedEmbeds`), since
-  marking and deleting go together. Marked videos, and photos purged before they were embedded, leave nothing there.
-  Nothing ever deletes a photo because it is marked or classified as clutter: the app marks and suggests, a person deletes.
-- The classifier (`worker/clutter.ts`) is L2 logistic regression over those embeddings, run in the `Library` though the runner
-  does the model work: it is linear arithmetic over vectors the `Library` already holds, it trains as soon as a person marks,
-  and it works while the runner sleeps. It learns from the marked photos (binned and deleted ones until their purge), the kept
-  examples, and a fixed sample of unmarked photos (20 per clutter example, 300 to 2000) that together weigh as much as the
-  clutter does; there is no model under 5 clutter examples. A change to the marks trains from the alarm 30 s after the last
-  one, then every embedding is scored again, 2000 per alarm; a photo embedded later is scored at once. Only suggestions are
-  stored (`clutter_scores`: probability 0.5 or more, the top 2000, neither marked nor left out of lists), and a rescan's
-  replace the old when it ends. `clutter=1` is a filter on every list, ordering the photo list by score; it is never part of
-  an album's filter. The `/clutter` screen is that list, where a marked photo leaves; the status screen says what the model
-  was trained on (`GET /api/clutter`).
+  tags (albums, smart tags) use it.
+- Smart tags: a household defines any number up to 30 (a name, 1 to 40 characters and unique without regard to case, and an
+  optional description; `smart_tags` in the `Library`; `GET`, `POST /api/smart`, `PATCH`, `DELETE /api/smart/:id`) and
+  teaches each with yes and no marks on photos: the hidden tags `smartyes_<id>` and `smartno_<id>` (`smartYesTag`,
+  `smartNoTag`; source `user`; never both, and neither means nobody has said; ids are never reused). Editors and owners
+  define and mark (`POST /api/smart/:id/marks`). What it learns from is a SigLIP 2 image embedding of every photo (the
+  runner's `embed` kind, photos marked for any smart tag first, `photo_embeddings`). Like any tag a mark goes when the
+  photo's row is purged, and people delete what they mark, so a trigger first copies the mark and embedding into
+  `smart_examples`, one per smart tag, which keeps them for good (no path, no picture). A marked photo is embedded also
+  while in the bin or deleted, up to the purge (`markedEmbeds`), since marking and deleting go together. Marked videos, and
+  photos purged before they were embedded, leave nothing there. Deleting a smart tag deletes its marks, examples, model and
+  suggestions, never a photo.
+  A smart tag only suggests: the app never applies a suggestion as a mark or a tag (only a person marks), and nothing ever
+  deletes or bins a photo because of a mark or a score.
+- The classifiers (`worker/smart.ts`), one per smart tag, are L2 logistic regression over those embeddings, run in the
+  `Library` though the runner does the model work: it is linear arithmetic over vectors the `Library` already holds, it
+  trains as soon as a person marks, and it works while the runner sleeps. Each learns from its marked photos (binned and
+  deleted ones until their purge), its kept examples, and a fixed sample of photos unmarked for it (20 per yes example, 300
+  to 2000) that together weigh as much as the yes examples do; there is no model under 5 of those. A change to a smart tag's
+  marks trains it from the alarm 30 s after the last one (one smart tag per alarm), then one shared pass scores every
+  embedding with the models that changed, 2000 per alarm; a photo embedded later is scored at once by every model. A
+  training during a pass restarts it. Only suggestions are stored (`smart_scores`: probability 0.5 or more, the top 2000
+  per smart tag, neither marked for it nor left out of lists), and a pass's replace the old when it ends. `smart=<id>:<view>`
+  (`yes`, the default, `no` or `suggested`) is a filter on every list, ordering the photo list by score for `suggested`; it
+  is never part of an album's filter. `GET /api/smart` (also `smart` in the status) says for each how many are marked, what
+  its model was trained on and what it suggests; a photo's detail lists the smart tags it is marked or suggested for.
+  Clutter (photos taken for a passing purpose) was the first and only classifier before there were smart tags:
+  `moveClutter` turns its data into the smart tag "Clutter", which is like any other.
 - A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
   (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
   one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder

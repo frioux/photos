@@ -12,6 +12,7 @@ import { Crop, PersonList, usePeople } from "./PeoplePicker";
 import { Popover } from "./Popover";
 import { TagList } from "./TagPicker";
 import { navigate } from "./router";
+import { smartLabel, useSmartTags } from "./tags";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 
@@ -105,20 +106,21 @@ function AlbumChip({ id, onOpen, onRemove }: { id: number; onOpen: () => void; o
 // each other ("Ada or Ben", "in /trips or /paris"), except tags, which are all needed; kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
 // (Faces), at the front; `pinned` is a person the list is already of, who is not offered again, and `albumPinned` says the
-// screen is an album's own, so its album is neither a chip nor offered; `clutterPinned` likewise for the Clutter screen. `place` offers the map:
+// screen is an album's own, so its album is neither a chip nor offered; `smartPinned` likewise for a smart tag's screen. `place` offers the map:
 // the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
-export function Chips({ filters, onChange, pinned, albumPinned = false, clutterPinned = false, sort = false, place = true, children }: {
+export function Chips({ filters, onChange, pinned, albumPinned = false, smartPinned = false, sort = false, place = true, children }: {
   filters: Filters;
   onChange: (f: Filters) => void;
   pinned?: number;
   albumPinned?: boolean;
-  clutterPinned?: boolean;
+  smartPinned?: boolean;
   sort?: boolean;
   place?: boolean;
   children?: ComponentChildren;
 }) {
   const [editing, setEditing] = useState<Editing>(null);
   const people = usePeople();
+  const smartTags = useSmartTags();
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
   const close = () => setEditing(null);
   // A pick is the end of an edit: the editor closes, as a search box does when you press Return.
@@ -179,9 +181,9 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, clutterP
           Map area
         </Chip>
       )}
-      {filters.clutter && !clutterPinned && (
-        <Chip onOpen={() => navigate("/clutter")} onRemove={() => set({ clutter: false })} removeLabel="Remove the guesses at clutter">
-          Looks like clutter
+      {filters.smart && !smartPinned && (
+        <Chip onOpen={() => navigate(`/smart/${filters.smart!.id}`)} onRemove={() => set({ smart: null })} removeLabel="Remove the smart tag">
+          {smartLabel(smartTags.find((t) => t.id === filters.smart!.id)?.name ?? "Smart tag", filters.smart.view)}
         </Chip>
       )}
       {filters.excluded && (
