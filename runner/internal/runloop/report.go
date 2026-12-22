@@ -109,6 +109,9 @@ func (r *Runner) reportState() reportState {
 	if r.det != nil {
 		st.Models["faces"] = r.det.Model()
 	}
+	if r.has("embed") {
+		st.Models["embed"] = r.cfg.Embedder.Model()
+	}
 	r.working.Range(func(k, v any) bool {
 		if n := v.(interface{ Load() int64 }).Load(); n > 0 {
 			st.Working[k.(string)] = int(n)

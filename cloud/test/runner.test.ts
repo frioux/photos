@@ -40,7 +40,7 @@ describe("authentication", () => {
 
   it("answers errors as {error: {code, message}} with HTTP 200", async () => {
     expect((await rpc("Nope")).error?.code).toBe("invalid");
-    expect((await rpc("Claim", { kinds: ["embed"] })).error?.code).toBe("invalid");
+    expect((await rpc("Claim", { kinds: ["caption"] })).error?.code).toBe("invalid");
     const res = await runnerFetch("/runner/rpc", { method: "POST", body: "not json" });
     expect(res.status).toBe(200);
     expect(((await res.json()) as any).error.code).toBe("invalid");

@@ -24,7 +24,7 @@ Go module `github.com/frioux/photos/runner`; `main.go` wires flags to `internal/
 | `pipeline` | per-file stages with timings |
 | `cloud` | the Worker protocol: RPC over the hibernating WebSocket (reconnect with backoff, HTTP fallback), byte routes, capped downloads |
 | `mirror` | every face embedding (and the model that made it) in memory, kept current with `PullFaces`, plus the "different people" decisions, with a disposable cache file |
-| `runloop` | the work loop: claim, render, faces, assignment, clusters, reassign, similarity and merges, leases, yielding to games, `Report` |
+| `runloop` | the work loop: claim, render, faces, image embeddings, assignment, clusters, reassign, similarity and merges, leases, yielding to games, `Report` |
 
 No camera RAW (the HEIC and image libraries have none). No Python at runtime.
 
@@ -135,8 +135,10 @@ go run . faces-audit [-data dir] [-faces buffalo_l | -model name@version] [-json
 go run . search photos/ "kids playing in the snow" [-top 10]
 go run . render photo.heic -out thumbs/
 go run . models [list|download|verify] [names...]
-go run . run [-kinds render,video,locate,faces,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
+go run . run [-kinds render,video,locate,faces,embed,reassign] [-faces buffalo_l] [-batch 8] [-workers 3] [-stop-after N] [-reindex-faces]
 ```
+
+The runner's `embed` work needs only `vision_model.onnx` of `siglip2_base` (372 MB) and fetches just that.
 
 All output is JSON on stdout (`faces-eval` prints a table unless `-json -`; `-json file` writes both).
 
@@ -323,7 +325,7 @@ the token is never logged or printed). Flags:
 
 | Flag | |
 | --- | --- |
-| `-kinds render,video,locate,faces,reassign` | what to do (the default). `faces` and `reassign` need a face model; `render` alone loads none; `video` needs ffmpeg and ffprobe with libx264 and is left out with a warning when they are missing; `locate` (reads the location of videos indexed before locations were read: tags only, no uploads) needs the same tools and is left out with `video` |
+| `-kinds render,video,locate,faces,embed,reassign` | what to do (the default). `embed` loads the SigLIP 2 vision model, downloading it on first use, and is left out with a warning when it cannot be loaded (a restart tries again); `faces` and `reassign` need a face model; `render` alone loads none; `video` needs ffmpeg and ffprobe with libx264 and is left out with a warning when they are missing; `locate` (reads the location of videos indexed before locations were read: tags only, no uploads) needs the same tools and is left out with `video` |
 | `-faces buffalo_l` | the face model set; its name and version (`buffalo_l@insightface-buffalo_l/det_10g+w600k_r50`) is what the Worker records and what the cache is keyed by |
 | `-batch 8`, `-lease 900` | items per `Claim`, and their lease in seconds: the batch must fit in the lease |
 | `-workers 3` | items in flight. Decode and network overlap; detection and embedding are one at a time (one GPU/CoreML session) and decoding or rendering at most two at a time |
@@ -355,6 +357,9 @@ deadline, replies are capped at 32 MiB, thumbnails at 16 MiB, originals at `-max
   `exif_offset`, `gps_time`, GPS and displayed size (a date or GPS the Worker would refuse is left out; if
   `Finish` answers `invalid` anyway it is retried with no metadata, so the thumbnails are never lost).
 - `faces`: `GET` the `lg` thumbnail, detect and embed, `StoreFaces`, `PUT` each crop, `Finish`.
+- `embed`: `GET` the `sm` thumbnail (`lg` when `sm` is under 224 px on a side), squash it to 224x224 (bilinear, no crop,
+  each channel to -1..1), run the SigLIP 2 vision model alone, and `Finish` with the L2-normalised 768 floats. CPU on a
+  Mac, CUDA on Linux (`internal/ep`). `-yield-to-games` unloads this model with the face model.
 - Failures: a file that does not decode, is over the cap, or is gone from Dropbox is `permanent`;
   network errors, 5xx, `unavailable`, `internal` and everything else are temporary (the Worker's
   1/5/25/125 minute waits). A `conflict` (or `not_found` on a faces item) is stale: dropped, not

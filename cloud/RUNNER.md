@@ -75,13 +75,14 @@ runner when claimed. Kinds:
 | `video` | the file is a video (`mov`, `mp4`, `m4v`, `avi`) and its video work is `pending` | reads the original over its temporary link (ffmpeg seeks with Range, no whole download), uploads the poster as `lg` and `sm` JPEGs and a hover clip, reports length, size, recording time and location. Only a runner with ffmpeg asks for it |
 | `locate` | the file is a video whose video work is `done` and whose location was queued to be read: the videos indexed before the runner read locations, when they had no position | reads only the tags of the original over its temporary link (ffprobe), uploads nothing, reports the location if there is one. Only a runner with ffprobe asks for it; a runner that does not know `locate` never asks, and is unaffected |
 | `faces` | the photo has a thumbnail (`done`) and its faces are `pending` | reads the `lg` thumbnail, detects and embeds faces, uploads crops |
+| `embed` | the photo has a thumbnail (`done`) and its embedding is `pending`; those a person marked as clutter or not are handed out first | reads the `sm` thumbnail (`lg` when `sm` is too small for the model) and embeds it. Only a runner that has the model asks for it, and it wakes the machine only if the last `Report` named it |
 | `reassign` | not a photo: library-wide, wanted after users correct faces | recomputes automatic assignments over everything it holds (below) |
 
-A later kind (`embed`, image embeddings) will be one more entry of the same shape. Captions are not the runner's: the Worker makes them (see `README.md`).
+Another kind would be one more entry of the same shape. Captions are not the runner's: the Worker makes them (see `README.md`).
 
 ### `Claim`
 
-Args: `kinds` (array of `render`, `video`, `locate`, `faces`, `reassign`; a runner without ffmpeg leaves `video` and `locate` out; required, in the order you want them filled), `limit` (1 to 100,
+Args: `kinds` (array of `render`, `video`, `locate`, `faces`, `embed`, `reassign`; a runner without ffmpeg leaves `video` and `locate` out; required, in the order you want them filled), `limit` (1 to 100,
 default 1: the total across kinds), `lease_s` (60 to 3600, default 600).
 
 Result: `{"items": [...], "next_at": 1767225600000 | null, "reassign_ready": false, "auto_merge": true, "source": "<id>"}`.
@@ -110,6 +111,8 @@ period before a reassign pass ends); `null` when nothing is waiting for time. Sl
  "version": "c3d4...", "attempt": 1, "lease_until": 1767225600000}
 {"kind": "faces", "photo_id": 13, "dropbox_id": "id:DeF", "width": 4032, "height": 3024,
  "version": "77aa...", "attempt": 1, "lease_until": 1767225600000}
+{"kind": "embed", "photo_id": 13, "dropbox_id": "id:DeF", "width": 4032, "height": 3024,
+ "version": "77aa...", "attempt": 1, "lease_until": 1767225600000}
 {"kind": "reassign", "attempt": 1, "lease_until": 1767225600000}
 ```
 
@@ -121,7 +124,7 @@ A photo that was leased five times without ever getting a result or a `Fail` is 
 
 ### `Release` and `Extend`
 
-Both take `items`, a list of at most 100 claims named as in `Finish`: `{"kind": "render" | "video" | "locate" | "faces", "photo_id": 12,
+Both take `items`, a list of at most 100 claims named as in `Finish`: `{"kind": "render" | "video" | "locate" | "faces" | "embed", "photo_id": 12,
 "attempt": 1, "version": "9f2c..."}` or `{"kind": "reassign", "attempt": 1}`. A claim that is no longer the current one
 (claimed again, the file changed, finished, no longer in the queue) is **not** an error of the call: it is listed in
 `stale` as `{"index": 2, "message": "..."}` (index into `items`) and the others are applied. A call whose `items` is empty
@@ -236,6 +239,13 @@ face with no overlapping new face loses its assignment.
 **Changing models.** Embeddings of different models are not comparable. `RequeueFaces` with `{"model": "buffalo_l@2"}`
 puts every photo whose faces were found by another model back in the `faces` queue (`{"requeued": 1234}`), and wakes you.
 Call it at startup if the runner's model changed; it is a no-op otherwise.
+
+### `Finish` for `embed`
+
+Call `Finish` with `kind: "embed"`, `photo_id`, `attempt`, `version`, `model` (name and version, at most 100 characters)
+and `embedding`: **768 float32, little-endian, L2-normalized, as standard base64** (3072 bytes, 4096 characters), checked
+as a face's is (length, no NaN or infinity, norm 1 +/- 0.02). The embedding and the `done` state are written together. A
+file with new content loses its embedding and is queued again.
 
 ### `Finish` for `reassign`
 

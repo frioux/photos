@@ -168,6 +168,8 @@ func (r *Runner) process(soft, hard, bctx context.Context, h *held) (out outcome
 		err = r.locate(ctx, it)
 	case "faces":
 		ids, err = r.faces(ctx, it)
+	case "embed":
+		err = r.embed(ctx, it)
 	default:
 		err = permanent("unknown kind %q", it.Kind)
 	}
@@ -567,4 +569,32 @@ func (r *Runner) faces(ctx context.Context, it item) ([]int64, error) {
 	r.log.Info("faces", "photo", it.PhotoID, "found", len(found), "fetch_ms", fetch.Milliseconds(), "decode_ms", decoded.Milliseconds(),
 		"detect_embed_ms", detect.Milliseconds(), "store_ms", time.Since(t0).Milliseconds())
 	return ids, nil
+}
+
+// ---- embed ----
+
+// The embedding model takes a 224 px square, squashed from the whole picture: the sm thumbnail has that many pixels
+// on both sides unless the picture is very long, and then the lg one is fetched instead.
+const embedMinSide = 224
+
+func (r *Runner) embed(ctx context.Context, it item) error {
+	var img *decode.Image
+	for _, size := range []string{"sm", "lg"} {
+		data, err := r.cloud.GetThumb(ctx, it.DropboxID, size, 16<<20)
+		if err != nil {
+			return fmt.Errorf("fetch %s: %w", size, err)
+		}
+		if img, err = decode.DecodeUpright(data); err != nil {
+			return permanent("the %s thumbnail is not decodable: %v", size, err)
+		}
+		if b := img.RGBA.Bounds(); min(b.Dx(), b.Dy()) >= embedMinSide {
+			break
+		}
+	}
+	vec, err := r.cfg.Embedder.Embed(img.RGBA)
+	if err != nil {
+		return fmt.Errorf("embed: %w", err)
+	}
+	return r.cloud.Call(ctx, "Finish", map[string]any{"kind": "embed", "photo_id": it.PhotoID, "attempt": it.Attempt, "version": it.Version,
+		"model": r.cfg.Embedder.Model(), "embedding": mirror.EncodeVec(vec)}, nil)
 }

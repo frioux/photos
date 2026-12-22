@@ -236,5 +236,6 @@ keeps photos that have every word (the last word also as a prefix), newest first
 it finds nothing, and one over 200 characters is a 400. There is no relevance ranking. `GET /api/photos/{id}` returns `caption` and `tags`.
 The timeline has the search box (the query is in the URL as `q`), and the lightbox shows the caption and tags, which search when tapped.
 
-Image-embedding search (the runner's SigLIP vectors) would be one more per-photo kind in `work.ts` and a vector ranking
-beside this text filter; nothing for it is built here.
+The runner makes a SigLIP 2 image embedding of every photo (the `embed` kind in `work.ts`, stored in `photo_embeddings`;
+a marked photo's is kept in `clutter_examples` when the photo is purged). Image-embedding search would be a vector
+ranking over them beside this text filter; nothing for it is built here.

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Unloader is implemented by a Detector that can let go of its models (and so of
+// Unloader is implemented by a Detector or Embedder that can let go of its models (and so of
 // GPU memory) and load them again when it is next used.
 type Unloader interface{ Unload() }
 
@@ -134,8 +134,10 @@ func (r *Runner) pauseForGame(soft context.Context) bool {
 	if !r.playing.Load() {
 		return false
 	}
-	if u, ok := r.det.(Unloader); ok {
-		u.Unload()
+	for _, model := range []any{r.det, r.cfg.Embedder} {
+		if u, ok := model.(Unloader); ok {
+			u.Unload()
+		}
 	}
 	r.awake.set(false)
 	r.setPhase(soft, "waiting for a game to finish")

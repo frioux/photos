@@ -187,7 +187,7 @@ describe("the video kind", () => {
     await upload("a", item.version);
     await ok("Finish", { kind: "video", photo_id: id, attempt: 1, version: item.version, duration: 61.2, width: 10, height: 20, preview: true });
     expect(await list()).toMatchObject({ kind: "video", duration: 61.2, preview: true, width: 10, height: 20 });
-    expect(await rpc("Claim", { kinds: ["video", "embed"] })).toMatchObject({ error: { code: "invalid" } });
+    expect(await rpc("Claim", { kinds: ["video", "caption"] })).toMatchObject({ error: { code: "invalid" } });
   });
 });
 

@@ -46,7 +46,7 @@ if [ ! -f "$conf" ]; then
 #PHOTOS_RUNNER_TOKEN=...
 
 # Flags for `runner run`, split on spaces. Examples:
-#PHOTOS_RUNNER_FLAGS="-kinds render,faces,reassign -faces buffalo_l -workers 3"
+#PHOTOS_RUNNER_FLAGS="-kinds render,faces,embed,reassign -faces buffalo_l -workers 3"
 ENV
 	chmod 600 "$conf"
 	echo "wrote $conf; fill in PHOTOS_CLOUD and PHOTOS_RUNNER_TOKEN"

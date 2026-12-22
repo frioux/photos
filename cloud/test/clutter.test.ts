@@ -22,32 +22,32 @@ describe("clutter marks", () => {
     const a = await seed("a");
     const b = await seed("b");
     expect((await detail(a)).clutter).toBeNull();
-    expect(await counts()).toEqual({ yes: 0, no: 0 });
+    expect(await counts()).toEqual({ yes: 0, no: 0, kept: 0, waiting: 0 });
 
     expect(await J(await mark([a, b, 9999], "yes"))).toEqual({ ids: [a, b] });
     expect((await detail(a)).clutter).toBe("yes");
     expect((await detail(a)).tags).toEqual([]);
     expect(await listed("clutter_yes")).toEqual([a, b]);
-    expect(await counts()).toEqual({ yes: 2, no: 0 });
+    expect(await counts()).toMatchObject({ yes: 2, no: 0 });
 
     await mark([a], "no");
     expect((await detail(a)).clutter).toBe("no");
     expect(await rows(a)).toEqual(["clutter_no"]);
     expect(await listed("clutter_yes")).toEqual([b]);
     expect(await listed("clutter_no")).toEqual([a]);
-    expect(await counts()).toEqual({ yes: 1, no: 1 });
+    expect(await counts()).toMatchObject({ yes: 1, no: 1 });
 
     await mark([a, b], null);
     expect((await detail(a)).clutter).toBeNull();
     expect(await rows(a)).toEqual([]);
-    expect(await counts()).toEqual({ yes: 0, no: 0 });
+    expect(await counts()).toMatchObject({ yes: 0, no: 0 });
   });
 
   it("stay on a photo in the bin, which the counts leave out", async () => {
     const a = await seed("a");
     await mark([a], "yes");
     expect((await call("POST", "/api/photos/trash", { ids: [a] }, ed.cookie)).status).toBe(200);
-    expect(await counts()).toEqual({ yes: 0, no: 0 });
+    expect(await counts()).toMatchObject({ yes: 0, no: 0 });
     await call("POST", "/api/photos/restore", { ids: [a] }, ed.cookie);
     expect((await detail(a)).clutter).toBe("yes");
   });

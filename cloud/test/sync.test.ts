@@ -518,7 +518,7 @@ describe("indexes and settings", () => {
   it("answers the status counts from indexes", async () => {
     const plan = async (query: string) => (await libraryRows<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`)).map((r) => r.detail).join(" | ");
     // The queries status() runs: SHOWN also reads trashed_at, so the indexes hold it.
-    const counts = await plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5");
+    const counts = await plan("SELECT thumb_state, meta_state, face_state, render_state, embed_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5, 6");
     expect(counts).toContain("COVERING INDEX photos_status");
     expect(counts).not.toContain("TEMP B-TREE");
     expect(await plan("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1")).toContain("COVERING INDEX photos_source");

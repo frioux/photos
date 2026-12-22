@@ -32,13 +32,22 @@ type Detector interface {
 	Detect(img *image.RGBA) ([]faces.Face, faces.Timings, error)
 }
 
+// Embedder turns an upright image into its embedding, which the classifier of clutter learns from.
+type Embedder interface {
+	// Model is "name@version", stored with each embedding.
+	Model() string
+	// Embed returns the L2-normalised embedding.
+	Embed(img *image.RGBA) ([]float32, error)
+}
+
 // DefaultMergeThreshold is the similarity score (see cluster.Similarities) at which an automatic merge is
 // proposed. See the README for how it was chosen.
 const DefaultMergeThreshold = 0.62
 
 // Config is what the loop is told.
 type Config struct {
-	Kinds        []string // render, video, locate, faces, reassign: the kinds claimed, in this order
+	Kinds        []string // render, video, locate, faces, embed, reassign: the kinds claimed, in this order
+	Embedder     Embedder // needed by the embed kind
 	Batch        int      // items claimed at once (default 8)
 	LeaseSeconds int      // lease of a batch (default 900); it must cover the batch
 	Workers      int      // items in flight (default 3)
@@ -181,12 +190,16 @@ func New(cfg Config, c *cloud.Client, det Detector) (*Runner, error) {
 	for _, k := range cfg.Kinds {
 		switch k {
 		case "render", "video", "locate":
+		case "embed":
+			if cfg.Embedder == nil {
+				return nil, errors.New("kind embed needs an image embedding model")
+			}
 		case "faces", "reassign":
 			if det == nil {
 				return nil, fmt.Errorf("kind %s needs a face model", k)
 			}
 		default:
-			return nil, fmt.Errorf("unknown kind %q (render, video, locate, faces, reassign)", k)
+			return nil, fmt.Errorf("unknown kind %q (render, video, locate, faces, embed, reassign)", k)
 		}
 	}
 	if len(cfg.Kinds) == 0 {

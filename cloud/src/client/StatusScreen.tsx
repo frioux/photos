@@ -227,7 +227,7 @@ export function StatusScreen({ user }: { user: User }) {
     await api("POST", "/api/status/retry");
     await load();
   });
-  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.video.failed ?? 0) + (status?.queues.locate.failed ?? 0) + (status?.queues.faces.failed ?? 0) + (status?.captions.counts.failed ?? 0);
+  const failures = (status?.thumbs.failed ?? 0) + (status?.meta.failed ?? 0) + (status?.queues.render.failed ?? 0) + (status?.queues.video.failed ?? 0) + (status?.queues.locate.failed ?? 0) + (status?.queues.faces.failed ?? 0) + (status?.queues.embed.failed ?? 0) + (status?.captions.counts.failed ?? 0);
 
   return (
     <div class="screen">
@@ -298,6 +298,8 @@ export function StatusScreen({ user }: { user: User }) {
                     <a href={NOT_CLUTTER_URL} onClick={go(NOT_CLUTTER_URL)}>
                       {count(status.clutter.no)} not
                     </a>
+                    {status.clutter.kept > 0 && `, ${count(status.clutter.kept)} kept from deleted`}
+                    {status.clutter.waiting > 0 && `, ${count(status.clutter.waiting)} waiting for embedding`}
                   </b>
                 </li>
                 <li>
@@ -390,6 +392,7 @@ export function StatusScreen({ user }: { user: User }) {
                 <Queue title="Videos" q={status.queues.video} />
                 <Queue title="Video locations" q={status.queues.locate} />
                 <Queue title="Faces" q={status.queues.faces} />
+                <Queue title="Embeddings" q={status.queues.embed} />
                 <li>
                   <span>Reassign pass</span>
                   <b>{status.queues.reassign.ready + status.queues.reassign.leased + status.queues.reassign.waiting > 0 ? "wanted" : "none"}</b>
@@ -397,6 +400,7 @@ export function StatusScreen({ user }: { user: User }) {
               </ul>
             </section>
             <Counts title="Faces" counts={status.faces} />
+            <Counts title="Image embeddings" counts={status.embed} />
             <Captions c={status.captions} owner={user.role === "owner"} onChanged={load} />
             <section class="card">
               <h2>People</h2>

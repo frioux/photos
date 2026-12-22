@@ -32,11 +32,14 @@ and Cloudflare container.
   - Language: Go, no Python at runtime. A spike on an M2 Pro ran every stage from Go: SCRFD and ArcFace and
     SigLIP 2 through `yalue/onnxruntime_go` (cgo, needs `libonnxruntime` installed), HEIC through
     `gen2brain/heic`, and captions through a `llama-server` child process as podpipes does. On the Mac the
-    face models are fastest on CoreML (NeuralNetwork format) and SigLIP on CPU. Linux with CUDA is not yet tried.
+    face models are fastest on CoreML (NeuralNetwork format) and SigLIP on CPU. SigLIP on CUDA is not yet tried.
   - Videos: `ffmpeg` and `ffprobe` (with libx264) are the runner's one system dependency besides `libonnxruntime`
     (`brew install ffmpeg`; `sudo dnf install ffmpeg` on Nobara). The `video` kind makes the poster (the video's
     thumbnails), a three-second muted hover clip (`thumbs/{id}/preview.mp4`, served with Range), the length and the
     recording time, reading the Dropbox temporary link directly. A runner without ffmpeg does not claim `video`.
+  - Image embeddings (`embed`): every photo with a thumbnail, from its `sm` thumbnail (`lg` when `sm` is under 224 px on
+    a side), with the SigLIP 2 vision model alone (372 MB, downloaded by the runner on first use). A runner that cannot
+    load it does not claim `embed`, and `embed` work wakes the machine only if the runner last reported that kind.
   - Gemma 4 thinks by default: caption requests need `"chat_template_kwargs":{"enable_thinking":false}`.
 - The Linux runner updates itself: `npm run deploy` is the only step. A build step in `cloud/` packs the tracked
   runner source (less tests and testdata) into a deterministic tarball bundled in the Worker, its SHA-256 the source id;
@@ -59,7 +62,12 @@ and Cloudflare container.
   label), as the hidden tag `clutter_yes` or `clutter_no` (`CLUTTER_YES`, `CLUTTER_NO`; source `user`; never both, and
   neither means nobody has said). Editors and owners mark in the lightbox and the select bar (`POST /api/photos/clutter`),
   and the status screen counts them and links to them. They are the examples a classifier will use; there is none yet.
-  Like any tag they go when the photo's row is purged, so a classifier must keep what it learns from a photo elsewhere.
+  What it will learn from is a SigLIP 2 image embedding of every photo (the runner's `embed` kind, marked photos first,
+  `photo_embeddings`). Like any tag a mark goes when the photo's row is purged, and the household usually deletes clutter,
+  so a trigger first copies a marked photo's mark and embedding into `clutter_examples`, which keeps them for good (no
+  path, no picture). A marked photo is embedded also while in the bin or deleted, up to the purge (`markedEmbeds`), since
+  marking and deleting go together. Marked videos, and photos purged before they were embedded, leave nothing there.
+  Nothing ever deletes a photo because it is marked or classified as clutter: the app marks and suggests, a person deletes.
 - A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
   (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
   one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder

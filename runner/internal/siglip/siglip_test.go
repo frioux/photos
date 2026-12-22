@@ -118,3 +118,35 @@ func TestTextRanksImages(t *testing.T) {
 		}
 	}
 }
+
+// The runner's embed work loads the vision model alone, and must get the vectors the pair gives.
+func TestVisionOnlyEmbedsAsThePairDoes(t *testing.T) {
+	st := &models.Store{Dir: models.DefaultDir()}
+	set, _ := models.Lookup("siglip2_base")
+	if !st.Present(set) {
+		t.Skipf("siglip2_base not present in %s; fetch with: go run . models download siglip2_base", st.Dir)
+	}
+	img, err := decode.Open(filepath.Join("..", "..", "testdata", "scenes", "cat.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [2][]float32
+	for i, load := range []func(context.Context, *models.Store, string) (*Engine, error){LoadVision, Load} {
+		e, err := load(context.Background(), st, "siglip2_base")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		for range 3 {
+			v, took, err := e.EmbedImage(img.RGBA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s: %v", e.Provider, took)
+			got[i] = v
+		}
+	}
+	if len(got[0]) != 768 || cluster.Dot(got[0], got[1]) < 0.9999 {
+		t.Errorf("%d dims, cosine %v", len(got[0]), cluster.Dot(got[0], got[1]))
+	}
+}

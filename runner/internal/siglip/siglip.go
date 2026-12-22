@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,11 @@ const (
 	eosID   = 1
 )
 
-// Engine is a loaded SigLIP 2 model pair.
+// visionFile is all that embedding images needs; the other files (1.1 GB of text model and the tokenizer) are for
+// queries.
+const visionFile = "vision_model.onnx"
+
+// Engine is a loaded SigLIP 2 model pair, or the vision model alone (LoadVision), which embeds no text.
 type Engine struct {
 	Model    string
 	Version  string
@@ -39,19 +44,27 @@ type Engine struct {
 
 // Load opens the set's vision and text models and tokenizer.
 func Load(ctx context.Context, store *models.Store, name string) (*Engine, error) {
+	return load(ctx, store, name, true)
+}
+
+// LoadVision opens the set's vision model only, downloading nothing else: the Engine embeds images and not text.
+func LoadVision(ctx context.Context, store *models.Store, name string) (*Engine, error) {
+	return load(ctx, store, name, false)
+}
+
+func load(ctx context.Context, store *models.Store, name string, text bool) (*Engine, error) {
 	set, err := models.Lookup(name)
 	if err != nil {
 		return nil, err
+	}
+	if !text {
+		set.Files = slices.DeleteFunc(slices.Clone(set.Files), func(f models.File) bool { return f.Name != visionFile })
 	}
 	// Downloaded on first use; a no-op once present.
 	if err := store.Ensure(ctx, set); err != nil {
 		return nil, err
 	}
 	if err := ep.Init(""); err != nil {
-		return nil, err
-	}
-	tok, err := sp.NewProcessorFromPath(store.Path(set, "tokenizer.model"))
-	if err != nil {
 		return nil, err
 	}
 	open := func(file string) (*ort.DynamicAdvancedSession, string, error) {
@@ -65,22 +78,29 @@ func Load(ctx context.Context, store *models.Store, name string) (*Engine, error
 		}
 		return ep.NewSession(p, []string{in[0].Name}, []string{out[0].Name, out[1].Name}, ep.Embed)
 	}
-	vis, prov, err := open("vision_model.onnx")
-	if err != nil {
+	e := &Engine{Model: name, Version: set.Version}
+	if e.vis, e.Provider, err = open(visionFile); err != nil {
 		return nil, err
 	}
-	txt, _, err := open("text_model.onnx")
+	if !text {
+		return e, nil
+	}
+	if e.tok, err = sp.NewProcessorFromPath(store.Path(set, "tokenizer.model")); err == nil {
+		e.txt, _, err = open("text_model.onnx")
+	}
 	if err != nil {
-		vis.Destroy()
+		e.vis.Destroy()
 		return nil, err
 	}
-	return &Engine{Model: name, Version: set.Version, Provider: prov, vis: vis, txt: txt, tok: tok}, nil
+	return e, nil
 }
 
 // Close releases the sessions.
 func (e *Engine) Close() {
 	e.vis.Destroy()
-	e.txt.Destroy()
+	if e.txt != nil {
+		e.txt.Destroy()
+	}
 }
 
 // Tokenize turns a query into the 64 input ids the text model takes.

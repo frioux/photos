@@ -50,6 +50,7 @@ type fakeWorker struct {
 	previewVer           map[string]string
 	crops                map[int64][]byte
 	calls                []fCall
+	gets                 []string // thumbnails asked for, as "<dropbox id>/<size>"
 	rev                  int64
 	nextFace, nextPerson int64
 	conns                []*websocket.Conn
@@ -147,7 +148,7 @@ func (f *fakeWorker) now() int64 { return time.Now().UnixMilli() }
 // ---- seeding ----
 
 func newPhoto(id int64) *fPhoto {
-	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending", "video": "pending", "locate": "done"},
+	return &fPhoto{id: id, dropbox: fmt.Sprintf("id:p%d", id), version: fmt.Sprintf("v%d", id), state: map[string]string{"render": "pending", "faces": "pending", "video": "pending", "locate": "done", "embed": "pending"},
 		tries: map[string]int{}, after: map[string]int64{}, errs: map[string]string{}, perm: map[string]bool{}}
 }
 
@@ -439,6 +440,7 @@ func (f *fakeWorker) handleThumb(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch r.Method {
 	case "GET":
+		f.gets = append(f.gets, key)
 		var data []byte
 		for _, p := range f.photos {
 			if p.dropbox == parts[0] && parts[1] == "lg" && p.lg != nil {
@@ -931,6 +933,17 @@ func (f *fakeWorker) current(kind string, a map[string]any) (*fPhoto, map[string
 
 func (f *fakeWorker) finish(a map[string]any) (any, map[string]any) {
 	switch a["kind"] {
+	case "embed":
+		p, e := f.current("embed", a)
+		if e != nil {
+			return nil, e
+		}
+		vec, _ := a["embedding"].(string)
+		if b, err := base64.StdEncoding.DecodeString(vec); err != nil || len(b) != 768*4 {
+			return nil, fail("invalid", "embedding: expected 3072 bytes")
+		}
+		p.meta, p.state["embed"] = a, "done"
+		return map[string]any{}, nil
 	case "reassign":
 		if int(num(a, "attempt")) != f.reassignTries || f.reassignClaimed <= f.reassignDone {
 			return nil, fail("conflict", "reassign claimed again")

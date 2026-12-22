@@ -297,7 +297,7 @@ it("upgrades git HEAD's schema in place: caption columns, the text index filled 
       expect.arrayContaining(["caption_state", "caption_tries", "caption_after", "caption_error", "caption_model", "caption", "tags"]),
     );
     expect(names("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual(expect.arrayContaining(["photo_text", "photo_tags", "caption_batches", "caption_batch_photos", "caption_usage"]));
-    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["people_changed_delete", "people_changed_insert", "people_changed_update", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
+    expect(names("SELECT name FROM sqlite_master WHERE type = 'trigger'").sort()).toEqual(["clutter_example_keep", "people_changed_delete", "people_changed_insert", "people_changed_update", "photo_embeddings_delete", "photo_no_thumbnail_off", "photo_no_thumbnail_on", "photo_tags_delete", "photo_text_delete", "photo_text_insert", "photo_text_update"]);
     expect(names("SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(expect.arrayContaining(["photos_caption_todo", "photos_attention", "photos_faces_todo", "photos_timeline"]));
     // The index of photos in need of attention now knows about captions.
     expect(rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0].sql).toContain("caption_state");
@@ -606,7 +606,7 @@ it("replaces the status indexes made before they held trashed_at, which could no
     new Library(state, workerEnv);
     await new Promise((r) => setTimeout(r, 20)); // the constructor's migration runs behind blockConcurrencyWhile
     const plan = (q: string) => sql.exec(`EXPLAIN QUERY PLAN ${q}`).toArray().map((r) => r.detail).join(" | ");
-    expect(plan("SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5")).toContain("COVERING INDEX photos_status");
+    expect(plan("SELECT thumb_state, meta_state, face_state, render_state, embed_state, kind, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1, 2, 3, 4, 5, 6")).toContain("COVERING INDEX photos_status");
     expect(plan("SELECT taken_source, COUNT(*) AS n FROM photos WHERE deleted_at IS NULL AND trashed_at IS NULL GROUP BY 1")).toContain("COVERING INDEX photos_source");
   });
 });
@@ -658,3 +658,27 @@ it("queues the videos indexed before locations were read, and only those with a 
   });
 });
 
+
+it("queues every photo already there for its embedding, and remakes the indexes that need the new column", async () => {
+  const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName("upgrade-embed"));
+  await runInDurableObject(stub, async (_old: Library, state) => {
+    const sql = state.storage.sql;
+    await state.storage.deleteAlarm();
+    sql.exec(`INSERT INTO photos (dropbox_id, path_lower, path_display, rev, size, server_modified, kind, thumb_state, meta_state)
+      VALUES ('id:a', '/a', '/a', 'r', 10, '2020-01-02T03:04:05Z', 'photo', 'done', 'done')`);
+    // The table as the version before the embedding columns made it.
+    for (const index of ["photos_embed_todo", "photos_status", "photos_attention"]) sql.exec(`DROP INDEX ${index}`);
+    sql.exec("CREATE INDEX photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, trashed_at, deleted_at) WHERE deleted_at IS NULL");
+    sql.exec("CREATE INDEX photos_attention ON photos (id) WHERE deleted_at IS NULL AND face_state = 'failed'");
+    for (const c of ["embed_state", "embed_tries", "embed_after", "embed_error"]) sql.exec(`ALTER TABLE photos DROP COLUMN ${c}`);
+
+    const lib = new Library(state, workerEnv);
+    await new Promise((r) => setTimeout(r, 20));
+    const rows = (q: string) => sql.exec(q).toArray() as Record<string, unknown>[];
+    expect(rows("SELECT embed_state, embed_tries, embed_after, embed_error FROM photos")).toEqual([{ embed_state: "pending", embed_tries: 0, embed_after: 0, embed_error: null }]);
+    for (const index of ["photos_status", "photos_attention", "photos_embed_todo"]) {
+      expect(String(rows(`SELECT sql FROM sqlite_master WHERE name = '${index}'`)[0].sql)).toContain("embed_");
+    }
+    expect(lib.status()).toMatchObject({ embed: { pending: 1 }, queues: { embed: { ready: 1 } } });
+  });
+});

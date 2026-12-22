@@ -1,6 +1,7 @@
 import type { QueueDepth, WorkKind } from "../shared/types";
+import { CLUTTER_NO, CLUTTER_YES } from "../shared/types";
 import { derived, deriveDate, wallClock } from "./capture";
-import { FaceStore, parseNewFaces, type Db } from "./faces";
+import { decodeEmbedding, FaceStore, parseNewFaces, type Db } from "./faces";
 import { int, invalid, list, num, obj, RpcError, str, type Args } from "./rpc";
 
 // Names the content of a photo in thumbnail URLs and in the R2 object's metadata: it changes when the content does.
@@ -12,6 +13,8 @@ export const LEASE_MIN = 60_000;
 export const LEASE_MAX = 60 * 60_000;
 export const MAX_CLAIM = 100;
 const REASSIGN_WAIT_MAX = 60 * 60_000;
+// A SigLIP 2 image embedding.
+const IMAGE_DIM = 768;
 
 // 1, 5, 25 and 125 minutes after the first four failures.
 export const waitAfter = (tries: number): number => 60_000 * 5 ** (tries - 1);
@@ -19,7 +22,7 @@ export const waitAfter = (tries: number): number => 60_000 * 5 ** (tries - 1);
 // Per-photo work. A kind owns four columns of `photos`: `<state>` (pending | done | failed), `<prefix>_tries` (claims
 // in this round), `<prefix>_after` (not claimable before this time, ms: a lease while the runner holds the photo, a
 // wait after a failure) and `<prefix>_error`. The photo is in the queue when `where` holds and the state is pending.
-// A later kind (`embed`) is one more entry here and the same four columns. Captions are the Worker's own (captions.ts).
+// Another kind is one more entry here and the same four columns. Captions are the Worker's own (captions.ts).
 interface Kind {
   state: string;
   tries: string;
@@ -28,7 +31,7 @@ interface Kind {
   where: string;
 }
 
-export const KINDS: Record<"render" | "faces" | "video" | "locate", Kind> = {
+export const KINDS: Record<"render" | "faces" | "video" | "locate" | "embed", Kind> = {
   render: { state: "render_state", tries: "render_tries", after: "render_after", error: "render_error", where: "thumb_state = 'unsupported' AND kind = 'photo'" },
   // A video's poster (it becomes its thumbnails), preview clip and metadata. The runner asks for it only when it has ffmpeg.
   video: { state: "video_state", tries: "video_tries", after: "video_after", error: "video_error", where: "kind = 'video'" },
@@ -36,17 +39,52 @@ export const KINDS: Record<"render" | "faces" | "video" | "locate", Kind> = {
   // for it but by the migration that added the column, since a video's own work reports its location.
   locate: { state: "locate_state", tries: "locate_tries", after: "locate_after", error: "locate_error", where: "kind = 'video' AND video_state = 'done'" },
   faces: { state: "face_state", tries: "face_tries", after: "face_after", error: "face_error", where: "thumb_state = 'done' AND kind = 'photo'" },
+  // The image embedding, what a classifier of clutter will learn from and be asked about.
+  embed: { state: "embed_state", tries: "embed_tries", after: "embed_after", error: "embed_error", where: "thumb_state = 'done' AND kind = 'photo'" },
 };
+
+// The embeddings, and those kept from marked photos whose rows are gone: a person usually deletes clutter, and the
+// examples must outlive it. The keeping trigger runs BEFORE the delete, so it reads the mark and the embedding ahead of
+// every AFTER DELETE trigger that clears them.
+export const EMBED_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS photo_embeddings (photo_id INTEGER PRIMARY KEY, model TEXT NOT NULL, embedding BLOB NOT NULL);
+  CREATE TABLE IF NOT EXISTS clutter_examples (
+    id INTEGER PRIMARY KEY,
+    mark TEXT NOT NULL CHECK (mark IN ('yes', 'no')),
+    model TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    content_hash TEXT,
+    kept_at TEXT NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS clutter_example_keep BEFORE DELETE ON photos BEGIN
+    INSERT INTO clutter_examples (mark, model, embedding, content_hash, kept_at)
+      SELECT CASE t.tag WHEN '${CLUTTER_YES}' THEN 'yes' ELSE 'no' END, e.model, e.embedding, old.content_hash, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      FROM photo_embeddings e JOIN photo_tags t ON t.photo_id = e.photo_id
+      WHERE e.photo_id = old.id AND t.tag IN ('${CLUTTER_YES}', '${CLUTTER_NO}') AND t.removed = 0;
+  END;
+  CREATE TRIGGER IF NOT EXISTS photo_embeddings_delete AFTER DELETE ON photos BEGIN
+    DELETE FROM photo_embeddings WHERE photo_id = old.id;
+  END;
+`;
 
 // What waits for the runner: the photos a user has put in the bin are not handed out. A result for one that was claimed
 // before it went there is still taken (see `wanted`), so the work is not lost.
-const wanted = (k: Kind) => `${k.state} = 'pending' AND ${k.where} AND deleted_at IS NULL`;
+const pending = (k: Kind) => `${k.state} = 'pending' AND ${k.where}`;
+const wanted = (k: Kind) => `${pending(k)} AND deleted_at IS NULL`;
 const queued = (k: Kind) => `${wanted(k)} AND trashed_at IS NULL`;
 
 // What each queue scan reads, built from the same text as the queries so SQLite can use it.
 export const WORK_INDEXES = Object.entries(KINDS)
   .map(([name, k]) => `CREATE INDEX IF NOT EXISTS photos_${name}_todo ON photos (${k.after}, id) WHERE ${queued(k)};`)
   .join("\n");
+
+// The marked photos that wait for their embedding (`extra` is more conditions on `photos`), also those in the bin and
+// those deleted and not yet purged: a person marks clutter and deletes it in one go, and the example is only kept if the
+// embedding is there by the purge. The thumbnails stay until then. CROSS JOIN makes the marks the outer loop, so this
+// reads as many rows as there are marks, not the queue.
+const markedEmbeds = (extra: string) =>
+  `FROM photo_tags t CROSS JOIN photos ON photos.id = t.photo_id
+   WHERE t.tag IN ('${CLUTTER_YES}', '${CLUTTER_NO}') AND t.removed = 0 AND ${pending(KINDS.embed)} AND ${extra}`;
 
 const isKind = (v: string): v is keyof typeof KINDS => v in KINDS;
 
@@ -82,7 +120,7 @@ export class Work {
   // Leases up to `limit` items of the given kinds, in the order named. `next_at` is when, with nobody doing anything,
   // something more becomes claimable (a lease runs out, a wait ends); null when nothing is waiting for time.
   claim(a: Args): { items: unknown[]; next_at: number | null } {
-    if (!Array.isArray(a.kinds) || !a.kinds.length) throw invalid("kinds: expected a non-empty array of render, video, locate, faces, reassign");
+    if (!Array.isArray(a.kinds) || !a.kinds.length) throw invalid("kinds: expected a non-empty array of render, video, locate, faces, embed, reassign");
     const kinds = [...new Set(a.kinds.map((k) => str(k, "kinds[]", 20)))];
     for (const k of kinds) if (k !== "reassign" && !isKind(k)) throw invalid(`kinds: unknown kind ${k}`);
     const limit = a.limit === undefined ? 1 : int(a.limit, "limit", 1, MAX_CLAIM);
@@ -106,12 +144,11 @@ export class Work {
       }
       if (!isKind(kind)) continue;
       const k = KINDS[kind];
+      const columns = `id, dropbox_id, path_display, size, content_hash, rev, width, height, ${k.tries} AS tries`;
       while (items.length < limit) {
-        const rows = this.db.rows(
-          `SELECT id, dropbox_id, path_display, size, content_hash, rev, width, height, ${k.tries} AS tries FROM photos
-           WHERE ${queued(k)} AND ${k.after} <= ? ORDER BY ${k.after}, id LIMIT ?`,
-          t, limit - items.length,
-        );
+        // Photos a person marked as clutter or not are embedded first: they are the examples.
+        let rows = kind === "embed" ? this.db.rows(`SELECT ${columns} ${markedEmbeds(`${k.after} <= ?`)} ORDER BY ${k.after}, id LIMIT ?`, t, limit - items.length) : [];
+        if (!rows.length) rows = this.db.rows(`SELECT ${columns} FROM photos WHERE ${queued(k)} AND ${k.after} <= ? ORDER BY ${k.after}, id LIMIT ?`, t, limit - items.length);
         if (!rows.length) break;
         for (const r of rows) {
           const tries = r.tries as number;
@@ -132,15 +169,18 @@ export class Work {
 
   // The earliest time after `t` at which a queued photo of this kind becomes claimable; null if none waits for time.
   private laterAt(k: Kind, t: number): number | null {
-    return (this.db.rows(`SELECT MIN(${k.after}) AS at FROM photos WHERE ${queued(k)} AND ${k.after} > ?`, t)[0].at as number | null) ?? null;
+    const at = (from: string) => this.db.rows(`SELECT MIN(${k.after}) AS at ${from}`, t)[0].at as number | null;
+    const times = [at(`FROM photos WHERE ${queued(k)} AND ${k.after} > ?`), k === KINDS.embed ? at(markedEmbeds(`${k.after} > ?`)) : null].filter((v) => v !== null);
+    return times.length ? Math.min(...times) : null;
   }
 
   // What a `claim` of every kind would get right now, in a few words; null when it would get nothing.
   readyWork(): string | null {
     if (this.db.getState("work_stopped")) return null;
     const t = this.now();
-    for (const [name, k] of Object.entries(KINDS)) {
-      if (this.db.rows(`SELECT 1 FROM photos WHERE ${queued(k)} AND ${k.after} <= ? LIMIT 1`, t).length) return name === "render" ? "photos wait to be rendered" : name === "video" ? "videos wait for their poster" : name === "locate" ? "videos wait for their location" : "photos wait for their faces";
+    for (const [name, k] of this.wakingKinds()) {
+      const ready = (from: string) => this.db.rows(`SELECT 1 ${from} LIMIT 1`, t).length > 0;
+      if (ready(`FROM photos WHERE ${queued(k)} AND ${k.after} <= ?`) || (k === KINDS.embed && ready(markedEmbeds(`${k.after} <= ?`)))) return name === "render" ? "photos wait to be rendered" : name === "video" ? "videos wait for their poster" : name === "locate" ? "videos wait for their location" : name === "embed" ? "photos wait for their embedding" : "photos wait for their faces";
     }
     return this.reassignReady() ? "a face reassign pass is due" : null;
   }
@@ -150,11 +190,19 @@ export class Work {
     if (this.db.getState("work_stopped")) return null;
     const t = this.now();
     let next = this.reassignAt(t);
-    for (const k of Object.values(KINDS)) {
+    for (const [, k] of this.wakingKinds()) {
       const at = this.laterAt(k, t);
       if (at !== null && (next === null || at < next)) next = at;
     }
     return next;
+  }
+
+  // The kinds whose work is a reason to wake the machine. A runner that could not load the embedding model does not
+  // claim `embed`, and would be woken for it forever: that kind counts only once the runner has said it does it.
+  private wakingKinds(): [string, Kind][] {
+    const report = this.db.rows("SELECT report FROM runner_report")[0];
+    const embeds = !!report && !!(JSON.parse(report.report as string) as { kinds?: string[] }).kinds?.includes("embed");
+    return Object.entries(KINDS).filter(([name]) => name !== "embed" || embeds);
   }
 
   private claimReassign(t: number, lease: number): unknown | null {
@@ -266,7 +314,7 @@ export class Work {
     const attempt = int(a.attempt, "attempt");
     const version = str(a.version, "version", 64);
     const r = this.db.rows(
-      `SELECT id, dropbox_id, content_hash, rev, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${wanted(k)}`, id,
+      `SELECT id, dropbox_id, content_hash, rev, lat, lon, width, height, ${k.tries} AS tries FROM photos WHERE id = ? AND ${kind === "embed" ? pending(k) : wanted(k)}`, id,
     )[0];
     if (!r) throw new RpcError("conflict", `photo ${id} is not waiting for ${kind} any more`);
     if (thumbVersion(r.content_hash, r.rev) !== version) throw new RpcError("conflict", `photo ${id} has new content since it was claimed`);
@@ -281,6 +329,7 @@ export class Work {
     if (kind === "video") return this.finishVideo(a);
     if (kind === "locate") return this.finishLocate(a);
     if (kind === "faces") return this.finishFaces(a);
+    if (kind === "embed") return this.finishEmbed(a);
     throw invalid(`kind: unknown kind ${kind}`);
   }
 
@@ -400,6 +449,17 @@ export class Work {
     return {};
   }
 
+  private finishEmbed(a: Args): Record<string, never> {
+    const model = str(a.model, "model", 100);
+    const embedding = decodeEmbedding(a.embedding, "embedding", IMAGE_DIM);
+    this.db.tx(() => {
+      const id = this.current("embed", a).id as number;
+      this.db.rows("INSERT OR REPLACE INTO photo_embeddings (photo_id, model, embedding) VALUES (?, ?, ?)", id, model, embedding.buffer as ArrayBuffer);
+      this.db.rows("UPDATE photos SET embed_state = 'done', embed_error = NULL, embed_after = 0 WHERE id = ?", id);
+    });
+    return {};
+  }
+
   private finishReassign(a: Args): Record<string, never> {
     this.reassignCurrent(a);
     this.db.setState("reassign_done", this.db.getState("reassign_claimed"));
@@ -485,7 +545,7 @@ export class Work {
     return this.db.rows("SELECT 1 FROM faces WHERE id = ? AND gone = 0", id).length > 0;
   }
 
-  depths(failed: { render: number; faces: number; video: number; locate: number }): Record<WorkKind, QueueDepth> {
+  depths(failed: { render: number; faces: number; video: number; locate: number; embed: number }): Record<WorkKind, QueueDepth> {
     const t = this.now();
     const count = (kind: keyof typeof KINDS, extra: string) => {
       const k = KINDS[kind];
@@ -506,6 +566,7 @@ export class Work {
       video: one("video", failed.video),
       locate: one("locate", failed.locate),
       faces: one("faces", failed.faces),
+      embed: one("embed", failed.embed),
       reassign: { ready: wanted && !held && after <= t ? 1 : 0, leased: wanted && held ? 1 : 0, waiting: wanted && !held && after > t ? 1 : 0, failed: 0 },
     };
   }

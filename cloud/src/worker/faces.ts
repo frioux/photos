@@ -200,15 +200,15 @@ export const toBase64 = (buf: ArrayBuffer): string => {
 };
 
 // 512 little-endian float32, L2-normalized, as base64: anything else is refused.
-export function decodeEmbedding(v: unknown, name: string): Uint8Array {
-  const text = str(v, name, 4000);
+export function decodeEmbedding(v: unknown, name: string, dim = EMBEDDING_BYTES / 4): Uint8Array {
+  const text = str(v, name, dim * 8);
   let bytes: Uint8Array;
   try {
     bytes = Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
   } catch {
     throw invalid(`${name}: not base64`);
   }
-  if (bytes.length !== EMBEDDING_BYTES) throw invalid(`${name}: expected ${EMBEDDING_BYTES} bytes (512 float32), got ${bytes.length}`);
+  if (bytes.length !== dim * 4) throw invalid(`${name}: expected ${dim * 4} bytes (${dim} float32), got ${bytes.length}`);
   const floats = new Float32Array(bytes.buffer);
   let sum = 0;
   for (const f of floats) {

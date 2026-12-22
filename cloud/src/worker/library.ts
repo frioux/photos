@@ -19,7 +19,7 @@ import { CAPTION_SCHEMA, Captions, ftsQuery, hiddenTagSql, refreshTags, TEXT_COL
 import { Merging, PULL_DIFFERENT_DEFAULT, PULL_DIFFERENT_MAX } from "./merging";
 import { FACE_SCHEMA, FaceStore, MAX_CORRECTION, MAX_REBUILD, PULL_DEFAULT, PULL_MAX, PULL_PEOPLE_DEFAULT, PULL_PEOPLE_MAX, MAX_ASSIGNMENTS, MAX_GROUPS, type Db, type PhotoCondition } from "./faces";
 import { int, invalid, list, obj, RpcError, str, type Args } from "./rpc";
-import { thumbVersion, Work, WORK_INDEXES } from "./work";
+import { thumbVersion, Work, EMBED_SCHEMA, WORK_INDEXES } from "./work";
 
 // A deleted row is kept this long, so a move that arrives as delete-then-add finds its row again.
 const PURGE_AFTER = 7 * DAY;
@@ -272,6 +272,10 @@ export class Library extends DurableObject<Env> {
           face_after INTEGER NOT NULL DEFAULT 0,
           face_error TEXT,
           face_model TEXT,
+          embed_state TEXT NOT NULL DEFAULT 'pending',
+          embed_tries INTEGER NOT NULL DEFAULT 0,
+          embed_after INTEGER NOT NULL DEFAULT 0,
+          embed_error TEXT,
           caption_state TEXT NOT NULL DEFAULT 'pending',
           caption_tries INTEGER NOT NULL DEFAULT 0,
           caption_after INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +306,9 @@ export class Library extends DurableObject<Env> {
         ["locate_state", "TEXT NOT NULL DEFAULT 'done'"], ["locate_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["locate_after", "INTEGER NOT NULL DEFAULT 0"], ["locate_error", "TEXT"],
         ["face_tries", "INTEGER NOT NULL DEFAULT 0"], ["face_after", "INTEGER NOT NULL DEFAULT 0"], ["face_error", "TEXT"], ["face_model", "TEXT"],
+        // The image embedding (the `embed` kind): every photo already there is queued by the default.
+        ["embed_state", "TEXT NOT NULL DEFAULT 'pending'"], ["embed_tries", "INTEGER NOT NULL DEFAULT 0"],
+        ["embed_after", "INTEGER NOT NULL DEFAULT 0"], ["embed_error", "TEXT"],
         // The captions (see captions.ts): the same four columns, the model, and what it said (the tags are the JSON cache of photo_tags).
         ["caption_state", "TEXT NOT NULL DEFAULT 'pending'"], ["caption_tries", "INTEGER NOT NULL DEFAULT 0"],
         ["caption_after", "INTEGER NOT NULL DEFAULT 0"], ["caption_error", "TEXT"], ["caption_model", "TEXT"], ["caption", "TEXT"], ["tags", "TEXT"],
@@ -349,13 +356,11 @@ export class Library extends DurableObject<Env> {
           if (!peopleColumns.has(col)) this.sql.exec(`ALTER TABLE people ADD COLUMN ${col} ${ddl}`);
         }
       }
-      // The index of the photos in need of attention was made before captions: it is made again to include them.
-      const attention = this.rows("SELECT sql FROM sqlite_master WHERE name = 'photos_attention'")[0];
-      if (attention && !String(attention.sql).includes("locate_state")) this.sql.exec("DROP INDEX photos_attention");
-      // The indexes status() counts from were made without trashed_at, so they could not cover its queries: made again.
-      for (const name of ["photos_status", "photos_source"]) {
+      // The indexes made before a column they now need are made again: the photos in need of attention include every
+      // kind that can fail, and what status() counts from covers its queries (the embeddings, and before them trashed_at).
+      for (const [name, column] of [["photos_attention", "embed_state"], ["photos_status", "embed_state"], ["photos_source", "trashed_at"]]) {
         const index = this.rows("SELECT sql FROM sqlite_master WHERE name = ?", name)[0];
-        if (index && !String(index.sql).includes("trashed_at")) this.sql.exec(`DROP INDEX ${name}`);
+        if (index && !String(index.sql).includes(column)) this.sql.exec(`DROP INDEX ${name}`);
       }
       const hadPeopleLog = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'people_changes'").length > 0;
       const hadText = this.rows("SELECT 1 FROM sqlite_master WHERE name = 'photo_text'").length > 0;
@@ -370,11 +375,11 @@ export class Library extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS photos_meta_todo ON photos (meta_after, id) WHERE meta_state = 'pending' AND deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_failed;
         -- What status() groups by; trashed_at and deleted_at are in it only so the index covers the query (SHOWN reads both).
-        CREATE INDEX IF NOT EXISTS photos_status ON photos (thumb_state, meta_state, face_state, render_state, kind, trashed_at, deleted_at) WHERE deleted_at IS NULL;
+        CREATE INDEX IF NOT EXISTS photos_status ON photos (thumb_state, meta_state, face_state, render_state, embed_state, kind, trashed_at, deleted_at) WHERE deleted_at IS NULL;
         DROP INDEX IF EXISTS photos_states;
         DROP INDEX IF EXISTS photos_hash;
         CREATE INDEX IF NOT EXISTS photos_attention ON photos (id)
-          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed');
+          WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR embed_state = 'failed' OR caption_state = 'failed');
         -- What a box on the map reads.
         CREATE INDEX IF NOT EXISTS photos_place ON photos (lat, lon) WHERE deleted_at IS NULL AND lat IS NOT NULL;
         CREATE INDEX IF NOT EXISTS photos_live_path ON photos (path_lower) WHERE deleted_at IS NULL;
@@ -387,6 +392,7 @@ export class Library extends DurableObject<Env> {
         ${FACE_SCHEMA}
         ${CAPTION_SCHEMA}
         ${ALBUM_SCHEMA}
+        ${EMBED_SCHEMA}
         CREATE TABLE IF NOT EXISTS runner_report (id INTEGER PRIMARY KEY CHECK (id = 1), report TEXT NOT NULL, reported_at INTEGER NOT NULL);
       `);
       // The photos whose thumbnail failed before the triggers were there to tag them.
@@ -694,6 +700,7 @@ export class Library extends DurableObject<Env> {
     if (changed) {
       this.sql.exec("DELETE FROM photo_tags WHERE photo_id = ? AND source = 'model' AND removed = 0", changed.id as number);
       refreshTags(this.db(), [changed.id as number]);
+      this.sql.exec("DELETE FROM photo_embeddings WHERE photo_id = ?", changed.id as number);
     }
     // New content clears the date (the faces are made again, but until then they say it is unknown).
     this.faces.touchPhotos("dropbox_id = ? AND taken_at IS NOT NULL AND COALESCE(content_hash, rev) IS NOT COALESCE(?, ?)", e.id, e.content_hash ?? null, e.rev);
@@ -701,10 +708,10 @@ export class Library extends DurableObject<Env> {
       `INSERT INTO photos (dropbox_id, path_lower, path_display, rev, content_hash, size, server_modified, client_modified, kind, thumb_state, seen_gen, date_filename)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (dropbox_id) DO UPDATE SET
-         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "locate_error", "face_error", "caption_error", "caption_model", "caption"].map(keep).join(", ")},
-         ${["meta_state", "face_state", "render_state", "video_state", "caption_state"].map(redo).join(", ")},
+         ${["taken_at", "taken_source", "date_media_info", "date_exif_original", "date_exif_digitized", "date_exif_modified", "exif_offset", "date_gps", "lat", "lon", "width", "height", "duration", "preview", "error", "meta_error", "render_error", "video_error", "locate_error", "face_error", "embed_error", "caption_error", "caption_model", "caption"].map(keep).join(", ")},
+         ${["meta_state", "face_state", "render_state", "video_state", "embed_state", "caption_state"].map(redo).join(", ")},
          locate_state = CASE WHEN ${same} THEN photos.locate_state ELSE 'done' END, -- the video's own work reports its location again
-         ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "locate_tries", "locate_after", "face_tries", "face_after", "caption_tries", "caption_after"].map(zero).join(", ")},
+         ${["meta_tries", "meta_after", "render_tries", "render_after", "video_tries", "video_after", "locate_tries", "locate_after", "face_tries", "face_after", "embed_tries", "embed_after", "caption_tries", "caption_after"].map(zero).join(", ")},
          thumb_state = CASE WHEN ${same} THEN photos.thumb_state ELSE excluded.thumb_state END,
          path_lower = excluded.path_lower, path_display = excluded.path_display, rev = excluded.rev,
          content_hash = excluded.content_hash, size = excluded.size, server_modified = excluded.server_modified,
@@ -2005,17 +2012,17 @@ export class Library extends DurableObject<Env> {
 
   // ---- reading ----
   status(): Status {
-    const counts = { thumbs: {}, meta: {}, faces: {} } as Record<string, Partial<Record<WorkState, number>>>;
+    const counts = { thumbs: {}, meta: {}, faces: {}, embed: {} } as Record<string, Partial<Record<WorkState, number>>>;
     let photos = 0;
     let renderFailed = 0;
     for (const r of this.rows(
-      `SELECT thumb_state, meta_state, face_state, render_state, kind, COUNT(*) AS n FROM photos WHERE ${SHOWN} GROUP BY 1, 2, 3, 4, 5`,
+      `SELECT thumb_state, meta_state, face_state, render_state, embed_state, kind, COUNT(*) AS n FROM photos WHERE ${SHOWN} GROUP BY 1, 2, 3, 4, 5, 6`,
     )) {
       const n = r.n as number;
       photos += n;
       if (r.render_state === "failed") renderFailed += n;
-      for (const [key, col] of [["thumbs", "thumb_state"], ["meta", "meta_state"], ["faces", "face_state"]] as const) {
-        if (key === "faces" && r.kind !== "photo") continue; // videos have no faces to wait for
+      for (const [key, col] of [["thumbs", "thumb_state"], ["meta", "meta_state"], ["faces", "face_state"], ["embed", "embed_state"]] as const) {
+        if ((key === "faces" || key === "embed") && r.kind !== "photo") continue; // videos have no faces or embedding to wait for
         const s = r[col] as WorkState;
         counts[key][s] = (counts[key][s] ?? 0) + n;
       }
@@ -2033,6 +2040,7 @@ export class Library extends DurableObject<Env> {
       thumbs: counts.thumbs,
       noThumbnail: this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, NO_THUMBNAIL)[0].n as number,
       clutter: this.clutterCounts(),
+      embed: counts.embed,
       meta: counts.meta,
       dates,
       dateOrder: this.dateOrder(),
@@ -2042,7 +2050,7 @@ export class Library extends DurableObject<Env> {
       runner: this.runnerStatus(),
       waker: this.wakerStatus(),
       queues: this.work.depths({
-        render: renderFailed, faces: counts.faces.failed ?? 0,
+        render: renderFailed, faces: counts.faces.failed ?? 0, embed: counts.embed.failed ?? 0,
         video: this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND video_state = 'failed'`)[0].n as number,
         locate: this.rows(`SELECT COUNT(*) AS n FROM photos WHERE ${SHOWN} AND locate_state = 'failed'`)[0].n as number,
       }),
@@ -2050,8 +2058,8 @@ export class Library extends DurableObject<Env> {
       captions: this.captions.status(),
       rates: { thumbs: this.rate("thumb"), meta: this.rate("meta") },
       failed: this.rows(
-        `SELECT id, path_display, thumb_state, meta_state, render_state, video_state, locate_state, face_state, caption_state, error, meta_error, render_error, video_error, locate_error, face_error, caption_error FROM photos
-         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')
+        `SELECT id, path_display, thumb_state, meta_state, render_state, video_state, locate_state, face_state, embed_state, caption_state, error, meta_error, render_error, video_error, locate_error, face_error, embed_error, caption_error FROM photos
+         WHERE deleted_at IS NULL AND trashed_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR embed_state = 'failed' OR caption_state = 'failed')
          ORDER BY id LIMIT ?`,
         FAILED_LISTED,
       ).flatMap((r) => [
@@ -2061,6 +2069,7 @@ export class Library extends DurableObject<Env> {
         ...(r.video_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "video" as const, error: (r.video_error as string | null) ?? "failed" }] : []),
         ...(r.locate_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "locate" as const, error: (r.locate_error as string | null) ?? "failed" }] : []),
         ...(r.face_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "faces" as const, error: (r.face_error as string | null) ?? "failed" }] : []),
+        ...(r.embed_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "embed" as const, error: (r.embed_error as string | null) ?? "failed" }] : []),
         ...(r.caption_state === "failed" ? [{ id: r.id as number, path: r.path_display as string, stage: "captions" as const, error: (r.caption_error as string | null) ?? "failed" }] : []),
       ]).slice(0, FAILED_LISTED),
     };
@@ -2092,11 +2101,15 @@ export class Library extends DurableObject<Env> {
          face_tries = CASE WHEN face_state = 'failed' THEN 0 ELSE face_tries END,
          face_after = CASE WHEN face_state = 'failed' THEN 0 ELSE face_after END,
          face_state = CASE WHEN face_state = 'failed' THEN 'pending' ELSE face_state END,
+         embed_error = CASE WHEN embed_state = 'failed' THEN NULL ELSE embed_error END,
+         embed_tries = CASE WHEN embed_state = 'failed' THEN 0 ELSE embed_tries END,
+         embed_after = CASE WHEN embed_state = 'failed' THEN 0 ELSE embed_after END,
+         embed_state = CASE WHEN embed_state = 'failed' THEN 'pending' ELSE embed_state END,
          caption_error = CASE WHEN caption_state = 'failed' THEN NULL ELSE caption_error END,
          caption_tries = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_tries END,
          caption_after = CASE WHEN caption_state = 'failed' THEN 0 ELSE caption_after END,
          caption_state = CASE WHEN caption_state = 'failed' THEN 'pending' ELSE caption_state END
-       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR caption_state = 'failed')`,
+       WHERE deleted_at IS NULL AND (thumb_state = 'failed' OR meta_state = 'failed' OR render_state = 'failed' OR video_state = 'failed' OR locate_state = 'failed' OR face_state = 'failed' OR embed_state = 'failed' OR caption_state = 'failed')`,
     );
     const changed = this.rows("SELECT changes() AS n")[0].n as number;
     if (changed) this.nudgeRunner();
@@ -2414,11 +2427,18 @@ export class Library extends DurableObject<Env> {
     return tag === CLUTTER_YES ? "yes" : tag === CLUTTER_NO ? "no" : null;
   }
 
-  // How many shown photos are marked each way, for the status screen.
-  private clutterCounts(): { yes: number; no: number } {
-    const count = (tag: string) =>
-      this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${SHOWN}`, tag)[0].n as number;
-    return { yes: count(CLUTTER_YES), no: count(CLUTTER_NO) };
+  // How many shown photos are marked each way, how many examples are kept from purged photos, and how many marked
+  // photos (not videos, which get none) still wait for their embedding, for the status screen.
+  private clutterCounts(): Status["clutter"] {
+    const count = (tag: string, where = SHOWN) =>
+      this.rows(`SELECT COUNT(*) AS n FROM photo_tags t JOIN photos ON photos.id = t.photo_id WHERE t.tag = ? AND t.removed = 0 AND ${where}`, tag)[0].n as number;
+    // Also those deleted since: they are embedded until the purge (see markedEmbeds).
+    const waits = "kind = 'photo' AND embed_state = 'pending'";
+    return {
+      yes: count(CLUTTER_YES), no: count(CLUTTER_NO),
+      kept: this.rows("SELECT COUNT(*) AS n FROM clutter_examples")[0].n as number,
+      waiting: count(CLUTTER_YES, waits) + count(CLUTTER_NO, waits),
+    };
   }
 
   // The albums whose hidden tag (`album_` or `suppress_` and the id) the photo has, by name.

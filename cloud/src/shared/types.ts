@@ -59,12 +59,12 @@ export type WorkState = "pending" | "done" | "failed" | "unsupported";
 export interface FailedItem {
   id: number;
   path: string;
-  stage: "thumbnail" | "metadata" | "render" | "video" | "locate" | "faces" | "captions";
+  stage: "thumbnail" | "metadata" | "render" | "video" | "locate" | "faces" | "embed" | "captions";
   error: string;
 }
 
 // The work the runner claims. `reassign` is library-wide; the others are per photo.
-export type WorkKind = "render" | "video" | "locate" | "faces" | "reassign";
+export type WorkKind = "render" | "video" | "locate" | "faces" | "embed" | "reassign";
 
 // Photos of one kind of work: ready to be claimed, leased to the runner, waiting for a retry, and failed for good.
 export interface QueueDepth {
@@ -154,8 +154,11 @@ export interface Status {
   thumbs: Partial<Record<WorkState, number>>;
   // Live photos and videos tagged NO_THUMBNAIL, which the lists leave out.
   noThumbnail: number;
-  // Live photos and videos a person marked as clutter, and as not.
-  clutter: { yes: number; no: number };
+  // Live photos and videos a person marked as clutter, and as not; the examples kept from purged photos; and the marked
+  // live photos whose embedding is still to be made.
+  clutter: { yes: number; no: number; kept: number; waiting: number };
+  // Live photos by embedding state.
+  embed: Partial<Record<WorkState, number>>;
   meta: Partial<Record<WorkState, number>>;
   // Live photos by where their date came from (`taken_source`); "unknown" is not yet dated.
   dates: Record<string, number>;

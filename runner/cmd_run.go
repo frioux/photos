@@ -19,6 +19,7 @@ import (
 	"github.com/frioux/photos/runner/internal/faces"
 	"github.com/frioux/photos/runner/internal/runloop"
 	"github.com/frioux/photos/runner/internal/selfupdate"
+	"github.com/frioux/photos/runner/internal/siglip"
 	"github.com/frioux/photos/runner/internal/video"
 )
 
@@ -57,6 +58,44 @@ func (d *detector) Unload() {
 	}
 }
 
+// The image embedding model set.
+const embedModel = "siglip2_base"
+
+// embedder adapts the SigLIP engine to the run loop; like detector it can be unloaded and loads again when used.
+type embedder struct {
+	model string
+	load  func() (*siglip.Engine, error)
+
+	mu sync.Mutex
+	e  *siglip.Engine
+}
+
+func (d *embedder) Model() string { return d.model }
+
+func (d *embedder) Embed(img *image.RGBA) ([]float32, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.e == nil {
+		e, err := d.load()
+		if err != nil {
+			return nil, err
+		}
+		d.e = e
+	}
+	v, _, err := d.e.EmbedImage(img)
+	return v, err
+}
+
+// Unload lets go of the model (and the GPU memory); the next Embed loads it again.
+func (d *embedder) Unload() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.e != nil {
+		d.e.Close()
+		d.e = nil
+	}
+}
+
 // checkClaimFlags refuses what the Worker's Claim refuses (1 to 100 items, a lease of 60 to 3600 s),
 // which the runner would otherwise retry forever, and fewer than one worker, which it cannot run with.
 func checkClaimFlags(batch, lease, workers int) error {
@@ -76,7 +115,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("run", &c)
 	cloudURL := fs.String("cloud", "", "the Worker's base URL ($PHOTOS_CLOUD)")
-	kinds := fs.String("kinds", "render,video,locate,faces,reassign", "kinds of work to do (video and locate need ffmpeg and ffprobe with libx264, and is left out with a warning when they are missing)")
+	kinds := fs.String("kinds", "render,video,locate,faces,embed,reassign", "kinds of work to do (video and locate need ffmpeg and ffprobe with libx264, and embed its model; each is left out with a warning when that is missing)")
 	faceModel := fs.String("faces", "buffalo_l", "face model set ("+strings.Join(faces.Names(), ", ")+")")
 	batch := fs.Int("batch", 8, "items claimed at once")
 	lease := fs.Int("lease", 900, "seconds a claimed batch is leased for (60 to 3600); it must cover the batch")
@@ -148,6 +187,28 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		u := &selfupdate.Updater{Root: filepath.Dir(exe), UnitDir: filepath.Join(configDir(), "systemd", "user"), Fetch: client.GetSource, Log: log}
 		cfg.Update = u.Update
+	}
+	if slices.Contains(cfg.Kinds, "embed") {
+		load := func() (*siglip.Engine, error) {
+			if err := c.initORT(); err != nil {
+				return nil, err
+			}
+			return siglip.LoadVision(ctx, c.store(), embedModel)
+		}
+		if eng, err := load(); err != nil {
+			// The model is a download on first use: without it everything else goes on, and a restart tries again.
+			log.Warn("not doing image embeddings; everything else goes on", "err", err)
+			cfg.Kinds = slices.DeleteFunc(slices.Clone(cfg.Kinds), func(k string) bool { return k == "embed" })
+		} else {
+			log.Info("image embedding model loaded", "model", eng.Model, "provider", eng.Provider)
+			e := &embedder{model: eng.Model + "@" + eng.Version, e: eng}
+			e.load = func() (*siglip.Engine, error) {
+				log.Info("loading the image embedding model again")
+				return load()
+			}
+			defer e.Unload()
+			cfg.Embedder = e
+		}
 	}
 	var det runloop.Detector
 	for _, k := range cfg.Kinds {
