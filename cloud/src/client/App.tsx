@@ -11,7 +11,7 @@ import { PeopleScreen, PersonScreen } from "./PeopleScreen";
 import { loadSession, needsBootstrap, session } from "./session";
 import { navigate, returnPath, signInUrl, useLocation } from "./router";
 import { Tv } from "./Tv";
-import { SmartScreen } from "./SmartScreen";
+import { SmartEdit, SmartIndex, SmartNew, SmartPage, SmartTeach } from "./SmartScreens";
 import { StatusScreen } from "./StatusScreen";
 import { useStore } from "./store";
 import type { User } from "../shared/types";
@@ -66,8 +66,13 @@ function Screen({ user, path, search }: { user: User; path: string; search: stri
   if (path === "/albums") return <AlbumsScreen user={user} />;
   const album = /^\/albums\/(\d+)$/.exec(path);
   if (album) return <AlbumScreen key={album[1]} user={user} id={Number(album[1])} />;
-  const smart = /^\/smart\/(\d+)$/.exec(path);
-  if (smart) return <SmartScreen key={smart[1]} user={user} id={Number(smart[1])} />;
+  if (path === "/smart") return <SmartIndex user={user} />;
+  if (path === "/smart/new") return <SmartNew user={user} />;
+  const smart = /^\/smart\/(\d+)(?:\/(teach|edit))?$/.exec(path);
+  if (smart) {
+    const Smart = smart[2] === "teach" ? SmartTeach : smart[2] === "edit" ? SmartEdit : SmartPage;
+    return <Smart key={path} user={user} id={Number(smart[1])} />;
+  }
   if (path === "/status") return <StatusScreen user={user} />;
   if (path === "/trash") return <Bin user={user} />;
   return <Browser user={user} base="/" facesDefault={false} title="Photos" />;

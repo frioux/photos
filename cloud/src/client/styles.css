@@ -7,6 +7,11 @@
   --accent: #0a7cff;
   --danger: #d92d20;
   --overlay: rgba(255, 255, 255, 0.94);
+  /* The smart tags' colour, for everything about them and nothing else. --smart is for text and lines, --smart-fill is
+     a ground for white text, --smart-tint one for ordinary text. */
+  --smart: #6d28d9;
+  --smart-fill: #6d28d9;
+  --smart-tint: #f1eafd;
   --sat: env(safe-area-inset-top, 0px);
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
@@ -23,6 +28,8 @@
     --accent: #4a9eff;
     --danger: #ff6b5e;
     --overlay: rgba(23, 25, 30, 0.94);
+    --smart: #bda4ff;
+    --smart-tint: #241d38;
   }
 }
 
@@ -296,3 +303,147 @@ select.input { appearance: auto; }
 .tv-timeline img { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; flex: none; background: var(--border); }
 .tv-badge { margin-left: 8px; color: var(--accent); }
 details > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+
+/* ---- smart tags ---- */
+.sparkle { width: 0.85em; height: 0.85em; flex: none; vertical-align: -0.02em; }
+.smartname { display: inline-flex; align-items: center; gap: 0.3em; min-width: 0; max-width: 100%; vertical-align: bottom; }
+.smartname > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.smartname .sparkle { color: var(--smart); }
+.btn.smart { background: var(--smart-fill); border-color: var(--smart-fill); color: #fff; }
+.btn.smartline { background: transparent; border: 2px solid var(--smart); color: var(--smart); gap: 6px; }
+.btn.smart .sparkle, .btn.smart .smartname .sparkle { color: inherit; }
+.smartscreen .btn.small, .bar .btn.smart.small, .selbar .btn.smartline { min-height: 44px; }
+.smartscreen .btn, .smartscreen .bar h1 { min-width: 0; }
+.smartscreen hr { width: 100%; border: 0; border-top: 1px solid var(--border); margin: 8px 0; }
+:is(.smartscreen, .teachbox, .smartsection, .answerbar) :is(a, button):focus-visible, .tile.smartpick:focus-visible { outline: 3px solid var(--smart); outline-offset: 2px; }
+.tile.smartpick:focus-visible { outline-offset: -3px; }
+
+/* Smart chips are squared off, where tags are pills. */
+.smartchip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 44px; padding: 0 12px; border-radius: 6px;
+  border: 2px solid var(--smart); background: transparent; color: inherit; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
+}
+button.smartchip[aria-pressed="true"] { background: var(--smart-fill); border-color: var(--smart-fill); color: #fff; }
+button.smartchip[aria-pressed="true"] .sparkle { color: #fff; }
+.chip.smart { border: 2px solid var(--smart); border-radius: 6px; min-height: 48px; max-width: 100%; }
+.chip.smart .chip-body { min-height: 44px; }
+.chip.smart .chip-body > .words { flex: none; }
+.chip.smart .chip-x { min-width: 44px; min-height: 44px; }
+
+.smartcard { display: flex; flex-direction: column; gap: 10px; flex: none; padding: 14px; border-radius: 8px; background: var(--card); border-left: 4px solid var(--smart); }
+.smartcard .open { display: flex; flex-direction: column; gap: 4px; min-height: 44px; color: inherit; text-decoration: none; }
+.smartcard h2, .smartband h2 { display: flex; min-width: 0; }
+.smartscreen .description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; flex: none; }
+.state { font-size: 14px; font-weight: 600; }
+
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field .input { font-size: 16px; }
+.guidance { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 8px; background: var(--smart-tint); font-size: 14px; }
+.steps { display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; flex: none; }
+.steps li { flex: 1; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 4px; border-bottom: 3px solid color-mix(in srgb, currentColor 30%, transparent); }
+.steps li.on { border-bottom-color: currentColor; font-weight: 700; }
+.smartscreen .pad > .steps li.on { color: var(--smart); }
+
+.smartband { display: flex; flex-direction: column; gap: 8px; margin: -16px calc(-16px - var(--sar)) 0 calc(-16px - var(--sal)); padding: 14px calc(16px + var(--sar)) 14px calc(16px + var(--sal)); background: var(--smart-tint); border-bottom: 2px solid var(--smart); }
+.smartband .row > .btn:last-child { flex: 0 0 auto; background: var(--bg); }
+.views { display: flex; flex: none; border: 2px solid var(--smart); border-radius: 8px; overflow: hidden; }
+.views button { flex: 1 1 auto; min-height: 44px; padding: 0 6px; border: 0; background: none; color: inherit; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.views button + button { border-left: 1px solid var(--smart); }
+.views button[aria-pressed="true"] { background: var(--smart-fill); color: #fff; }
+.views button:focus-visible { outline-offset: -5px !important; outline-color: currentColor !important; }
+.grid-end .empty { max-width: 420px; margin: 0 auto; align-items: center; }
+.grid-end progress, .teachbanner progress { accent-color: var(--smart); }
+
+.teachbanner {
+  flex: none; display: flex; flex-direction: column; gap: 4px; background: var(--smart-fill); color: #fff;
+  padding: calc(8px + var(--sat)) calc(12px + var(--sar)) 8px calc(12px + var(--sal));
+}
+.teachbanner h1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.teachbanner .smartname .sparkle { color: #fff; }
+.teachbanner p { font-size: 14px; }
+.teachbanner .progress { display: flex; align-items: center; gap: 8px; }
+.teachbanner progress { width: 96px; height: 8px; border: 0; border-radius: 4px; overflow: hidden; -webkit-appearance: none; appearance: none; background: rgba(255, 255, 255, 0.35); }
+.teachbanner progress::-webkit-progress-bar { background: rgba(255, 255, 255, 0.35); }
+.teachbanner progress::-webkit-progress-value { background: #fff; }
+.teachbanner progress::-moz-progress-bar { background: #fff; }
+.teachbar {
+  flex: none; display: flex; flex-direction: column; gap: 8px; background: var(--smart-tint); border-top: 3px solid var(--smart);
+  padding: 8px calc(12px + var(--sar)) calc(8px + var(--sab)) calc(12px + var(--sal));
+}
+.pair { display: flex; gap: 8px; }
+.pair > .btn { flex: 1 1 0; min-width: 0; padding: 0 8px; white-space: nowrap; }
+/* The answer and the name wrap to two lines, and the count goes under them: a name is worth more than one line. */
+.teachbar .pair > .btn { flex-direction: column; gap: 0; min-height: 64px; padding: 4px 8px; white-space: normal; line-height: 1.2; }
+.teachbar .pair:last-child > .btn { flex-direction: row; min-height: 44px; }
+.teachbar .clip { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; max-width: 100%; }
+.teachbar small { font-size: 13px; font-weight: 400; }
+.teachbar .note { font-size: 13px; }
+.teachbar .btn:not(.smart):not(.smartline) { background: var(--bg); }
+
+.selbar.smartsel { background: var(--smart-tint); border-bottom: 3px solid var(--smart); }
+.selbar.smartsel .btn { flex: 1 1 auto; white-space: nowrap; }
+.selbar.smartsel .btn.danger { background: var(--bg); }
+.selbar.smartsel .grow { min-width: 0; font-weight: 600; }
+.teachbox { gap: 10px; padding: 12px; border: 2px solid var(--smart); border-radius: 8px; background: var(--smart-tint); }
+.teachbox h2 .sparkle { color: var(--smart); }
+.choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.choices .smartchip { background: var(--bg); }
+.choices .smartchip[aria-pressed="true"] { background: var(--smart-fill); }
+.teachbox .row > .btn { flex: 1 1 auto; padding: 0 8px; }
+
+.tile.smartpick.on { outline: 4px solid var(--smart); outline-offset: -4px; background: var(--smart-fill); }
+.tile.smartpick.on img { transform: scale(0.82); border-radius: 4px; }
+@media (prefers-reduced-motion: no-preference) { .tile.smartpick img { transition: transform 0.1s ease-out; } }
+.tile .answered {
+  position: absolute; top: 4px; left: 4px; width: 26px; height: 26px; border-radius: 5px; border: 2px solid #fff; background: var(--smart-fill);
+  color: #fff; font-size: 16px; font-weight: 800; line-height: 22px; text-align: center;
+}
+.tile .answered.no { background: #fff; color: var(--smart-fill); border-color: var(--smart-fill); }
+
+/* The lightbox is dark whatever the page is. */
+.lightbox { --smart: #bda4ff; --smart-tint: #241d38; }
+.reviewstrip {
+  flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; background: var(--smart-fill); font-weight: 700;
+  padding: calc(8px + var(--sat)) calc(16px + var(--sar)) 8px calc(16px + var(--sal));
+}
+.reviewstrip .smartname .sparkle { color: #fff; }
+.reviewstrip .view { margin-left: auto; flex: none; font-weight: 400; font-size: 13px; }
+.lightbox.review .close { top: 8px; }
+.lightbox.review .info { height: 20vh; padding-bottom: 10px; }
+.lightbox.review .info.picking { height: 45vh; }
+.answerbar {
+  flex: none; display: flex; flex-direction: column; gap: 8px; background: var(--smart-tint); border-top: 3px solid var(--smart);
+  padding: 8px calc(12px + var(--sar)) calc(10px + var(--sab)) calc(12px + var(--sal));
+}
+.answerbar > * { width: 100%; max-width: 520px; margin: 0 auto; }
+.answerbar .question { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; overflow-wrap: anywhere; }
+.answerbar .question .muted { margin-left: auto; }
+.answerbar .btn.answer > span { margin-right: 6px; }
+.lightbox .btn.answer { background: transparent; border: 2px solid var(--smart); color: #fff; }
+.lightbox .btn.answer[aria-pressed="true"] { background: var(--smart-fill); border-color: #fff; }
+.answerbar .btn.answer { min-height: 56px; font-size: 18px; }
+.answerbar kbd { display: none; margin-left: 8px; font: 12px system-ui, sans-serif; opacity: 0.7; border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; }
+@media (hover: hover) and (pointer: fine) { .answerbar kbd { display: inline; } }
+/* The notice with Undo goes to the top, clear of the answers. */
+body:has(.lightbox.review) .notice { bottom: auto; top: calc(52px + var(--sat)); }
+.lightbox.review :is(a, button):focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+
+.smartsection { display: flex; flex-direction: column; flex: none; gap: 6px; padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid #343843; }
+.lightbox .smartsection h3 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; color: var(--smart); }
+.smartchips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.lightbox a.smartchip { color: #fff; background: var(--smart-fill); border-color: var(--smart-fill); }
+.smartchip .sparkle, .lightbox a.smartchip .sparkle { color: inherit; }
+.lightbox .smartchip.suggested { min-height: 48px; padding: 0; gap: 0; border-style: dashed; }
+.smartchip.suggested a { display: flex; align-items: center; align-self: stretch; min-width: 0; padding: 0 10px; color: #fff; text-decoration: none; }
+.smartchip.suggested button { flex: none; width: 44px; align-self: stretch; border: 0; border-left: 1px dashed var(--smart); background: none; color: #fff; font: inherit; font-size: 18px; cursor: pointer; }
+.lightbox .smartsection .btn.smartline { min-height: 44px; border-radius: 6px; color: var(--smart); background: transparent; }
+.teachlist li { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.teachlist li > .smartname { flex: 1; }
+.lightbox .teachlist .btn { flex: none; min-width: 64px; border-radius: 6px; }
+.kv .smartname .sparkle { color: var(--smart); }
+/* A smart tag's line on the status screen: its name, and under it the state. */
+.kv li.smartline { flex-direction: column; align-items: flex-start; padding: 0 0 6px; }
+.kv li.smartline a { display: flex; align-items: center; max-width: 100%; min-width: 44px; min-height: 44px; color: inherit; }
+/* On a wide screen the answers stay within reach of each other. */
+.smartband > .row, .teachbar > *, .selbar.smartsel > .row, .views { width: 100%; max-width: 640px; }
+.teachbar > *, .views { margin-left: auto; margin-right: auto; }

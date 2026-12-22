@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { SmartMark, FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, User } from "../shared/types";
+import type { SmartMark, FaceCorrectionResult, FaceRef, PhotoDetail, PhotoFace, PhotoRow, SmartView, User } from "../shared/types";
 import { ChooseAlbum } from "./AlbumPicker";
 import { addToAlbum, forgetAlbums, removeFromAlbum } from "./albums";
 import { api, errorMessage } from "./api";
@@ -10,6 +10,7 @@ import { offerRestore } from "./merge";
 import { Crop, PersonList, usePeople, useSimilar } from "./PeoplePicker";
 import { forgetPeople, thumbUrl } from "./people";
 import { browseUrl, DATE_LABELS, noFilters, PHOTOS, withTag } from "./filters";
+import { AnswerBar, ReviewStrip, SmartSection } from "./SmartPanels";
 import { changeTags, markSmart, useSmartTags } from "./tags";
 import { TagList } from "./TagPicker";
 import { go, navigate } from "./router";
@@ -241,6 +242,8 @@ export function Lightbox(props: {
   onRemoved?: (ids: number[]) => void;
   // Whether a photo given this mark for this smart tag leaves the list.
   marksLeave?: (id: number, mark: SmartMark) => boolean;
+  // Opened from a smart tag's page: the lightbox is a review of it, with its one question always to hand.
+  review?: { id: number; name: string; view: SmartView };
   onMove: (id: number) => void;
   // A tag was tapped: show the photos that have it.
   onTag: (tag: string) => void;
@@ -330,24 +333,25 @@ export function Lightbox(props: {
     if (done.length) (setReload((n) => n + 1), onChanged?.());
   };
 
-  // Marks this photo for a smart tag (pressing the pressed one takes the mark off). Shown at once; a failure reads the
-  // photo again. The grid behind is told, for a list filtered by the mark.
-  // Where a marked photo leaves the list, this moves on as after a delete.
+  // Answers for this photo for a smart tag, or takes the answer off (null). Shown at once, then the photo is read again.
+  // The grid behind is told, for a list filtered by the answer. Where an answered photo leaves the list, this moves on as
+  // after a delete.
   const marking = useRef(false);
   const current = useRef(id);
   current.current = id;
   const mark = async (tag: { id: number; name: string }, to: SmartMark) => {
-    if (marking.current) return;
+    // Not before this photo has been read, nor for the one moved on from.
+    if (!edit || marking.current || detail?.id !== id) return;
     marking.current = true;
     setMarkError("");
     setDetail((d) => d && { ...d, smart: [...d.smart.filter((t) => t.id !== tag.id), { id: tag.id, name: tag.name, mark: to, score: null }] });
     const onward = next ?? prev;
     const { done, error } = await markSmart([id], tag.id, to);
     marking.current = false;
-    if (error) (setMarkError(error), setReload((n) => n + 1));
-    if (!done.length) return;
+    if (error) setMarkError(error);
+    if (!done.length) return setReload((n) => n + 1);
     onChanged?.();
-    if (!props.marksLeave?.(tag.id, to)) return;
+    if (!props.marksLeave?.(tag.id, to)) return setReload((n) => n + 1);
     onRemoved?.(done);
     // Unless the viewer moved on while it was being saved.
     if (current.current !== id) return;
@@ -394,6 +398,12 @@ export function Lightbox(props: {
         if (!ownArrows) onMove(next.id);
       }
       else if (e.key === "Escape") onClose();
+      else if (edit && props.review && ["y", "n"].includes(e.key.toLowerCase()) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+        if (typing) return;
+        e.preventDefault();
+        const to = e.key.toLowerCase() === "y" ? "yes" : "no";
+        void mark(props.review, detail?.smart.find((s) => s.id === props.review!.id)?.mark === to ? null : to);
+      }
       else if (e.key === "Tab" && dialog.current) {
         // Tab cycles within the dialog; the page behind is not reachable.
         const items = [...dialog.current.querySelectorAll<HTMLElement>("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], [tabindex]:not([tabindex='-1'])")].filter((el) => el.getClientRects().length);
@@ -413,7 +423,7 @@ export function Lightbox(props: {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [prev?.id, next?.id, onMove, onClose, id, edit, onRemoved]);
+  }, [prev?.id, next?.id, onMove, onClose, id, edit, onRemoved, detail, props.review?.id]);
 
   const row = at >= 0 ? photos[at] : detail;
   const showsImage = row && (row.kind === "video" || row.thumbState === "done");
@@ -439,7 +449,8 @@ export function Lightbox(props: {
   }, []);
 
   return (
-    <div class="lightbox" role="dialog" aria-modal="true" tabIndex={-1} ref={dialog}>
+    <div class={`lightbox${props.review ? " review" : ""}`} role="dialog" aria-modal="true" tabIndex={-1} ref={dialog}>
+      {props.review && <ReviewStrip name={props.review.name} view={props.review.view} />}
       <div
         class="stage"
         onTouchStart={(e) => {
@@ -512,6 +523,7 @@ export function Lightbox(props: {
         {!detail && !error && <p class="muted">Loading...</p>}
         {detail && (
           <>
+            {!props.review && <SmartSection key={detail.id} tags={smartTags} of={detail.smart} edit={edit} error={markError} onAnswer={(t, m) => void mark(t, m)} />}
             <div>
               <b>{when(detail)}</b>
               {source && <span class={`tag${source.low ? " warn" : ""}`}>{source.label}</span>}
@@ -555,21 +567,6 @@ export function Lightbox(props: {
               </div>
             )}
             {tagError && <p class="error">{tagError}</p>}
-            {edit &&
-              smartTags.map((t) => {
-                const of = detail.smart.find((s) => s.id === t.id);
-                return (
-                  <div key={t.id} class="marks" role="group" aria-label={`${t.name} mark`}>
-                    {(["yes", "no"] as const).map((m) => (
-                      <button key={m} class="btn small" aria-pressed={of?.mark === m} onClick={() => void mark(t, of?.mark === m ? null : m)}>
-                        {m === "yes" ? t.name : `Not ${t.name.toLowerCase()}`}
-                      </button>
-                    ))}
-                    {of && of.score !== null && <span class="muted">Looks like {t.name.toLowerCase()} ({Math.round(of.score * 100)}%)</span>}
-                  </div>
-                );
-              })}
-            {markError && <p class="error">{markError}</p>}
             {(detail.albums.length > 0 || detail.hiddenFrom.length > 0 || edit) && (
               <div class="links">
                 {detail.albums.length > 0 && <span class="muted">In</span>}
@@ -668,6 +665,12 @@ export function Lightbox(props: {
           </>
         )}
       </div>
+      {props.review && edit && (
+        <AnswerBar
+          id={props.review.id} name={props.review.name} view={props.review.view} ready={detail?.id === id} error={markError}
+          entry={detail?.id === id ? detail.smart.find((s) => s.id === props.review!.id) : undefined} onAnswer={(t, m) => void mark(t, m)}
+        />
+      )}
     </div>
   );
 }

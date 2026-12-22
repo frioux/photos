@@ -1,15 +1,14 @@
 // The classifiers of the smart tags: for each, a logistic regression over the image embeddings the Library already holds,
 // learnt from the marks a person made for it. They only suggest: nothing here writes to a photo, marks one or tags one, and
 // nothing bins or deletes one for its score.
-import { SMART_DESCRIPTION_MAX, SMART_MAX, SMART_NAME_MAX, smartNoTag, smartTagId, smartYesTag } from "../shared/types";
+import { SMART_DESCRIPTION_MAX, SMART_MAX, SMART_MIN_YES, SMART_NAME_MAX, smartNoTag, smartTagId, smartYesTag } from "../shared/types";
 import type { PhotoSmartTag, SmartMark, SmartTag } from "../shared/types";
 import { canonicalFilter } from "./albums";
 import type { Db } from "./faces";
 import { oneLine } from "./http";
 
-// No model until this many examples marked yes, nor until there is this much to tell them from (marked no, or sampled):
+// No model until SMART_MIN_YES examples marked yes, nor until there is this much to tell them from (marked no, or sampled):
 // with nothing on the other side every photo would look like one.
-const MIN_YES = 5;
 const MIN_OTHERS = 20;
 // The sample of unmarked photos taken to be ordinary ones: this many for each example marked yes, within these bounds.
 const BACKGROUND_PER_YES = 20;
@@ -368,9 +367,9 @@ export class Smart {
   private train(id: number): void {
     const model = this.embeddingModel();
     const yes = model === null ? [] : this.examples(id, "yes", model);
-    const no = yes.length < MIN_YES ? [] : this.examples(id, "no", model!);
-    const background = yes.length < MIN_YES ? [] : this.background(id, Math.min(BACKGROUND_MAX, Math.max(BACKGROUND_MIN, BACKGROUND_PER_YES * yes.length)), model!);
-    const result = yes.length >= MIN_YES && no.length + background.length >= MIN_OTHERS ? fit(yes, no, background) : null;
+    const no = yes.length < SMART_MIN_YES ? [] : this.examples(id, "no", model!);
+    const background = yes.length < SMART_MIN_YES ? [] : this.background(id, Math.min(BACKGROUND_MAX, Math.max(BACKGROUND_MIN, BACKGROUND_PER_YES * yes.length)), model!);
+    const result = yes.length >= SMART_MIN_YES && no.length + background.length >= MIN_OTHERS ? fit(yes, no, background) : null;
     this.db.tx(() => {
       this.db.rows("UPDATE smart_tags SET stale_at = NULL WHERE id = ?", id);
       if (!result) return this.forget(id);
@@ -569,7 +568,7 @@ export class Smart {
            + (SELECT COUNT(*) FROM smart_examples WHERE smart_id = ? AND mark = 'yes' AND model = ?) AS n`,
         smartYesTag(id), model, id, model,
       )[0].n as number);
-      const needed = Math.max(0, MIN_YES - examples);
+      const needed = Math.max(0, SMART_MIN_YES - examples);
       const m = this.db.rows("SELECT yes, no, background, trained_at FROM smart_models WHERE smart_id = ?", id)[0];
       const scoring = scan && this.db.rows("SELECT 1 FROM smart_scan WHERE smart_id = ?", id).length > 0;
       return {

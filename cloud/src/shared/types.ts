@@ -284,6 +284,8 @@ export const NO_THUMBNAIL = "no_thumbnail";
 export const SMART_MAX = 30;
 export const SMART_NAME_MAX = 40;
 export const SMART_DESCRIPTION_MAX = 500;
+// No classifier until this many examples marked yes (`needed` counts down from it).
+export const SMART_MIN_YES = 5;
 
 // A person's mark on a photo for a smart tag, an example it learns from: at most one of these hidden tags per smart tag.
 // No mark is not "no": nobody has said.

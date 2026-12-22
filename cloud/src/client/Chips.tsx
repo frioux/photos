@@ -12,16 +12,18 @@ import { Crop, PersonList, usePeople } from "./PeoplePicker";
 import { Popover } from "./Popover";
 import { TagList } from "./TagPicker";
 import { navigate } from "./router";
-import { smartLabel, useSmartTags } from "./tags";
+import { SmartName } from "./SmartName";
+import { CHIP_WORDS, smartPath } from "./smartState";
+import { useSmartTags } from "./tags";
 
 const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" }));
 
 // One filter, with the two things you can do to it: open its editor, and drop it.
-function Chip({ children, onOpen, onRemove, removeLabel }: {
-  children: ComponentChildren; onOpen: () => void; onRemove?: () => void; removeLabel?: string;
+function Chip({ children, onOpen, onRemove, removeLabel, smart = false }: {
+  children: ComponentChildren; onOpen: () => void; onRemove?: () => void; removeLabel?: string; smart?: boolean;
 }) {
   return (
-    <span class="chip">
+    <span class={`chip${smart ? " smart" : ""}`}>
       <button class="chip-body" onClick={onOpen}>
         {children}
       </button>
@@ -106,14 +108,13 @@ function AlbumChip({ id, onOpen, onRemove }: { id: number; onOpen: () => void; o
 // each other ("Ada or Ben", "in /trips or /paris"), except tags, which are all needed; kinds are ANDed. An editor drops down under the row and closes
 // when it has been used, so nothing here is a panel you open and then close. `children` is the screen's own toggle
 // (Faces), at the front; `pinned` is a person the list is already of, who is not offered again, and `albumPinned` says the
-// screen is an album's own, so its album is neither a chip nor offered; `smartPinned` likewise for a smart tag's screen. `place` offers the map:
+// screen is an album's own, so its album is neither a chip nor offered. `place` offers the map:
 // the "Map area" chip and Place in + Filter (the map screen is the area itself, and has neither).
-export function Chips({ filters, onChange, pinned, albumPinned = false, smartPinned = false, sort = false, place = true, children }: {
+export function Chips({ filters, onChange, pinned, albumPinned = false, sort = false, place = true, children }: {
   filters: Filters;
   onChange: (f: Filters) => void;
   pinned?: number;
   albumPinned?: boolean;
-  smartPinned?: boolean;
   sort?: boolean;
   place?: boolean;
   children?: ComponentChildren;
@@ -181,9 +182,10 @@ export function Chips({ filters, onChange, pinned, albumPinned = false, smartPin
           Map area
         </Chip>
       )}
-      {filters.smart && !smartPinned && (
-        <Chip onOpen={() => navigate(`/smart/${filters.smart!.id}`)} onRemove={() => set({ smart: null })} removeLabel="Remove the smart tag">
-          {smartLabel(smartTags.find((t) => t.id === filters.smart!.id)?.name ?? "Smart tag", filters.smart.view)}
+      {filters.smart && (
+        <Chip smart onOpen={() => navigate(smartPath(filters.smart!.id, filters.smart!.view))} onRemove={() => set({ smart: null })} removeLabel="Remove the smart tag">
+          <SmartName name={smartTags.find((t) => t.id === filters.smart!.id)?.name ?? "Smart tag"} />
+          <span class="words">{CHIP_WORDS[filters.smart.view]}</span>
         </Chip>
       )}
       {filters.excluded && (

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "preact/hooks";
-import type { SmartMark, SmartTag, SmartTagsResponse, SmartView } from "../shared/types";
+import { useEffect } from "preact/hooks";
+import type { SmartMark, SmartTag, SmartTagsResponse } from "../shared/types";
 import { api, errorMessage } from "./api";
+import { createStore, useStore } from "./store";
 
 // The most photo ids one request takes (the server's limit).
 const CHUNK = 200;
@@ -22,22 +23,65 @@ async function inChunks(ids: number[], path: string, change: object): Promise<{ 
 // Adds and removes tags on photos.
 export const changeTags = (ids: number[], change: { add?: string[]; remove?: string[] }) => inChunks(ids, "/api/photos/tags", change);
 
-// Marks photos for a smart tag as yes or no, or takes the mark off.
-export const markSmart = (ids: number[], id: number, mark: SmartMark) => inChunks(ids, `/api/smart/${id}/marks`, { mark });
+// Counts the answers given, so that a list of a smart tag's photos kept from before one is not shown again.
+let answers = 0;
+export const answerCount = () => answers;
 
-// The smart tags: those last read at once, read again by each screen that shows them. Empty until the first answer.
-let known: SmartTag[] = [];
-export function useSmartTags(): SmartTag[] {
-  const [smart, setSmart] = useState(known);
-  useEffect(() => {
-    // A failure keeps what there is: they are what the screen offers, not what it is for.
-    api<SmartTagsResponse>("GET", "/api/smart").then((r) => setSmart((known = r.smart)), () => {});
-  }, []);
-  return smart;
+// Marks photos for a smart tag as yes or no, or takes the mark off. The smart tags' counts are read again.
+export async function markSmart(ids: number[], id: number, mark: SmartMark) {
+  const r = await inChunks(ids, `/api/smart/${id}/marks`, { mark });
+  if (r.done.length) {
+    answers++;
+    void refreshSmart();
+  }
+  return r;
 }
 
-// What a list of a smart tag's photos is called.
-export const smartLabel = (name: string, view: SmartView): string => (view === "yes" ? name : view === "no" ? `Not ${name.toLowerCase()}` : `Looks like ${name.toLowerCase()}`);
+// The smart tags, one copy for every screen: null until the first answer. A failure keeps what there is.
+const smart = createStore<{ list: SmartTag[] | null; error: string }>({ list: null, error: "" });
+// How soon a smart tag that is learning is asked about again; training waits this long after the last answer.
+const POLL_MS = 30_000;
+let watching = 0;
+let timer = 0;
+let asked = 0;
+let inFlight = false;
 
-// Whether a photo given this mark leaves a list of the smart tag's `view`: a suggestion goes once marked.
-export const leaves = (view: SmartView, mark: SmartMark): boolean => (view === "suggested" ? mark !== null : mark !== view);
+export async function refreshSmart(): Promise<void> {
+  const mine = ++asked;
+  inFlight = true;
+  try {
+    const r = await api<SmartTagsResponse>("GET", "/api/smart");
+    // An answer overtaken by a later ask is out of date.
+    if (mine !== asked) return;
+    smart.set({ list: r.smart, error: "" });
+  } catch (e) {
+    if (mine !== asked) return;
+    smart.set({ list: smart.get().list, error: errorMessage(e) });
+  }
+  inFlight = false;
+  schedule();
+}
+
+// Only while a screen shows them, it is on view and something is learning.
+function schedule(): void {
+  clearTimeout(timer);
+  if (!watching || !smart.get().list?.some((t) => t.work)) return;
+  timer = window.setTimeout(() => (document.visibilityState === "visible" ? void refreshSmart() : schedule()), POLL_MS);
+}
+
+export function useSmart(): { list: SmartTag[] | null; error: string } {
+  const value = useStore(smart);
+  useEffect(() => {
+    watching++;
+    if (!inFlight) void refreshSmart();
+    const back = () => document.visibilityState === "visible" && !inFlight && void refreshSmart();
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      document.removeEventListener("visibilitychange", back);
+      if (!--watching) clearTimeout(timer);
+    };
+  }, []);
+  return value;
+}
+
+export const useSmartTags = (): SmartTag[] => useSmart().list ?? [];

@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { SmartMark, FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, User } from "../shared/types";
+import type { SmartMark, FacesResponse, PersonFace, PersonSummary, PhotoRow, PhotosResponse, SmartTag, SmartView, User } from "../shared/types";
 import { hiddenTag, smartNoTag, smartTagId, smartYesTag } from "../shared/types";
 import { ChooseAlbum } from "./AlbumPicker";
 import { SaveAsAlbum } from "./AlbumForm";
@@ -14,7 +14,10 @@ import { Lightbox } from "./Lightbox";
 import { choosePicture, offerRestore } from "./merge";
 import { faceUrl, forgetPeople, loadPeople, thumbUrl } from "./people";
 import { PersonList } from "./PeoplePicker";
-import { changeTags, leaves, markSmart, useSmartTags } from "./tags";
+import { SmartName, Sparkle } from "./SmartName";
+import { leaves, withQuery } from "./smartState";
+import { answerCount, changeTags, markSmart, useSmartTags } from "./tags";
+import { TeachBanner, TeachBar } from "./Teach";
 import { TagList } from "./TagPicker";
 import { restoredCount, trashPhotos, useRestored } from "./trash";
 import { clock } from "./format";
@@ -54,7 +57,8 @@ const CORRECTION_IDS = 500;
 const KEPT_LISTS = 3;
 // How long the notice with Undo for photos put in an album stays.
 const NOTICE_MS = 12_000;
-const kept = new Map<string, { data: Loaded; top: number; at: number; bin: number }>();
+// `answers` is the same for a smart tag's lists and the answers given.
+const kept = new Map<string, { data: Loaded; top: number; at: number; bin: number; answers: number }>();
 
 const place = (x: number, y: number, w: number, h: number) => ({ transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` });
 
@@ -64,9 +68,10 @@ const HOVER_MS = 150;
 // A preview is for a mouse over a tile: never on a touch screen, and not for people who ask for less motion.
 const hoverable = () => matchMedia("(hover: hover) and (pointer: fine)").matches && !matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// While choosing photos a tap marks the tile instead of opening the photo.
-function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
-  photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; onOpen: (from: DOMRect) => void;
+// While choosing photos a tap marks the tile instead of opening the photo. `smart` is choosing to answer for a smart tag,
+// which looks different; `answer` is the answer the photo already has while teaching one.
+function Tile({ photo, x, y, w, h, choosing, on, smart, answer, onOpen }: {
+  photo: PhotoRow; x: number; y: number; w: number; h: number; choosing: boolean; on: boolean; smart: boolean; answer?: "yes" | "no"; onOpen: (from: DOMRect) => void;
 }) {
   const pic = photo.thumbState === "done";
   const video = photo.kind === "video";
@@ -91,7 +96,8 @@ function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
   };
   return (
     <button
-      class={`tile${on ? " on" : ""}`} style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())} aria-label={photo.path}
+      class={`tile${on ? " on" : ""}${smart ? " smartpick" : ""}`} style={place(x, y, w, h)} onClick={(e) => onOpen(e.currentTarget.getBoundingClientRect())}
+      aria-label={answer ? `${photo.path}, answered ${answer}` : photo.path}
       aria-pressed={choosing ? on : undefined} onMouseEnter={enter} onMouseLeave={off}
     >
       {pic ? (
@@ -112,7 +118,8 @@ function Tile({ photo, x, y, w, h, choosing, on, onOpen }: {
         />
       )}
       {video && <span class="badge">&#9654; {photo.duration !== null ? clock(photo.duration) : "video"}</span>}
-      {on && <span class="badge tick">&#10003;</span>}
+      {on && !smart && <span class="badge tick">&#10003;</span>}
+      {answer && <span class={`answered ${answer}`}>{answer === "yes" ? "\u2713" : "\u2715"}</span>}
     </button>
   );
 }
@@ -137,15 +144,20 @@ function FaceTile({ face, x, y, size, choosing, on, onTap }: {
 // to one person. `children` are the screen's own tools and scroll with the grid, above it. `version` loads the list
 // again when it changes; `onChanged` is told when a correction changed who the faces are, or photos left an album.
 // `album` pins the list to an album's photos (oldest first unless the URL says otherwise) and says whether it is a simple
-// one, where photos can be taken out and any photo made the cover. `smart` pins the list to a smart tag's suggestions,
-// where a photo that is marked leaves.
-export function Browser({ user, base, facesDefault, person, personName, album, smart, title, version = 0, onChanged, children }: {
+// one, where photos can be taken out and any photo made the cover. `smart` pins the list to one view of a smart tag (its
+// page, where choosing and the lightbox answer for it, and a photo whose answer no longer fits leaves). `teach` is the
+// library with every tap choosing a photo to answer for. `empty` says why there is nothing, and when `refresh` changes an
+// empty list is loaded again.
+export function Browser({ user, base, facesDefault, person, personName, album, smart, teach, title, version = 0, onChanged, empty, refresh = "", children }: {
   user: User;
   base: string;
   facesDefault: boolean;
   person?: number;
   album?: { id: number; simple: boolean };
-  smart?: number;
+  smart?: { tag: SmartTag; view: SmartView };
+  teach?: { tag: SmartTag; setup: boolean };
+  empty?: ComponentChildren;
+  refresh?: string;
   personName?: string | null;
   title: string;
   version?: number;
@@ -157,8 +169,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const { search } = useLocation();
   const { filters: parsed, faces, photo: openId } = useMemo(() => parseSearch(search, d), [search, d]);
   const filters = useMemo(
-    () => (album ? { ...parsed, album: album.id } : smart !== undefined ? { ...parsed, smart: { id: smart, view: "suggested" as const } } : parsed),
-    [parsed, album?.id, smart],
+    () => (album ? { ...parsed, album: album.id } : smart ? { ...parsed, smart: { id: smart.tag.id, view: smart.view } } : parsed),
+    [parsed, album?.id, smart?.tag.id, smart?.view],
   );
   const smartTags = useSmartTags();
   // Suggestions are by likelihood, so not sorted nor laid out by date.
@@ -167,7 +179,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const key = `${base}|${faces ? "faces" : "photos"}|${query}`;
   const shownKey = `${key}#${version}`;
   const k = kept.get(shownKey);
-  const back = k && k.bin === restoredCount() && Date.now() - k.at < KEEP_MS ? k : null;
+  const back = k && k.bin === restoredCount() && (!filters.smart || k.answers === answerCount()) && Date.now() - k.at < KEEP_MS ? k : null;
   const [data, setData] = useState<Loaded>(
     back ? { ...back.data, for: shownKey } : { faceMode: faces, for: shownKey, photos: [], faces: [], next: null, loading: true, error: "" },
   );
@@ -178,7 +190,14 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [picking, setPicking] = useState(false);
   const [tagging, setTagging] = useState(false);
+  // The box that answers for the selection from the ordinary list, and the smart tag chosen in it.
   const [marking, setMarking] = useState(false);
+  const [teachId, setTeachId] = useState<number | null>(null);
+  const teaching = smartTags.find((t) => t.id === teachId) ?? (smartTags.length === 1 ? smartTags[0] : undefined);
+  // While teaching: the answers the photos already have (null until read), and whether one is being saved.
+  const [answered, setAnswered] = useState<Map<number, "yes" | "no"> | null>(null);
+  const [answering, setAnswering] = useState(false);
+  const choosing = teach !== undefined || selecting;
   const [albuming, setAlbuming] = useState(false);
   const [saving, setSaving] = useState(false);
   const [people, setPeople] = useState<PersonSummary[]>([]);
@@ -267,6 +286,36 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
     reload();
   }, [restored]);
 
+  const seenRefresh = useRef(refresh);
+  useEffect(() => {
+    if (seenRefresh.current === refresh) return;
+    seenRefresh.current = refresh;
+    if (!latest.current.data.photos.length && !latest.current.data.loading) reload();
+  }, [refresh]);
+
+  // Which photos are already answered: every one, a page at a time. They are given by hand, so there are never many.
+  useEffect(() => {
+    if (!teach) return;
+    let live = true;
+    void (async () => {
+      const found = new Map<number, "yes" | "no">();
+      try {
+        for (const view of ["yes", "no"] as const) {
+          let cursor: string | null = null;
+          do {
+            const r: PhotosResponse = await api("GET", `/api/photos?limit=500&excluded=1&smart=${teach.tag.id}:${view}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+            for (const p of r.photos) found.set(p.id, view);
+            cursor = r.nextCursor;
+          } while (cursor && live);
+        }
+        if (live) setAnswered(found);
+      } catch (e) {
+        if (live) setActionError(errorMessage(e));
+      }
+    })();
+    return () => void (live = false);
+  }, [teach?.tag.id, restored]);
+
   // Choosing is of faces or of photos, not both: switching what is listed ends it.
   useEffect(() => setSelecting(false), [faces]);
   useEffect(() => void (selecting || (setTagging(false), setAlbuming(false))), [selecting]);
@@ -286,7 +335,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
       const l = latest.current;
       kept.delete(l.key);
       if (!l.data.photos.length) return;
-      const entry = { data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount() };
+      const entry = { data: { ...l.data, loading: false, error: "" }, top: l.top, at: Date.now(), bin: restoredCount(), answers: answerCount() };
       kept.set(l.key, entry);
       setTimeout(() => kept.get(l.key) === entry && kept.delete(l.key), KEEP_MS);
       if (kept.size > KEPT_LISTS) kept.delete(kept.keys().next().value!);
@@ -298,6 +347,8 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   useEffect(() => {
     const el = box.current!;
     const measure = () =>
+      // (The observer can fire once more while the screen is being taken down.)
+      grid.current &&
       setView((v) => {
         const m = { width: el.clientWidth, height: el.clientHeight, offset: grid.current!.offsetTop };
         return v.width === m.width && v.height === m.height && v.offset === m.offset ? v : { ...v, ...m };
@@ -355,8 +406,11 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   }, [items, below, view.width, view.height]);
   useEffect(() => () => warm([]), []);
 
-  // An album's own screen has its album in the path, not the query, as a smart tag's has its filter.
-  const url = (f: Filters, photo: number | null = null, mode = faces) => browseUrl(base, d, album ? { ...f, album: null } : smart !== undefined ? { ...f, smart: null } : f, mode, photo);
+  // An album's own screen has its album in the path, not the query, as a smart tag's page has its filter. What is in
+  // every URL of the screen is the smart tag's view, or that the teaching is part of setting up.
+  const keep = smart ? (smart.view === "suggested" ? "" : `view=${smart.view}`) : teach?.setup ? "setup=1" : "";
+  const url = (f: Filters, photo: number | null = null, mode = faces) =>
+    withQuery(browseUrl(base, d, album ? { ...f, album: null } : smart ? { ...f, smart: null } : f, mode, photo), keep);
   const openPhoto = (photoId: number, rect: DOMRect) => {
     origin.current = { id: photoId, rect };
     setOpen(true);
@@ -460,16 +514,30 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const marksLeave = (id: number, mark: SmartMark) =>
     (filters.smart?.id === id && leaves(filters.smart.view, mark)) ||
     filters.tags.some((t) => smartTagId(t) === id && t !== (mark === "yes" ? smartYesTag(id) : mark === "no" ? smartNoTag(id) : ""));
-  // Marks the selection for a smart tag, or takes the mark off.
+  // Answers for the selection for a smart tag, or takes the answer off.
   const markSelected = async (id: number, mark: SmartMark) => {
     setActionError("");
     setMarking(false);
+    setAnswering(true);
     const { done, error } = await markSmart([...selected], id, mark);
+    setAnswering(false);
     if (marksLeave(id, mark)) dropPhotos(done);
+    if (teach) {
+      setAnswered((a) => {
+        const next = new Map(a);
+        for (const photo of done) mark === null ? next.delete(photo) : next.set(photo, mark);
+        return next;
+      });
+      // Teaching goes on; what was not saved stays chosen.
+      const saved = new Set(done);
+      setSelected((s) => new Set([...s].filter((i) => !saved.has(i))));
+    }
     if (error) return setActionError(error);
+    if (teach) return;
     setSelected(new Set());
     setSelecting(false);
   };
+  const cancelSelecting = () => (setSelecting(false), setSelected(new Set()), setTagging(false), setMarking(false));
   // Puts the selection in a simple album, or in a new one named so (then that album opens). The notice can take them out again.
   const albumSelected = async (target: number | string, name: string) => {
     setActionError("");
@@ -526,78 +594,121 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
   const confirmable = person !== undefined ? selected.size : data.faces.filter((f) => selected.has(f.id) && f.personId !== null).length;
 
   return (
-    <div class="screen wide">
-      <header class="bar">
-        <h1>{title}</h1>
-        {!selecting && (
-          <a class="btn small" href={mapUrl(filters, person)} onClick={go(mapUrl(filters, person))}>
-            Map
+    <div class={`screen wide${smart || teach ? " smartscreen" : ""}`}>
+      {teach ? (
+        <TeachBanner tag={teach.tag} setup={teach.setup} />
+      ) : smart ? (
+        <header class="bar">
+          <a class="btn small" href="/smart" onClick={go("/smart")}>
+            Smart tags
           </a>
-        )}
-        {edit && !selecting && (
-          <button class="btn small" disabled={(faces ? data.faces : data.photos).length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
-            Select
+          <h1>Smart tag</h1>
+          {edit && !selecting && (
+            <button class="btn small" disabled={data.photos.length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
+              Select
+            </button>
+          )}
+        </header>
+      ) : (
+        <header class="bar">
+          <h1>{title}</h1>
+          {!selecting && (
+            <a class="btn small" href={mapUrl(filters, person)} onClick={go(mapUrl(filters, person))}>
+              Map
+            </a>
+          )}
+          {edit && !selecting && (
+            <button class="btn small" disabled={(faces ? data.faces : data.photos).length === 0} onClick={() => (setActionError(""), setSelecting(true))}>
+              Select
+            </button>
+          )}
+          <button class="btn small" aria-label="More" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            &hellip;
           </button>
-        )}
-        <button class="btn small" aria-label="More" aria-expanded={menu} onClick={() => setMenu(!menu)}>
-          &hellip;
-        </button>
-        {menu && (
-          <Popover onClose={() => setMenu(false)}>
-            <div class="stack">
-              <a class="btn" href="/people" onClick={go("/people")}>
-                People
-              </a>
-              <a class="btn" href="/albums" onClick={go("/albums")}>
-                Albums
-              </a>
-              {edit &&
-                smartTags.map((t) => (
-                  <a key={t.id} class="btn" href={`/smart/${t.id}`} onClick={go(`/smart/${t.id}`)}>
-                    {t.name}
-                  </a>
-                ))}
-              {saveable && (
-                <button class="btn" onClick={() => (setMenu(false), setSaving(true))}>
-                  {filters.editing !== null ? "Update album" : "Save as album"}
-                </button>
-              )}
-              {edit && (
-                <a class="btn" href="/trash" onClick={go("/trash")}>
-                  Recently deleted
+          {menu && (
+            <Popover onClose={() => setMenu(false)}>
+              <div class="stack">
+                <a class="btn" href="/people" onClick={go("/people")}>
+                  People
                 </a>
-              )}
-              <a class="btn" href="/status" onClick={go("/status")}>
-                Status
-              </a>
-              <a class="btn" href="/account" onClick={go("/account")}>
-                {user.name}
-              </a>
-            </div>
-          </Popover>
-        )}
-      </header>
-      <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />
+                <a class="btn" href="/albums" onClick={go("/albums")}>
+                  Albums
+                </a>
+                <a class="btn" href="/smart" onClick={go("/smart")}>
+                  Smart tags
+                </a>
+                {saveable && (
+                  <button class="btn" onClick={() => (setMenu(false), setSaving(true))}>
+                    {filters.editing !== null ? "Update album" : "Save as album"}
+                  </button>
+                )}
+                {edit && (
+                  <a class="btn" href="/trash" onClick={go("/trash")}>
+                    Recently deleted
+                  </a>
+                )}
+                <a class="btn" href="/status" onClick={go("/status")}>
+                  Status
+                </a>
+                <a class="btn" href="/account" onClick={go("/account")}>
+                  {user.name}
+                </a>
+              </div>
+            </Popover>
+          )}
+        </header>
+      )}
+      {!smart && <SearchBox filters={filters} fields={FIELDS} placeholder="Search captions, tags and folders" onChange={setFilters} />}
       {saving && <SaveAsAlbum filters={filters} onCancel={() => setSaving(false)} />}
-      <Chips filters={filters} onChange={setFilters} pinned={person} albumPinned={album !== undefined} smartPinned={smart !== undefined} sort={!ranked}>
-        {facesDefault && (
-          <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
-            Faces
-          </button>
-        )}
-      </Chips>
-      {selecting && !faces && (
+      {/* The map is another screen, so teaching does not offer it. */}
+      {!smart && (
+        <Chips filters={filters} onChange={setFilters} pinned={person} albumPinned={album !== undefined} sort={!ranked} place={!teach}>
+          {facesDefault && (
+            <button class={`chip${faces ? " primary" : ""}`} aria-pressed={faces} onClick={() => navigate(url(filters, null, !faces), true)}>
+              Faces
+            </button>
+          )}
+        </Chips>
+      )}
+      {selecting && smart && (
+        <div class="selbar smartsel">
+          <div class="row wrap center-y">
+            <span class="grow">
+              {selected.size} selected for <SmartName name={smart.tag.name} />
+            </span>
+          </div>
+          <div class="row wrap">
+            <button class="btn smart" disabled={!selected.size || answering} onClick={() => void markSelected(smart.tag.id, "yes")}>
+              Yes
+            </button>
+            <button class="btn smartline" disabled={!selected.size || answering} onClick={() => void markSelected(smart.tag.id, "no")}>
+              No
+            </button>
+            <button class="btn smartline" disabled={!selected.size || answering} onClick={() => void markSelected(smart.tag.id, null)}>
+              Clear answer
+            </button>
+          </div>
+          <div class="row wrap">
+            <button class="btn danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
+              Delete
+            </button>
+            <button class="btn" onClick={cancelSelecting}>
+              Cancel
+            </button>
+          </div>
+          {actionError && <p class="error">{actionError}</p>}
+        </div>
+      )}
+      {selecting && !faces && !smart && !teach && (
         <div class="selbar">
           <div class="row wrap center-y">
             <span class="muted grow">{selected.size} selected</span>
-            <button class="btn small" disabled={!selected.size} onClick={() => setTagging(!tagging)} aria-expanded={tagging}>
+            <button class="btn small" disabled={!selected.size} onClick={() => (setMarking(false), setTagging(!tagging))} aria-expanded={tagging}>
               Tag&hellip;
             </button>
-            {smartTags.length > 0 && (
-              <button class="btn small" disabled={!selected.size} onClick={() => setMarking(!marking)} aria-expanded={marking}>
-                {smartTags.length === 1 ? smartTags[0].name : "Smart tag"}&hellip;
-              </button>
-            )}
+            <button class="btn small smartline" disabled={!selected.size} onClick={() => (setTagging(false), setAlbuming(false), setMarking(!marking))} aria-expanded={marking}>
+              <Sparkle /> Teach&hellip;
+            </button>
             {filterTag !== null && (
               <button class="btn small" disabled={!selected.size} onClick={() => void tagSelected({ remove: [filterTag] })}>
                 Remove tag {filterTag}
@@ -619,7 +730,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
             <button class="btn small danger" disabled={!selected.size} onClick={() => void deleteSelected()}>
               Delete
             </button>
-            <button class="btn small" onClick={() => (setSelecting(false), setSelected(new Set()), setTagging(false), setMarking(false))}>
+            <button class="btn small" onClick={cancelSelecting}>
               Cancel
             </button>
           </div>
@@ -631,21 +742,40 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
             </section>
           )}
           {marking && (
-            <section class="stack pickbox">
-              <h2>Mark {selected.size}</h2>
-              {smartTags.map((t) => (
-                <div key={t.id} class="row wrap">
-                  <button class="btn small" disabled={!selected.size} onClick={() => void markSelected(t.id, "yes")}>
-                    {t.name}
-                  </button>
-                  <button class="btn small" disabled={!selected.size} onClick={() => void markSelected(t.id, "no")}>
-                    Not {t.name.toLowerCase()}
-                  </button>
-                  <button class="btn small" disabled={!selected.size} onClick={() => void markSelected(t.id, null)}>
-                    Clear mark
-                  </button>
-                </div>
-              ))}
+            <section class="stack teachbox">
+              <h2>
+                <Sparkle /> Teach a smart tag with {selected.size} {selected.size === 1 ? "photo" : "photos"}
+              </h2>
+              {smartTags.length === 0 ? (
+                <>
+                  <p>There are no smart tags yet.</p>
+                  <a class="btn smart" href="/smart/new" onClick={go("/smart/new")}>
+                    New smart tag
+                  </a>
+                </>
+              ) : (
+                <>
+                  <div class="choices" role="group" aria-label="Smart tag">
+                    {smartTags.map((t) => (
+                      <button key={t.id} class="smartchip" aria-pressed={t.id === teaching?.id} onClick={() => setTeachId(t.id)}>
+                        <SmartName name={t.name} />
+                      </button>
+                    ))}
+                  </div>
+                  <p>{teaching ? `Do they show ${teaching.name}?` : "Choose which one."}</p>
+                  <div class="row">
+                    <button class="btn smart" disabled={!teaching || !selected.size} onClick={() => void markSelected(teaching!.id, "yes")}>
+                      Yes
+                    </button>
+                    <button class="btn smartline" disabled={!teaching || !selected.size} onClick={() => void markSelected(teaching!.id, "no")}>
+                      No
+                    </button>
+                    <button class="btn smartline" disabled={!teaching || !selected.size} onClick={() => void markSelected(teaching!.id, null)}>
+                      Clear answer
+                    </button>
+                  </div>
+                </>
+              )}
             </section>
           )}
           {albuming && (
@@ -719,8 +849,9 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
                     const p = data.photos[t.index];
                     return (
                       <Tile
-                        key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} choosing={selecting} on={selected.has(p.id)}
-                        onOpen={(rect) => (selecting ? toggle(p.id) : openPhoto(p.id, rect))}
+                        key={p.id} photo={p} x={t.x} y={it.top} w={t.w} h={it.height} choosing={choosing} on={selected.has(p.id)}
+                        smart={smart !== undefined || teach !== undefined} answer={teach ? answered?.get(p.id) : undefined}
+                        onOpen={(rect) => (choosing ? toggle(p.id) : openPhoto(p.id, rect))}
                       />
                     );
                   }
@@ -746,13 +877,12 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
             </>
           )}
           {data.loading && !data.error && <p class="muted">Loading...</p>}
-          {!data.loading && !data.error && data.photos.length === 0 && (
+          {!data.loading && !data.error && data.photos.length === 0 && empty}
+          {!data.loading && !data.error && data.photos.length === 0 && !empty && (
             <p class="muted">
-              {hasFilters({ ...filters, album: null, smart: smart !== undefined ? null : filters.smart }) || filters.q.trim()
+              {hasFilters({ ...filters, album: null }) || filters.q.trim()
                 ? `No ${faces ? "faces" : "photos"} match.`
-                : smart !== undefined
-                  ? "No suggestions right now."
-                  : album
+                : album
                   ? album.simple
                     ? "No photos in this album yet. Select photos on the timeline and add them."
                     : "No photos match this album's filter or were added to it."
@@ -763,6 +893,13 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
           )}
         </div>
       </div>
+      {teach && (
+        <TeachBar
+          tag={teach.tag} chosen={selected.size} answered={[...selected].filter((i) => answered?.has(i)).length}
+          video={data.photos.some((p) => p.kind === "video" && selected.has(p.id))} busy={answering || answered === null} error={actionError}
+          onAnswer={(mark) => void markSelected(teach.tag.id, mark)} onDone={() => navigate(`/smart/${teach.tag.id}`)}
+        />
+      )}
       {openId !== null && (
         <Lightbox
           user={user}
@@ -775,6 +912,7 @@ export function Browser({ user, base, facesDefault, person, personName, album, s
           onAlbumChanged={() => album && (albumChanged.current = true)}
           onRemoved={dropPhotos}
           marksLeave={marksLeave}
+          review={smart && { id: smart.tag.id, name: smart.tag.name, view: smart.view }}
           from={origin.current?.id === openId ? origin.current.rect : null}
           onMove={(id) => ((origin.current = null), navigate(url(filters, id), true))}
           onTag={(tag) => (setOpen(false), navigate(url(withTag(filters, tag))))}

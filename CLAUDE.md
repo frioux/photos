@@ -85,6 +85,17 @@ and Cloudflare container.
   its model was trained on and what it suggests; a photo's detail lists the smart tags it is marked or suggested for.
   Clutter (photos taken for a passing purpose) was the first and only classifier before there were smart tags:
   `moveClutter` turns its data into the smart tag "Clutter", which is like any other.
+- In the client a smart tag is three activities that must never look alike. **Setting up** (`/smart/new`, "1 Name · 2
+  Examples · 3 Review", then `/smart/:id/teach?setup=1`); **going through** it (`/smart/:id`, its suggestions, Yes and No
+  views, `?view=yes|no`; a lightbox opened there is a review, with a fixed Yes / No bar and the Y and N keys); and
+  **manual tagging** (Tag…, `#name`), which has nothing to do with them. `/smart` lists them, `/smart/:id/teach` is the
+  library where a tap chooses a photo to answer for, `/smart/:id/edit` renames and deletes.
+  Words: a person *tags* a photo by hand; a person *teaches* a smart tag and *reviews* its suggestions by *answering*
+  Yes or No. An answer is never called a tag or a mark on screen, a smart tag is never `#name`, and smart tags are never in
+  the tag picker, tag chips or tag suggestions.
+  Look: violet (`--smart`, `--smart-fill`, `--smart-tint` in `styles.css`) is for smart tags and nothing else, every smart
+  tag's name has the sparkle before it (`SmartName`), and their chips are squared off where tags are pills. What a screen
+  says about a smart tag comes from `smartState` (`client/smartState.ts`).
 - A photo or video no thumbnail could be made of (mostly files that are not valid images) gets the hidden tag `no_thumbnail`
   (`NO_THUMBNAIL`, source `app`) from two triggers on `photos` (`worker/captions.ts`): on when the last stage that could make
   one fails for good, off when there is a thumbnail or new content; a retry leaves it on. Every list, the map and the folder

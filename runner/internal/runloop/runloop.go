@@ -32,7 +32,7 @@ type Detector interface {
 	Detect(img *image.RGBA) ([]faces.Face, faces.Timings, error)
 }
 
-// Embedder turns an upright image into its embedding, which the smart tags learns from.
+// Embedder turns an upright image into its embedding, which the smart tags learn from.
 type Embedder interface {
 	// Model is "name@version", stored with each embedding.
 	Model() string

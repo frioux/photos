@@ -7,9 +7,10 @@ import { useAction } from "./hooks";
 import { DATE_LABELS } from "./filters";
 import { go } from "./router";
 import { SearchExcludes } from "./SearchExcludes";
+import { SmartName } from "./SmartName";
+import { smartPath, smartState } from "./smartState";
 
 const NO_THUMBNAIL_URL = `/?tag=${NO_THUMBNAIL}&excluded=1`;
-// The marked photos, wherever they are (the counts include the excluded folders).
 const STATES: WorkState[] = ["pending", "done", "failed", "unsupported"];
 
 function Counts({ title, counts, rate }: { title: string; counts: Partial<Record<WorkState, number>>; rate?: Rate }) {
@@ -116,50 +117,15 @@ function Queue({ title, q }: { title: string; q: QueueDepth }) {
 
 const dollars = (n: number) => `$${n.toFixed(n < 1 ? 4 : 2)}`;
 
-// One smart tag: its marks, what its model was trained on and how many photos it suggests, and what it is doing.
-function SmartLines({ t }: { t: SmartTag }) {
-  const [yes, no, suggested] = [`/?smart=${t.id}:yes&excluded=1`, `/?smart=${t.id}:no&excluded=1`, `/smart/${t.id}`];
+// One line for a smart tag: the same words as its card, linking to its page.
+function SmartLine({ t }: { t: SmartTag }) {
   return (
-    <>
-      <li>
-        <span>Examples of {t.name}</span>
-        <b>
-          <a href={yes} onClick={go(yes)}>
-            {count(t.yes)} yes
-          </a>
-          {", "}
-          <a href={no} onClick={go(no)}>
-            {count(t.no)} no
-          </a>
-          {t.kept > 0 && `, ${count(t.kept)} kept from deleted`}
-          {t.waiting > 0 && `, ${count(t.waiting)} waiting for embedding`}
-        </b>
-      </li>
-      <li>
-        <span>Guessing at {t.name}</span>
-        <b>
-          {t.model ? (
-            <a href={suggested} onClick={go(suggested)}>
-              {count(t.suggested)} suggested
-            </a>
-          ) : t.needed > 0 ? (
-            `needs ${count(t.needed)} more marked yes`
-          ) : (
-            "no model yet"
-          )}
-          {t.work?.state === "training" && ", training"}
-          {t.work?.state === "scoring" && `, scoring ${count(t.work.done)} of ${count(t.work.total)}`}
-        </b>
-      </li>
-      {t.model && (
-        <li>
-          <span>Learnt from</span>
-          <b>
-            {count(t.model.yes)} yes, {count(t.model.no)} no, {count(t.model.background)} others, {relativeTime(t.model.trainedAt)}
-          </b>
-        </li>
-      )}
-    </>
+    <li class="smartline">
+      <a href={smartPath(t.id)} onClick={go(smartPath(t.id))}>
+        <SmartName name={t.name} />
+      </a>
+      <b>{smartState(t).text}</b>
+    </li>
   );
 }
 
@@ -334,7 +300,7 @@ export function StatusScreen({ user }: { user: User }) {
                   </li>
                 )}
                 {status.smart.map((t) => (
-                  <SmartLines key={t.id} t={t} />
+                  <SmartLine key={t.id} t={t} />
                 ))}
                 <li>
                   <span>Removed, awaiting purge</span>
