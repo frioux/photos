@@ -707,6 +707,17 @@ const CLUTTER_SCHEMA = [
 
 describe("the classifier of clutter's data", () => {
   // Makes a Library as the old version left one, then starts the new one on it.
+  // The alarm's time, once there is one. The start arms it for now, so the runtime may be running it at this moment,
+  // and while an alarm runs there is none: it arms the next one as it ends.
+  async function armed(state: DurableObjectState): Promise<number | null> {
+    for (let i = 0; i < 100; i++) {
+      const at = await state.storage.getAlarm();
+      if (at !== null) return at;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return null;
+  }
+
   async function upgrade(name: string, make: (sql: SqlStorage) => void, check: (lib: Library, sql: SqlStorage, state: DurableObjectState) => Promise<void> | void): Promise<void> {
     const stub = workerEnv.LIBRARY.get(workerEnv.LIBRARY.idFromName(name));
     await runInDurableObject(stub, async (_old: Library, state) => {
@@ -791,14 +802,14 @@ describe("the classifier of clutter's data", () => {
       sql.exec("INSERT INTO sync_state (key, value) VALUES ('clutter_scan', '{\"after\":0,\"done\":0,\"total\":0,\"best\":[]}')");
     }, async (_lib, sql, state) => {
       expect(all(sql, "SELECT stale_at FROM smart_tags")).toEqual([{ stale_at: expect.any(Number) }]);
-      expect(await state.storage.getAlarm()).not.toBeNull();
+      expect(await armed(state)).not.toBeNull();
     });
   });
 
   it("trains from the marks made before there was a classifier", async () => {
     await upgrade("upgrade-smart-marks", marksAndEmbeddings, async (_lib, sql, state) => {
       expect(all(sql, "SELECT name, stale_at FROM smart_tags")).toEqual([{ name: "Clutter", stale_at: expect.any(Number) }]);
-      expect(await state.storage.getAlarm()).not.toBeNull();
+      expect(await armed(state)).not.toBeNull();
     });
   });
 
